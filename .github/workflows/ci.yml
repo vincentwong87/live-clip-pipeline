@@ -1,0 +1,214 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支的新 push 取消旧运行，节省 runner
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.13"
+  PYTHON_VERSION: "3.11"
+  # CI 零模型额度消耗：显式声明无模型密钥
+  UV_NO_SYNC: "0"
+
+permissions:
+  contents: read
+
+jobs:
+  # ── 门禁 1：静态检查（ruff + mypy）────────────────────────────────────
+  lint:
+    name: lint (ruff + mypy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: 安装 Python
+        run: uv python install ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖（locked）
+        run: uv sync --locked --all-extras --dev
+
+      - name: ruff check
+        run: uv run ruff check --output-format=github .
+
+      - name: ruff format --check
+        run: uv run ruff format --check --diff .
+
+      - name: mypy
+        run: uv run mypy
+
+  # ── 门禁 2：测试 ──────────────────────────────────────────────────────
+  test:
+    name: test (pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: 安装 Python
+        run: uv python install ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖（locked）
+        run: uv sync --locked --all-extras --dev
+
+      - name: 跑测试
+        run: uv run pytest --cov=liveclip --cov-report=term-missing --cov-report=xml
+
+      - name: 上传覆盖率
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: ignore
+
+  # ── 门禁 3：锁文件一致性 ──────────────────────────────────────────────
+  # 防「有人在 CI 里悄悄 pip install 绕过 uv.lock」的回归
+  lock-check:
+    name: uv.lock 一致性
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: 安装 Python
+        run: uv python install ${{ env.PYTHON_VERSION }}
+
+      - name: 校验锁文件与 pyproject.toml 同步
+        run: uv lock --check
+
+      - name: 校验依赖可复现安装（--locked）
+        run: uv sync --locked --all-extras --dev
+
+  # ── 门禁 4：脚本冒烟（真实跑一遍 CLI）──────────────────────────────────
+  smoke:
+    name: CLI 冒烟
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: 安装 Python
+        run: uv python install ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖（locked）
+        run: uv sync --locked --all-extras --dev
+
+      - name: 生成合成媒体
+        run: |
+          mkdir -p data/smoke
+          uv run python -c "
+          from liveclip.ffmpeg import ffmpeg_binary
+          import subprocess
+          subprocess.run([ffmpeg_binary(), '-hide_banner', '-loglevel', 'error', '-y',
+              '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=25:duration=3',
+              '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
+              '-shortest', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+              'data/smoke/sample.mp4'], check=True)
+          print('合成完成')
+          "
+
+      - name: probe_media
+        run: uv run python scripts/probe_media.py data/smoke/sample.mp4
+
+      - name: build_segment_plan（空清单应硬失败）
+        run: |
+          cat > data/smoke/empty_ledger.json <<'JSON'
+          {"replay_id": "smoke", "total_duration": 1800.0, "segments": []}
+          JSON
+          if uv run python scripts/build_segment_plan.py \
+              --ledger data/smoke/empty_ledger.json \
+              --out data/smoke/plan.json; then
+            echo "::error::空款清单应当以硬失败退出（退出码 1），但返回了 0"
+            exit 1
+          fi
+
+      - name: build_segment_plan（正常清单）
+        run: |
+          cat > data/smoke/ledger.json <<'JSON'
+          {
+            "replay_id": "smoke",
+            "total_duration": 1800.0,
+            "segments": [
+              {"style_code": "A001", "start": 0, "end": 600, "title": "款一"},
+              {"style_code": "A002", "start": 600, "end": 1200, "title": "款二"}
+            ]
+          }
+          JSON
+          uv run python scripts/build_segment_plan.py \
+            --ledger data/smoke/ledger.json \
+            --out data/smoke/plan.json
+
+      - name: audit_pending（缺元数据应硬失败）
+        run: |
+          cp data/smoke/sample.mp4 data/smoke/A001.mp4
+          if uv run python scripts/audit_pending.py --dir data/smoke; then
+            echo "::error::缺元数据应返回非零退出码，但返回了 0"
+            exit 1
+          fi
+
+      - name: record_review + audit_pending（append-only）
+        run: |
+          uv run python scripts/record_review.py \
+            --log data/smoke/reviews.jsonl \
+            --clip data/smoke/A001.mp4 \
+            --approved --note "冒烟通过"
+          uv run python scripts/record_review.py \
+            --log data/smoke/reviews.jsonl \
+            --clip data/smoke/A001.mp4 \
+            --approved --note "重复写入应被拒绝" && exit 1 || true
+          test "$(wc -l < data/smoke/reviews.jsonl)" -eq 1
+
+      - name: record_upload + check_upload_ledger（幂等）
+        run: |
+          HASH=$(uv run python -c "
+          from liveclip.audit import file_sha256
+          print(file_sha256(__import__('pathlib').Path('data/smoke/A001.mp4')))
+          ")
+          uv run python scripts/record_upload.py \
+            --ledger data/smoke/uploads.json \
+            --account smoke_account \
+            --result "{\"style_code\":\"A001\",\"clip_sha256\":\"$HASH\",\"ok\":true,\"video_id\":\"999\"}"
+          cat > data/smoke/batch.json <<JSON
+          {"account": "smoke_account", "items": [["A001", "$HASH"]]}
+          JSON
+          if uv run python scripts/check_upload_ledger.py \
+              --ledger data/smoke/uploads.json --batch data/smoke/batch.json; then
+            echo "::error::已上传条目应被幂等闸门拦下（退出码 1），但返回了 0"
+            exit 1
+          fi

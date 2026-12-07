@@ -1,0 +1,319 @@
+# 001 直播切片流水线 · 实施计划
+
+**状态**：v1.0（Step 1 实施中）
+**日期**：2026-12-07
+**关联**：[spec.md](spec.md)（需求与验收）、[docs/README.md](../../docs/README.md)（文档索引与 ADR 清单）
+
+> 本文件只讲 **how**。需求与验收标准在 spec；决策论证在 ADR；变更在 [CHANGELOG](../../CHANGELOG.md)。
+
+---
+
+## 1. 目标与范围
+
+把 TikTok 直播回放自动切成「每款一个原片片段 + SKU 归属」。**Step 1 交付到"能出可用切片"为止**，SKU 匹配是后处理。
+
+### 本阶段做
+
+| 序 | 步骤 | 详见 |
+|---|---|---|
+| 1 | 下载回放 | [ADR-004](../../docs/adr/004-replay-download-route.md) |
+| 2 | 抽帧 + 场景切分 | §6.2 |
+| 3 | 切片落盘 | §6.3 |
+| 4 | SKU 图库同步（本地缓存） | [ADR-007](../../docs/adr/007-llm-sku-matching.md) 决策 4 |
+| 5 | LLM 匹配（后处理） | [ADR-007](../../docs/adr/007-llm-sku-matching.md) |
+| 6 | 上传账本（去重） | §6.6 |
+
+**1–3 是主流程，4–6 是后处理。** 匹配失败/关闭时切片照常落盘，只是 SKU 字段为空。
+
+### 本阶段不做（Non-Goals）
+
+成片、文案、字幕、待审目录、上传、审核结论。**这些都不产生数据，延后无代价。**
+
+**自动化测试交付暂停**：本阶段不要求新增测试，也不把测试通过率列为验收项。既有断言**不得被 AI 改动**（STD-002）—— 因此 P-4 / P-5 / P-9 一并搁置。
+
+### Step 1 验收标准
+
+| # | 判据 |
+|---|---|
+| 1 | 一场真实回放自动下载到 `raw/`，可完整解码，时长与平台显示差 ≤2s |
+| 2 | 飞书清单**只读**拉通，主图落到 `cache/feishu_img/`，无主图 SKU 被提示而非报错 |
+| 3 | 每款产出原片片段，起止落在时间轴内、不重叠，缺口全进 `unmatched/` |
+| 4 | 每款带 SKU 归属，或带 Top 3 候选并标"待确认" |
+| 5 | 运行报告列出全部成功 / 警告 / 失败条目，含失败款数 |
+| 6 | 重跑同一场不重复下载（幂等键 = 平台回放 ID） |
+| 7 | 每款落 L1 指标原值，**不出综合分、不丢片**（ADR-002 决策 1） |
+| 8 | 全部落盘路径经 `Workspace` 派生；报告与 segment json 带 `workspace_id`（ADR-003 决策 3） |
+
+---
+
+## 2. 业务架构
+
+```
+TikTok Seller Center
+        │  ① 下载（Playwright 提 URL → httpx 分片）
+        ▼
+   raw/<replay_id>.mp4
+        │  ② 抽帧 + 场景切分
+        ▼
+   frames/<replay_id>/  +  segments/<replay_id>/<seg>.json
+        │  ③ 切片落盘                    ┌── 飞书多维表格（只读）
+        ▼                                │      ④ 图库同步
+   clips/<replay_id>/<sku>/  ◄───────────┘   cache/feishu_img/<sku>.jpg
+        │  ⑤ LLM 匹配（后处理，可关）          │
+        ▼                                      │
+   segments/*.json 补 sku 字段  ◄──────────────┘
+        │  ⑥ 上传账本
+        ▼
+   ledger/
+```
+
+| 环节 | 输入 | 输出 | 详见 |
+|---|---|---|---|
+| ① 下载 | 平台回放 ID | `raw/<id>.mp4` | ADR-004 |
+| ② 抽帧切分 | `raw/<id>.mp4` | `frames/` + `segments/<id>/*.json`（无 sku） | §6.2 |
+| ③ 切片 | `segments/*.json` | `clips/<id>/<sku>/` 或 `_pending/` | §6.3 |
+| ④ 图库同步 | 飞书 bitable | `cache/feishu_img/<sku>.jpg` + 索引 | ADR-007 决策 4 |
+| ⑤ LLM 匹配 | 帧 + 候选图 | 回写 `segments/*.json` 的 sku 字段 | ADR-007、ADR-009 |
+| ⑥ 上传账本 | 切片 + sku | `ledger/*.json`（append-only） | §6.6 |
+
+---
+
+## 3. 技术架构
+
+### 3.1 分层
+
+```
+CLI 薄壳（scripts/*.py）        只做参数解析 + 退出码，不含业务逻辑
+        │
+        ▼
+步骤层（src/liveclip/steps/）    run(ws, cfg, report) -> StepOutcome
+        │                        唯一注册点：steps/__init__.py 的 STEPS dict
+        ▼
+原语层（src/liveclip/*.py）      纯计算 / IO，无状态，零互相 import
+        │
+        ▼
+横切（config / workspace / errors / report）   见 STD-002
+```
+
+### 3.2 步骤契约
+
+```python
+StepFn = Callable[["Workspace", "StepConfig", "ReportWriter"], "StepOutcome"]
+
+STEPS: dict[str, StepFn] = {          # src/liveclip/steps/__init__.py
+    "download": download.run,
+    "scan": scan.run,
+    "match": match.run,
+    "segment": segment.run,
+    "cut": cut.run,
+}
+```
+
+**硬规定**：签名只有三项；**step 之间只传路径，不传业务数据**；编排由人用 shell `&&` 串，`config.toml` 只放参数不放顺序。详见 [ADR-006](../../docs/adr/006-step-abstraction.md)。
+
+新增一个步骤 = 2 处必改（新建 step 文件 + 注册表加一行）+ 2 处新增（config 段 + 测试）。
+
+### 3.3 模块边界
+
+| 模块 | 只做 | 明确不做 |
+|---|---|---|
+| `feishu.py` | 只读拉取记录 + 下载主图 | **不写回、不上传、不调历史脚本的写接口** |
+| `download.py` | `fetch_replay(url, dest) -> Path` | 不点写操作按钮；不自动登录 |
+| `match.py` | 输出 SKU 归属 + 候选 + 置信度 | **不做硬阈值自动采纳** |
+| `scan.py` / `cut.py` | ffmpeg 抽帧 / 精确切 | 不含业务判据（阈值全进 config） |
+| `uploader.py`（Step 2） | 浏览器上传 + 回读验证 | **不自动重试写操作** |
+
+### 3.4 关键接口签名
+
+```python
+# feishu.py —— 只读，无任何写接口
+def fetch_products(base_id: str, table_id: str, *, page_size: int = 100) -> list[Product]
+def download_image(file_token: str, out: Path) -> Path
+
+@dataclass(frozen=True)
+class Product:
+    sku: str; name: str; category: str; status: tuple[str, ...]
+    image_tokens: tuple[str, ...]; image_paths: tuple[Path, ...]
+
+# match.py —— 代数类型区分「待确认」，不用 sku|None + bool（ADR-008）
+SkuAssignment = Confirmed | NeedsConfirm
+
+@dataclass(frozen=True, slots=True)
+class FrameMatch:
+    sec: float; assignment: SkuAssignment; confidence: str; raw_output: str
+
+def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> list[FrameMatch]
+```
+
+完整类型定义见 [ADR-008](../../docs/adr/008-data-contract.md)。
+
+---
+
+## 4. 技术栈选型
+
+| 用途 | 选型 | 版本 | 一句话理由 | 详见 |
+|---|---|---|---|---|
+| 语言 | Python | 3.12（本地与 CI 统一） | — | — |
+| 包管理 | uv + hatchling | — | `uv.lock` 入 git，pre-commit 有 `uv lock --check` 门禁 | — |
+| ffmpeg | `imageio-ffmpeg` 二进制 | — | 单平台二进制，不依赖系统 ffmpeg；跨平台由它负责 | STD-001 |
+| 媒体探测 | `av`（PyAV） | — | 比解析 ffmpeg stderr 稳 | — |
+| 浏览器自动化 | Playwright | — | 唯一同时满足复用登录态 / 确定性 / 零 LLM / 可无人值守 | ADR-004 |
+| 下载 | httpx（分片续传）/ ffmpeg（HLS） | — | 浏览器下大文件慢且不可控 | ADR-004 决策 5 |
+| 图像处理 | numpy + Pillow | — | 帧质量打分与拼图，零新依赖 | ADR-009 |
+| SKU 匹配 | **MiniMax-M4**（多模态） | — | embedding 在飞书图库不可用；LLM n×m 实测 4/4 | ADR-007 |
+| 配置 | `tomllib`（标准库） | — | 产物只有 5 个，不引 pydantic | STD-002 |
+| 静态检查 | ruff + mypy strict | — | — | STD-002 |
+| 测试 | pytest + lavfi 现场合成素材 | — | CI 不下载任何东西 | STD-002 |
+| CI | GitHub Actions（lint / test 两 job） | — | — | — |
+
+**Step 1 刻意不装**：`faster-whisper`、`onnxruntime`、任何 LLM SDK（除 MiniMax 直调）、`meitu-kaipai-skills-cli`。需要时再装。
+
+**依赖准入**：每个依赖须回答"被哪个环节用、去掉会怎样"，答不出 → 不引（[STD-001](../../docs/standards/dependency-admission.md)）。
+
+---
+
+## 5. 领域模型与存储
+
+### 5.1 落盘目录
+
+```
+<root>/
+├── raw/<replay_id>.mp4                     # 原始回放
+├── raw/<replay_id>.mp4.part{,.json}        # 下载中 + 分片元数据
+├── cache/feishu_img/<sku>.jpg              # SKU 图本地缓存（ADR-007 决策 4）
+├── cache/feishu_img/index.json             # sku → {sha256, source}
+├── frames/<replay_id>/f_%04d.jpg           # 抽帧
+├── segments/<replay_id>/<seg>.json         # 切分计划 + SKU 归属 + L1 原值
+├── clips/<replay_id>/<sku>/                # 已确认 SKU 的原片片段
+├── clips/<replay_id>/_pending/<起>-<止>/    # 待确认（只有候选、无确定 SKU）
+├── unmatched/<replay_id>/                  # 匹配不上任何 SKU 的缺口
+├── deferred/<replay_id>/                   # Step 2：低分款（ADR-002，不删）
+├── ledger/                                 # append-only 账本
+├── reports/<run_id>.json                   # 运行报告（覆盖写）
+└── models/                                 # 模型制品（Step 1 不需要）
+```
+
+全部路径经 `Workspace(root, tenant_id="default")` 派生，不写裸相对路径（ADR-003 决策 3）。
+
+### 5.2 账本与幂等
+
+**格式统一用 JSONL，不用 JSON 数组。** append-only 语义下，JSON 数组必须「读全量 → 追加 → 整体重写」，不是原子操作，中断或并发会丢数据；JSONL 是单次 `O_APPEND` 写入，原子且可 `grep` / `git diff` / 手工追加。
+
+| 文件 | 格式 | 写入方式 | 幂等键 |
+|---|---|---|---|
+| `ledger/sku_clips.jsonl` | JSONL | append-only | `(sku, clip_sha256)` |
+| `ledger/review.jsonl` | JSONL | append-only | `(sku, clip_sha256)` |
+| `ledger/upload.jsonl` | JSONL | append-only | `(clip_sha256, account)` |
+| `reports/<run_id>.json` | JSON | 覆盖 | `run_id` |
+| `segments/<id>/<seg>.json` | JSON | 覆盖 | `(replay_id, seg)` |
+
+`cfgver = hash(prompt, target_duration, subtitle 参数, 模板 ID, copy_source)`。改任一项即新版，旧版审核结论自动失效。
+
+**跨场重复款**（spec §3.7）—— 两条判据，都读 `ledger/*.jsonl`：
+
+| 判据 | 阈值（进 config） | 行为 |
+|---|---|---|
+| 累计出片数 | 同 SKU ≥3 条 | 提醒「已剪过 N 次」 |
+| **时间间隔** | 距上次上传 < `min_gap_days` | **强提醒**，须在「延后 / 换片段 / 跳过」中选一个 |
+
+时间间隔读 `upload.jsonl` 的 `updated_at`。**首跑无基线，`min_gap_days` 先不设**，只记录间隔天数分布，第二场起启用（T18）。
+
+### 5.3 状态机
+
+```
+segment 产出 ──► 待确认（_pending/）
+                    │  match 确认
+                    ▼
+                 已确认（clips/<id>/<sku>/）
+                    │  Step 2 打分闸门（ADR-002）
+                    ├──► queued
+                    └──► deferred（不删、不记账）
+```
+
+---
+
+## 6. 关键步骤结论
+
+### 6.1 下载（序 1）
+
+Playwright 只做「导航 + 提取视频 URL」，httpx/ffmpeg 负责实际下载。专用持久化 Chrome profile（`~/.liveclip/chrome-profile/`），首次手工登录一次长期复用；**绝不复用日常 profile**。
+
+大文件可靠性靠分片 + 独立重试：8MB/片，`.part.json` 记已完成片位图。可重试错误（超时/连接重置/5xx）指数退避 `max_attempts=3`；**403/401 不盲目重试**，回 Playwright 重新提取 URL 后**从已下载字节偏移续传**；404/签名错误硬失败；验证码/风控立即停止自动化。
+
+**⚠️ 实施前置**：ADR-004 的 12 项手工验证，其中第 5 项（`Accept-Ranges`）与第 6 项（URL 时效）决定分片续传能否成立。
+
+### 6.2 抽帧 + 场景切分（序 2）
+
+ffmpeg 按固定间隔抽帧，场景切分产出候选片段边界。**帧预筛是匹配的前置**（ADR-009）：按 `q = 0.5×清晰度 + 0.5×稳定性` 打分，贪心取 Top-6 并施加时间分散约束（最小间隔 ≥ 总时长/12）。
+
+L1 指标**原值落盘**（时长 / 语音活跃占比 / 镜头切换密度 / 匹配置信度），**不算加权分、不丢片**（ADR-002 决策 1）。
+
+### 6.3 切片落盘（序 3）
+
+按 `segments/*.json` 的起止精确切。已确认 SKU 进 `clips/<id>/<sku>/`，待确认进 `clips/<id>/_pending/<起>-<止>/`，匹配不上的缺口进 `unmatched/<id>/`。
+
+**主流程终点 —— 到这一步就该能出可用切片，SKU 字段为空。**
+
+### 6.4 SKU 图库同步（序 4）
+
+**本地优先缓存**：先查 `cache/feishu_img/`，仅缺失的 SKU 才调飞书拉取。飞书读取**只读**，不写回、不上传。图库同步是独立步骤，失败不影响匹配用已有缓存跑。
+
+### 6.5 LLM 匹配（序 5，后处理）
+
+MiniMax-M4 一次调用喂「6 帧拼图 + 候选图拼图（48 格/页）」，直接输出匹配编号。`match.mode ∈ {off, llm, embedding}` 运行时可改。
+
+**四条硬约束**：① 不阻塞主流程，失败只影响 SKU 字段；② 可开关，关闭时零开销零副作用；③ 本地优先缓存；④ 批量一次调用，禁止逐帧/逐候选。
+
+**⚠️ `max_tokens` 必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、推理被截断、content 返回空。
+
+Prompt 关键设计：特征优先级 **面料图案 > 颜色组合 > 款式廓形**；显式忽略模特姿势/背景/灯光色差/文案横幅水印二维码；显式声明"图库图可能是营销拼贴图"；显式声明"人台 vs 真人会造成长度视觉差"；输出严格 JSON 含 `若无匹配` 字段。
+
+### 6.6 上传账本（序 6）
+
+append-only，幂等键见 §5.2。**独立于匹配成败**，建议与序 5 并行做。
+
+**⚠️ 幂等语义待改造（P-7）**：命中账本应"强提醒 + 用户选择（跳过 / 仍然上传）"而非硬拒绝 —— 账本只记录"我们发过"，不知道平台侧是否已手工删除。
+
+---
+
+## 附录 A. 当前未决项
+
+**本轮已定（2026-12-07）**：
+
+| # | 结论 |
+|---|---|
+| **P-6 / C3** | 低分款混合剪辑**不做**；低分款进 `deferred/`（ADR-002 已同步） |
+| **P-8** | Step 1 **不装** embedding 依赖（onnxruntime + 190MB）。帧预筛走 ADR-009 的本地 numpy 方案，不需要它；只有 T17 决定做**候选粗筛**时才需重评 |
+| **P-7** | 上传幂等改「强提醒 + 用户选择（跳过 / 仍然上传）」，**已批准**。⚠️ 落地前需你授权改两条固化旧行为的测试断言 |
+| **P-4 / P-5 / P-9** | **搁置** —— 自动化测试交付暂停，既有断言不动 |
+
+**当前未决**：
+
+| # | Step | 问题 | 影响 | 触发条件 |
+|---|---|---|---|---|
+| **P-7a** | 1 | 授权修改 `tests/test_upload.py` 两条断言（`blocks_duplicate_in_batch` 等） | 不授权则 P-7 改造会让测试变红 | **待你拍板**（测试断言不许 AI 改） |
+| **T18** | 1 | 重复款时间间隔阈值 `min_gap_days` | 强提醒触发频率 | 首跑只记录间隔天数分布，第二场起启用 |
+| **T16** | 1 | LLM 匹配「库外商品」误判率 | **代价最高的错误** —— 错判会往账本写错误记录 | 上线前拿 10–20 视频验证。当前样本仅 2 视频 / 4 次判定 |
+| **T17** | 1 | LLM 成本随 SKU 规模线性增长 | 168 张 ≈ 15k tokens / 42s；破 300 后不可持续 | 粗筛优化位已留，但粗筛依赖不可靠的 embedding |
+| **T2** | 1 | 直播历史页 DOM 结构 | 环节 1 实施细节 | ADR-004 的 12 项手工验证覆盖 |
+| T4 | 2 | hevc 成片 TikTok 是否接受 | 轨道 B 是否需加转码 | 上传前实测一条 |
+| T5 | 2 | 文案生成的 LLM 走哪个 | 成本与数据边界 | 先确认可外传字段集 |
+| T7 | 2 | 打分权重与 `floor` / `quota` 初始值 | 闸门是否过严或形同虚设 | 首跑不设门槛，只出分布；第二场起校准 |
+| T8 | 2 | L1 指标与人工判断是否相关 | 若不相关，打分机制在 V1 就是多余的 | Step 2 首批成片出来后对照验证 |
+| **TODO-F1** | 1 | 帧选择提升准确率 | 现有打分无语义层 | 批量验证时看失败案例占比，**不要提前加**（ADR-009） |
+
+## 附录 B. 实施顺序
+
+**原则**：主流程先跑通，匹配作为后处理最后接。匹配不阻塞主流程，所以它没有理由排在前面；主流程一旦能出片，匹配随时可以补。
+
+| 序 | 步骤 | 依赖 | 阻塞主流程 |
+|---|---|---|---|
+| 0 | ADR-004 的 12 项手工验证 | 需你配合登录 | — |
+| 1 | 下载回放 | 序 0 | ✅ |
+| 2 | 抽帧 + 场景切分 | 1 | ✅ |
+| 3 | 切片落盘 | 2 | ✅ **主流程终点** |
+| 4 | SKU 图库同步 | — | ❌ |
+| 5 | LLM 匹配 | 3 + 4 | ❌ |
+| 6 | 上传账本 | 3 | ❌ |
+
+**当前目标：序 0–3。**

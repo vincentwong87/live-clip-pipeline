@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# 本地数据（红线：代码备份，数据不备份）
+data/
+runs/
+*.mp4
+*.mov
+*.mkv
+
+# 编辑器
+.DS_Store
+.idea/
+.vscode/
+
+# 凭据（红线：绝不入库）
+.env
+.env.*
+*.env
+
+# PoC 产物：模型 / 图库 / 实验材料（均可由脚本再生）
+poc/models/
+poc/cache/
+poc/llm_poc/material/
+
+# 工具锁残留
+*.stale
+
+# 独立仓库（零 commit，避免记成坏 gitlink）
+live-clip-pipeline/
+
+# 工具链投影，与本项目无关
+.agents/
+skills-lock.json
+
+# 个人工作记录（文件保留本地，不入库）
+.workbuddy/
