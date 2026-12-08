@@ -43,3 +43,6 @@ skills-lock.json
 
 # 个人工作记录（文件保留本地，不入库）
 .workbuddy/
+
+# 测试覆盖率文件
+.coverage
