@@ -385,3 +385,51 @@ def test_apply_title_overlay_keeps_audio(make_video, tmp_path: Path) -> None:
     from liveclip.probe import probe
 
     assert probe(dest).has_audio
+
+
+# ── 台账写入 ─────────────────────────────────────────────────────────────
+
+
+def test_ledger_writer_appends_count(tmp_path: Path) -> None:
+    """同 key 再次写入 → ``edited_count += 1``（不是覆盖成 1）。"""
+    from liveclip.package import _make_ledger_writer
+
+    ledger = tmp_path / "edited.json"
+    write = _make_ledger_writer(ledger)
+
+    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-08", "source_session": "s", "clip_paths": ["a.mp4"]})
+    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-09", "source_session": "s", "clip_paths": ["b.mp4"]})
+
+    payload = json.loads(ledger.read_text(encoding="utf-8"))
+    assert payload["k1"]["edited_count"] == 2
+    assert payload["k1"]["clip_paths"] == ["a.mp4", "b.mp4"]
+    assert payload["k1"]["last_edited_at"] == "2026-12-09"
+
+
+def test_ledger_writer_creates_file(tmp_path: Path) -> None:
+    """台账文件不存在时创建。"""
+    from liveclip.package import _make_ledger_writer
+
+    ledger = tmp_path / "sub" / "edited.json"
+    write = _make_ledger_writer(ledger)
+    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-08", "source_session": "s", "clip_paths": ["a.mp4"]})
+
+    assert ledger.exists()
+    assert json.loads(ledger.read_text(encoding="utf-8"))["k1"]["edited_count"] == 1
+
+
+def test_ledger_writer_preserves_other_keys(tmp_path: Path) -> None:
+    """写一条不能抹掉别的条目。"""
+    from liveclip.package import _make_ledger_writer
+
+    ledger = tmp_path / "edited.json"
+    ledger.write_text(
+        json.dumps({"other": {"edited_count": 5, "last_edited_at": "x", "clip_paths": []}}),
+        encoding="utf-8",
+    )
+    write = _make_ledger_writer(ledger)
+    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-08", "source_session": "s", "clip_paths": ["a.mp4"]})
+
+    payload = json.loads(ledger.read_text(encoding="utf-8"))
+    assert payload["other"]["edited_count"] == 5
+    assert payload["k1"]["edited_count"] == 1

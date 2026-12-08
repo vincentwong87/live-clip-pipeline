@@ -77,3 +77,54 @@ min_clip_count = 3
 # 时间间隔强提醒阈值（天）。**首跑不设** —— 无基线，只记录间隔天数分布，
 # 第二场起启用（台账 T18）。改动这个值等于改业务判据，须人审。
 # min_gap_days = 7
+
+[steps.preselect]
+# 环节 2.5 预选择（ADR-013 决策 6）。**业务判据阈值，改这些等于改产品定义，须人审**
+# 每场配额。**上限而非目标** —— 某场只有 3 款值得剪就剪 3 条
+quota = 5
+# R2 空镜占比阈值
+empty_ratio_threshold = 0.30
+# R3 闲聊占比阈值
+chat_ratio_threshold = 0.50
+# R4 卖点密集区间最短秒数
+min_dense_seconds = 3.0
+# 静止判定阈值（与 gap 的 motion_threshold 同值）
+static_threshold = 2.0
+# 静止判定要求的**连续**时长（ADR-011：单帧不可分，连续段才零漏检）
+static_min_run_seconds = 5.0
+# 理想时长区间，超出即产生 dur_penalty（**不是硬剔除**，spec §3.3）
+target_min_seconds = 25.0
+target_max_seconds = 60.0
+# 打分权重（ADR-013 自述：是先验不是实测，需 2–3 场回看后定稿）
+weight_dense = 0.5
+weight_style = 0.3
+weight_chat = 0.2
+weight_dur = 0.2
+
+[steps.package]
+# 环节 3 包装（ADR-012）。**8 豆/条，提交即扣、不可退**
+enable_quick_cut = 1
+lang = "zh-Hans"
+# 模板 ID。**留空 = 服务端随机**（用户 2026-12-08 定：锁未经比选的模板是伪确定性）
+# 需要可复现时显式填，例如 "SEC0094"
+template_material_id = ""
+# 等成片的超时秒数。超时返回 submitted 状态，**不自动重发**（504 可能是服务端已在跑）
+wait_timeout = 600.0
+# 默认 dry-run = 只预检不扣费。改成 false 意味着默认就扣费 —— 建议保持 true
+dry_run = true
+
+[steps.package.overlay]
+# 标题覆盖矩形（STD-006 §2.1）。**必须可配置** —— 随机模板下标题区位置不同
+# 默认值偏保守：底条 300px 约占 1080×1920 的 15.6%，会遮主播面部上缘
+# V1 做法：人工审时顺手确认矩形（不新增卡点，本来就要审）
+x = 100
+y = 140
+width = 940
+height = 300
+fontfile = "/System/Library/Fonts/STHeiti Medium.ttc"
+title_size = 110
+subtitle_size = 96
+title_color = "white"
+subtitle_color = "0xFFE08A"
+title_y = 165
+subtitle_y = 305

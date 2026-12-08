@@ -19,6 +19,8 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, TypeVar, get_origin, get_type_hints
 
+from liveclip.package import TitleOverlay
+
 __all__ = [
     "ConfigError",
     "CutConfig",
@@ -27,6 +29,8 @@ __all__ = [
     "GapCompositeConfig",
     "LedgerConfig",
     "MatchConfig",
+    "PackageConfig",
+    "PreselectConfig",
     "ScanConfig",
     "SegmentConfig",
     "load_config",
@@ -111,6 +115,62 @@ class SegmentConfig:
     min_style_seconds: float = 300.0
     max_style_seconds: float = 1200.0
     gap_composite: GapCompositeConfig = field(default_factory=GapCompositeConfig)
+
+
+@dataclass(frozen=True, slots=True)
+class PreselectConfig:
+    """环节 2.5：预选择（ADR-013 决策 6）。
+
+    **业务判据阈值全在这里** —— 改这些值等于改产品定义（STD-002），
+    必须人审。
+
+    :param quota: 每场配额。**上限而非目标**（ADR-013 决策 2）
+    :param empty_ratio_threshold: R2 空镜占比阈值
+    :param chat_ratio_threshold: R3 闲聊占比阈值
+    :param min_dense_seconds: R4 卖点密集区间最短秒数
+    :param static_threshold: 静止判定的运动量阈值（与 ADR-011 的 gap 同值）
+    :param static_min_run_seconds: 静止判定要求的**连续**时长
+    :param target_min_seconds: 理想时长下界（超出即产生 dur_penalty）
+    :param target_max_seconds: 理想时长上界
+    :param weight_dense: 打分权重 —— 卖点密度
+    :param weight_style: 打分权重 —— 主推时长
+    :param weight_chat: 打分权重 —— 闲聊占比
+    :param weight_dur: 时长偏离惩罚权重
+    """
+
+    quota: int = 5
+    empty_ratio_threshold: float = 0.30
+    chat_ratio_threshold: float = 0.50
+    min_dense_seconds: float = 3.0
+    static_threshold: float = 2.0
+    static_min_run_seconds: float = 5.0
+    target_min_seconds: float = 25.0
+    target_max_seconds: float = 60.0
+    weight_dense: float = 0.5
+    weight_style: float = 0.3
+    weight_chat: float = 0.2
+    weight_dur: float = 0.2
+
+
+@dataclass(frozen=True, slots=True)
+class PackageConfig:
+    """环节 3：包装与标题覆盖（ADR-012）。
+
+    :param enable_quick_cut: 文字快剪。1 = 开（实测精简 19%）
+    :param lang: 客户端语言（**不影响字幕语言**）
+    :param template_material_id: 模板 ID。**默认空 = 随机**
+        （用户 2026-12-08 定：锁未经比选的模板是伪确定性）
+    :param wait_timeout: 等成片的超时秒数。超时返回 ``submitted``，**不重发**
+    :param dry_run: 默认 True —— 只预检，不提交不扣费
+    :param overlay: 标题覆盖矩形（**必须可配置** —— 随机模板下位置不同）
+    """
+
+    enable_quick_cut: int = 1
+    lang: str = "zh-Hans"
+    template_material_id: str = ""
+    wait_timeout: float = 600.0
+    dry_run: bool = True
+    overlay: TitleOverlay = field(default_factory=TitleOverlay)
 
 
 @dataclass(frozen=True, slots=True)

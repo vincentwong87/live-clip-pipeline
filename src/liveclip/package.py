@@ -669,13 +669,22 @@ def package_many(
     *,
     dry_run: bool = False,
     stop_on_failure: bool = True,
+    overlay: TitleOverlay | None = None,
+    enable_quick_cut: int = 1,
+    lang: str = "zh-Hans",
+    template_material_id: str | None = None,
+    wait_timeout: float = 600.0,
+    ledger_path: Path | None = None,
 ) -> list[PackageResult]:
     """**顺序**包装多条（ADR-013 决策 6 Step 6：不并发）。
 
     :param items: 每项含 ``clip`` / ``ledger_key`` / ``title`` / 可选 ``subtitle``
     :param stop_on_failure: True 时单条失败立即停（默认）；
         False 时继续下一条
+    :param ledger_path: 台账文件路径。给了就在成功后写进去
     """
+    writer = _make_ledger_writer(ledger_path) if ledger_path else None
+
     results: list[PackageResult] = []
     for item in items:
         try:
@@ -685,8 +694,13 @@ def package_many(
                 ledger_key=str(item["ledger_key"]),
                 title=str(item.get("title", "")),
                 subtitle=str(item.get("subtitle", "")),
+                overlay=overlay,
+                enable_quick_cut=enable_quick_cut,
+                lang=lang,
+                template_material_id=template_material_id,
                 dry_run=dry_run,
-                ledger_writer=item.get("ledger_writer"),
+                wait_timeout=wait_timeout,
+                ledger_writer=writer,
             )
         except PackageError as exc:
             results.append(
@@ -706,3 +720,43 @@ def package_many(
         if result.status == "failed" and stop_on_failure:
             break
     return results
+
+
+def _make_ledger_writer(ledger_path: Path) -> Any:
+    """造一个台账写入回调（成功后才调用）。
+
+    **幂等**：同 key 已存在时 ``edited_count += 1``，而不是覆盖成 1。
+    """
+
+    def _write(key: str, record: dict[str, Any]) -> None:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        entries: dict[str, Any] = {}
+        if ledger_path.exists():
+            try:
+                loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    entries = {k: v for k, v in loaded.items() if isinstance(v, dict)}
+            except (OSError, json.JSONDecodeError):
+                entries = {}
+
+        existing = entries.get(key, {})
+        count = 0
+        try:
+            count = int(existing.get("edited_count", 0))
+        except (TypeError, ValueError):
+            count = 0
+
+        clip_paths = list(existing.get("clip_paths", []) or [])
+        clip_paths.append(record.get("clip_paths", [""])[0])
+
+        entries[key] = {
+            "edited_count": count + 1,
+            "last_edited_at": record.get("last_edited_at", ""),
+            "source_session": record.get("source_session", ""),
+            "clip_paths": clip_paths,
+        }
+        ledger_path.write_text(
+            json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+    return _write
