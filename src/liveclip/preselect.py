@@ -127,16 +127,20 @@ class Segment:
 
     @property
     def ledger_key(self) -> str:
-        """台账 key。
+        """台账 key = **场次ID + 款起始时间戳**（ADR-013 决策 6 Step 2）。
 
-        **V1 退化方案**（ADR-013 决策 6 Step 2 未决项）：
-        SKU 自动匹配没有可靠方案，故用 ``场次ID + 款起始时间戳`` 作 key，
-        SKU 由人工在确认环节补。
+        ⚠️ **不因 ``style_code`` 有值就改用它** —— 那会让 key 变成
+        「纯款号」，**跨场去重就失效了**（不同场的同一款会撞在一起，
+        而同一场里同款两段又会被误判成同一款）。
 
-        ``style_code`` 有值时优先用它 —— 人工补过就能精确去重。
+        ADR-013 的 V1 退化方案明写：SKU 由人工在确认环节补进台账的
+        ``sku`` 字段，**key 一律用「场次ID + 款起始时间戳」**。
+        人工补的款号让**人**能认出重复，靠的是台账里的 ``sku`` 字段，
+        不是靠 key 的构造方式。
+
+        段起始时间戳用**款起始时间**（``start``）—— 即该款出现在本场的
+        哪个时刻，这是 ADR 说的「款起始时间戳」。
         """
-        if self.style_code:
-            return self.style_code
         return f"{self.session_id}@{self.start:.3f}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -660,7 +664,19 @@ def _max_dense_seconds(segment: Segment, analysis: AnalysisResult) -> float:
 
 
 def _style_seconds(segment: Segment, analysis: AnalysisResult) -> float:
-    """款在镜头时长：段内重叠最多的款的时长（**不超段长**）。"""
+    """款在镜头时长 = **款边界跨度**（ADR-013 决策 3 信号表）。
+
+    ⚠️ **不是「与本段重叠的时长」** —— ADR 的原文是「款边界跨度」，
+    即该款从出现到消失的整段时长。
+
+    **为什么不用重叠时长**：段内多款时（R1 会剔除）本无差别；但一段只
+    含某款的一部分时（如款从 0s 讲到 120s，本段只切到 0–40s），
+    重叠时长只有 40s，跨度却是 120s。ADR 的信号表明确写「款边界跨度
+    （chat 分析 + 本地 motion）」，且理由是「**主播停留越久 = 主推程度越高**」
+    —— 主推程度由款的完整跨度体现，不由本段切到了多少体现。
+
+    取段内**重叠最多的款**的完整跨度（该款可能延伸出本段之外）。
+    """
     overlapping = analysis.styles_overlapping(segment.start, segment.end)
     if not overlapping:
         return 0.0
@@ -669,7 +685,7 @@ def _style_seconds(segment: Segment, analysis: AnalysisResult) -> float:
         return min(style.end, segment.end) - max(style.start, segment.start)
 
     best = max(overlapping, key=overlap_seconds)
-    return min(best.duration, segment.duration)
+    return best.duration
 
 
 def _dur_penalty(duration: float, target: tuple[float, float]) -> float:

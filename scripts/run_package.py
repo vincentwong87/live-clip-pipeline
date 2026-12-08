@@ -70,12 +70,31 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="标题覆盖配置 JSON（覆盖 config.toml）",
     )
+    parser.add_argument(
+        "--set-sku",
+        default=None,
+        metavar="KEY=SKU",
+        help="人工补台账的 sku 字段（如 20261207@0.000=769-25069），不跑包装",
+    )
+    parser.add_argument(
+        "--list-ledger",
+        action="store_true",
+        help="列台账：按 sku 分组标出重复剪过的款，不跑包装",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     ws = Workspace(root=args.root)
+
+    # ── 人工补 sku（ADR-013 V1 退化方案的落点）────────────────────────
+    if args.set_sku:
+        return _set_sku(ws.ledger / "edited.json", args.set_sku)
+
+    # ── 查台账里的重复款 ───────────────────────────────────────────────
+    if args.list_ledger:
+        return _list_ledger(ws.ledger / "edited.json")
 
     try:
         cfg: PackageConfig = load_step_config(  # type: ignore[assignment]
@@ -152,6 +171,102 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_FAILED
 
     print(f"\n✅ 完成 {len(results)} 条" + ("（dry-run，未扣费）" if dry_run else ""))
+    return EXIT_OK
+
+
+def _list_ledger(ledger_path: Path) -> int:
+    """列台账，按 sku 分组标出**重复剪过**的款。
+
+    **这正是 V1 跨场去重的实际形态**：key 是时间戳（去不掉），
+    人工补的 sku 在这里才发挥作用 —— **靠人看这份清单**。
+    """
+    if not ledger_path.exists():
+        print(f"台账不存在（还没有剪过任何条）：{ledger_path}")
+        return EXIT_OK
+
+    try:
+        payload = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"硬失败：台账读取失败 —— {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    if not isinstance(payload, dict):
+        print("硬失败：台账根节点必须是对象", file=sys.stderr)
+        return EXIT_FAILED
+
+    by_sku: dict[str, list[str]] = {}
+    unknown = 0
+    for key, entry in payload.items():
+        if not isinstance(entry, dict):
+            continue
+        sku = str(entry.get("sku", "") or "")
+        if not sku:
+            unknown += 1
+            continue
+        by_sku.setdefault(sku, []).append(key)
+
+    print(f"台账共 {len(payload)} 条 ｜ 已补 sku {len(payload) - unknown} 条 ｜ 未补 {unknown} 条")
+    if unknown:
+        print(f"（未补 sku 的 {unknown} 条无法参与跨场去重 —— 用 --set-sku 补）")
+
+    duplicates = {sku: keys for sku, keys in by_sku.items() if len(keys) > 1}
+    if duplicates:
+        print("\n⚠️ 重复剪过的款（跨场去重的实际依据）：")
+        for sku, keys in sorted(duplicates.items()):
+            print(f"  {sku} × {len(keys)}")
+            for key in sorted(keys):
+                entry = payload[key]
+                print(
+                    f"    {key}  {entry.get('last_edited_at', '')}  "
+                    f"场次 {entry.get('source_session', '')}"
+                )
+    else:
+        print("\n（暂无重复款）")
+    return EXIT_OK
+
+
+def _set_sku(ledger_path: Path, assignment: str) -> int:
+    """人工补台账的 ``sku`` 字段。
+
+    **ADR-013 V1 退化方案的落点**：台账 key 是「场次ID + 款起始时间戳」，
+    跨场同款去不掉 ⇒ 人工补 sku，靠**人比对台账里的 sku 字段**识别重复。
+
+    不做自动匹配 —— ADR-013 未决项明写「无可靠方案」。
+    """
+    if "=" not in assignment:
+        print("参数错误：--set-sku 格式为 KEY=SKU（如 20261207@0.000=769-25069）", file=sys.stderr)
+        return EXIT_USAGE
+
+    key, _, sku = assignment.partition("=")
+    key = key.strip()
+    sku = sku.strip()
+    if not key or not sku:
+        print("参数错误：--set-sku 的 key 与 sku 都不能为空", file=sys.stderr)
+        return EXIT_USAGE
+
+    if not ledger_path.exists():
+        print(f"硬失败：台账不存在 {ledger_path}", file=sys.stderr)
+        return EXIT_FAILED
+
+    try:
+        payload = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"硬失败：台账读取失败 —— {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    if not isinstance(payload, dict):
+        print("硬失败：台账根节点必须是对象", file=sys.stderr)
+        return EXIT_FAILED
+
+    entry = payload.get(key)
+    if not isinstance(entry, dict):
+        print(f"硬失败：台账里没有 {key}", file=sys.stderr)
+        return EXIT_FAILED
+
+    old = entry.get("sku", "")
+    entry["sku"] = sku
+    ledger_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"✅ {key}：sku {old or '(空)'} → {sku}")
     return EXIT_OK
 
 

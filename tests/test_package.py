@@ -433,3 +433,27 @@ def test_ledger_writer_preserves_other_keys(tmp_path: Path) -> None:
     payload = json.loads(ledger.read_text(encoding="utf-8"))
     assert payload["other"]["edited_count"] == 5
     assert payload["k1"]["edited_count"] == 1
+
+
+def test_ledger_entry_has_sku_placeholder(tmp_path: Path) -> None:
+    """台账条目必须有 ``sku`` 字段（空位）—— 人工补款号的落点。
+
+    没这个字段，人工补的款号就没地方落 ⇒ 跨场去重彻底失效。
+    """
+    from liveclip.package import _make_ledger_writer
+
+    ledger = tmp_path / "edited.json"
+    write = _make_ledger_writer(ledger)
+    write(
+        "20261207@0.000",
+        {
+            "edited_count": 1,
+            "last_edited_at": "2026-12-08",
+            "source_session": "20261207",
+            "clip_paths": ["a.mp4"],
+        },
+    )
+
+    payload = json.loads(ledger.read_text(encoding="utf-8"))
+    assert "sku" in payload["20261207@0.000"]
+    assert payload["20261207@0.000"]["sku"] == ""

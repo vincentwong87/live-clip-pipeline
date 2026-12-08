@@ -754,6 +754,11 @@ def _make_ledger_writer(ledger_path: Path) -> Any:
             "last_edited_at": record.get("last_edited_at", ""),
             "source_session": record.get("source_session", ""),
             "clip_paths": clip_paths,
+            # ⚠️ **sku 留空位**（ADR-013 决策 6 Step 2 / 未决项）：
+            # V1 的台账 key 是「场次ID + 款起始时间戳」，跨场同款去不掉 ——
+            # 人工补上 sku 后，**靠人比对台账里的 sku 字段**识别重复款。
+            # 没有这个字段，人工补的款号就没地方落 ⇒ 去重彻底失效。
+            "sku": existing.get("sku", ""),
         }
         ledger_path.write_text(
             json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

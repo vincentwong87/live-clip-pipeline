@@ -278,15 +278,43 @@ def test_r4_accepts_exactly_3_seconds() -> None:
 
 def test_r5_rejects_already_edited() -> None:
     """R5：台账 edited_count >= 1 → 剔除，带 R5。"""
-    seg = _seg(1, 0.0, 40.0, style_code="101-ZLC26523")
+    seg = _seg(1, 0.0, 40.0)
     analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
-    ledger = EditedLedger(entries={"101-ZLC26523": {"edited_count": 2}})
+    # key = 场次ID + 款起始时间戳（ADR-013 决策 6 Step 2）
+    ledger = EditedLedger(entries={"20261207@0.000": {"edited_count": 2}})
     report = preselect([seg], analysis, ledger, MotionSamples())
 
     assert report.selected_count == 0
     rejected = report.rejected[0]
     assert rejected.reason == RejectReason.ALREADY_EDITED == "R5"
     assert "已剪 2 次" in rejected.detail
+
+
+def test_ledger_key_never_uses_style_code() -> None:
+    """⚠️ key **一律**用「场次ID + 款起始时间戳」，即使款号已知。
+
+    若 key 用纯款号：不同场的同一款会撞在一起（误判已剪），
+    同一场里同款两段也会被误判成同一款。ADR-013 的 V1 退化方案明写
+    「key 用场次ID + 款起始时间戳，SKU 由人工补进台账的 sku 字段」。
+    """
+    seg = _seg(1, 0.0, 40.0, style_code="101-ZLC26523")
+    assert seg.ledger_key == "20261207@0.000"
+
+    # 有款号时也不该因为款号而改变 key
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
+    ledger = EditedLedger(entries={"101-ZLC26523": {"edited_count": 3}})
+    report = preselect([seg], analysis, ledger, MotionSamples())
+    # 台账里只有款号、没有该 key ⇒ 不该被 R5 命中
+    assert report.selected_count == 1
+
+
+def test_ledger_key_distinguishes_same_style_in_two_sessions() -> None:
+    """同款在不同场是两个 key（跨场去重靠台账的 sku 字段人工比对，不靠 key）。"""
+    a = _seg(1, 0.0, 40.0, session_id="20261207")
+    b = _seg(1, 0.0, 40.0, session_id="20261208")
+    assert a.ledger_key != b.ledger_key
+    assert a.ledger_key == "20261207@0.000"
+    assert b.ledger_key == "20261208@0.000"
 
 
 def test_r5_uses_session_and_timestamp_when_no_sku() -> None:
@@ -307,6 +335,37 @@ def test_r5_not_triggered_when_edited_count_zero() -> None:
     ledger = EditedLedger(entries={"A001": {"edited_count": 0}})
     report = preselect([seg], analysis, ledger, MotionSamples())
     assert report.selected_count == 1
+
+
+def test_style_seconds_is_style_boundary_span() -> None:
+    """⚠️ 「款在镜头时长」= **款边界跨度**（ADR-013 决策 3 信号表）。
+
+    款从 0s 讲到 120s、本段只切到 0–40s 时：
+    跨度 = 120s（主推程度），重叠时长 = 40s（只切到多少）。
+    ADR 写的是「款边界跨度」，理由是「主播停留越久 = 主推程度越高」。
+    """
+    seg = _seg(1, 0.0, 40.0)
+    analysis = _analysis(styles=(_one_style(0.0, 120.0, (5.0, 30.0)),))
+    report = preselect([seg], analysis, EditedLedger(), MotionSamples())
+
+    assert report.selected[0].style_seconds == pytest.approx(120.0)
+    # 同时确认它没被当成"本段切到了多少"（40s）
+    assert report.selected[0].style_seconds != pytest.approx(40.0)
+
+
+def test_style_seconds_uses_widest_overlapping_style() -> None:
+    """段内多款时取重叠最多的那款的跨度（R1 会先剔掉多款段，这里测底层取值）。"""
+    seg = _seg(1, 0.0, 100.0)
+    analysis = _analysis(
+        styles=(
+            _one_style(0.0, 30.0, (5.0, 20.0)),     # 重叠 30s
+            _one_style(30.0, 100.0, (35.0, 95.0)),  # 重叠 70s，更长
+        )
+    )
+    # R1 会剔除（2 款），所以这里直接验证内部取值
+    from liveclip.preselect import _style_seconds
+
+    assert _style_seconds(seg, analysis) == pytest.approx(70.0)
 
 
 # ── 时长不是硬剔除（spec §3.3）─────────────────────────────────────────
