@@ -17,9 +17,9 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 __all__ = [
     "UploadBlocked",

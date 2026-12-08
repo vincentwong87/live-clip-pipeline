@@ -1,0 +1,79 @@
+# liveclip 配置文件
+#
+# **只放参数，不放顺序**（ADR-006 决策 2）—— 编排由人用 shell `&&` 串。
+#
+# **阈值全部外置到这里**（ADR-011 决策 3）：改这些值等于改业务判据，
+# 必须人审（spec §4.1「业务规则外置 + 人工确认」）。
+# 代码里的 dataclass 只是**默认值**，本文件省略即用默认 —— 默认值只有一处真相。
+
+[steps.download]
+# 分片大小（字节）。ADR-004 决策 5：单片重试代价小，812MB ≈ 102 片
+chunk_bytes = 8388608
+# 单片重试上限。**仅对可重试错误**（超时 / 连接重置 / 5xx）
+max_attempts = 3
+backoff_base = 2.0
+# 建连超时（秒）
+connect_timeout = 15.0
+# 读超时（秒）—— **卡住判定线**，浏览器没有这条线
+read_timeout = 30.0
+
+[steps.segment]
+# 切分策略名。gap_composite = 空档两端即边界（ADR-011 决策 1）
+strategy = "gap_composite"
+# 单款时长下界（秒）。低于此值记警告（spec §3.3 环节 2）
+min_style_seconds = 300
+# 单款时长上界（秒）。高于此值记警告
+max_style_seconds = 1200
+
+[steps.segment.gap_composite]
+# 信号检测器列表。**这里是插拔点** —— 新场景只需增删信号或改组合方式，
+# 切分逻辑（空档两端即边界）完全不动（ADR-011 决策 3）。
+# 当前只实现 static_frame；ASR 后续作为交叉验证信号接入（ADR-011 决策 4）。
+signals = ["static_frame"]
+# 组合方式：all = 交集（宁漏勿错）/ any = 并集（宁多勿漏）
+combine = "all"
+# 空档至少多久才算换款（秒）。来自用户口述的领域事实（换款时人离开镜头 ≥5s）
+min_gap_seconds = 5.0
+# 帧间运动量阈值。**低于**此值视为画面静止。
+# 实测依据（2026-12-07，data/raw/20261207.mp4 1fps 全场扫描 + 目视标注 58 帧）：
+#   无人在场  YAVG 中位 0.387、最大 14.370（含镜头平移造成的高运动）
+#   有人在场  YAVG 最小 3.623、中位 15.801
+# 单帧层面有重叠，但**连续 ≥5s 静止**在实测中零漏检 —— 连续性是有效性来源。
+motion_threshold = 2.0
+# 运动量采样帧率。1.0 = 每秒一帧。再密会显著变慢（3636s 视频当前约 40s 扫完）
+sample_fps = 1.0
+
+[steps.cut]
+# true = 重编码（切点精确，与 segments/*.json 的起止对齐）
+# false = 流复制（快，但切点只能落在关键帧上）
+reencode = true
+preset = "veryfast"
+crf = 20
+audio_codec = "aac"
+
+[steps.gallery]
+# 飞书选品表（**只读**，spec §4.1：写回/改价/改库存仍然 Out）
+base_id = "Aet0bN2iQaes0BsbjX1cOzNMnT1"
+table_id = "tblNJUtjqq1EhAPZ"
+page_size = 100
+# 是否下载主图。False = 只拉清单不下图
+download_images = true
+
+[steps.match]
+# off = 完全不跑（款恒为未匹配，主流程零影响零开销）
+# llm = MiniMax-M4 n×m 批量判定（默认）
+# embedding = ADR-005 兜底路线，**Step 1 不装 embedding 依赖**（P-8）
+mode = "llm"
+# **必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、推理被截断、content 返回空
+# （ADR-007 代价表）
+max_tokens = 8000
+# 一次调用喂几帧（ADR-009）
+frames_per_call = 6
+model = "MiniMax-M4"
+
+[steps.ledger]
+# 累计出片数提醒阈值。同款 ≥ 此值 → 提醒「已剪过 N 次」（spec §3.7）
+min_clip_count = 3
+# 时间间隔强提醒阈值（天）。**首跑不设** —— 无基线，只记录间隔天数分布，
+# 第二场起启用（台账 T18）。改动这个值等于改业务判据，须人审。
+# min_gap_days = 7

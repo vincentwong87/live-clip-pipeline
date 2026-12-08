@@ -4,6 +4,8 @@ __pycache__/
 .venv/
 .mypy_cache/
 .pytest_cache/
+.pytest_tmp/
+.pytest-tmp/
 .ruff_cache/
 *.egg-info/
 build/
@@ -26,16 +28,14 @@ runs/
 .env.*
 *.env
 
-# PoC 产物：模型 / 图库 / 实验材料（均可由脚本再生）
-poc/models/
-poc/cache/
-poc/llm_poc/material/
+# archive/ 里 PoC 的可再生产物：模型 / 图库 / 实验材料 / 虚拟环境
+archive/poc/models/
+archive/poc/cache/
+archive/poc/llm_poc/material/
+archive/poc/.venv/
 
 # 工具锁残留
 *.stale
-
-# 独立仓库（零 commit，避免记成坏 gitlink）
-live-clip-pipeline/
 
 # 工具链投影，与本项目无关
 .agents/

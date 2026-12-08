@@ -49,7 +49,7 @@ def ffmpeg_binary() -> str:
             "imageio-ffmpeg 未安装，无法定位 ffmpeg 二进制；请用 `uv sync` 安装依赖"
         ) from exc
 
-    return imageio_ffmpeg.get_ffmpeg_exe()
+    return str(imageio_ffmpeg.get_ffmpeg_exe())
 
 
 def _env_path(name: str) -> str | None:

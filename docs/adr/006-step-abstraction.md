@@ -2,10 +2,10 @@
 
 **状态**：accepted
 **日期**：2026-12-06
-**关联**：plan §3 技术架构；[ADR-008](008-data-contract.md)（数据契约）；[STD-002](../standards/cross-cutting-and-testing.md)（横切与测试分层）
+**关联**：plan §3 技术架构；[ADR-008](008-data-contract.md)（数据契约）；[STD-002](../standards/cross-cutting-and-testing.md)（横切与测试分层）；[STD-004](../standards/004-step-contract-semantics.md)（三个参数的具体语义）
 **影响范围**：全部模块签名、目录结构、CLI 形态
 
-> 原 ADR-006 含 5 个主题，已拆分：数据契约 → [ADR-008](008-data-contract.md)；横切四文件与测试分层 → [STD-002](../standards/cross-cutting-and-testing.md)。本文件只留步骤抽象与编排。
+> 原 ADR-006 含 5 个主题，已拆分：数据契约 → [ADR-008](008-data-contract.md)；横切四文件与测试分层 → [STD-002](../standards/cross-cutting-and-testing.md)；三个参数的具体语义 → [STD-004](../standards/004-step-contract-semantics.md)。本文件只留步骤抽象、编排，以及**契约形态的选型论证**。
 
 ---
 
@@ -43,7 +43,18 @@ STEPS: dict[str, StepFn] = {
 | **entry points** | 那是给"第三方分发插件"用的，单仓库零收益，且 mypy 看不见 |
 | **Protocol + DI 容器** | 签名固定成三项就够；容器是为"多实现并存 + 生命周期"准备的，本项目两者都不需要 |
 
-**硬规定**：签名**只有三项**（Workspace / StepConfig / ReportWriter）。**step 之间只传路径，不传业务数据** —— 防止长出"万能 `StepContext`"（塞满路径/配置/报告的袋子，耦合比现在更隐蔽）。
+**硬规定**：签名**只有三项**（Workspace / StepConfig / ReportWriter）。**step 之间只传路径，不传业务数据** —— 防止长出"万能 `StepContext`"（塞满路径/配置/报告的袋子，耦合比现在更隐蔽）。三个参数各自的具体语义见 [STD-004](../standards/004-step-contract-semantics.md)。
+
+**契约形态的备选与否决理由**（与上面"步骤抽象"的备选同属一个决策族 —— 都是"代码怎么组织"）：
+
+| 方案 | 否决理由 |
+|---|---|
+| **全局 `Config` 大 dataclass 传给所有步骤** | 字段互相污染；新增步骤要改全局类 |
+| **`StepOutcome` 用异常表达失败** | 警告与"部分成功"无法用异常表达；退出码映射会散落到 CLI 层 |
+| **`StepOutcome` 增加 `partial` 第四态** | 退出码语义分叉（STD-002 禁止）；"部分成功"本质是"有警告的 ok" |
+| **`Workspace` 派生到文件名（`ws.raw_mp4(replay_id)`）** | 文件名规则属业务语义；违反 ADR-003"无行为" |
+| **`StepOutcome` 带 `data: dict` 传业务数据** | 直接违反"只传路径"；诱导内存传数据绕过文件契约 |
+| **等 V1a 写完再定契约** | 现有 CLI 调用点各不相同，越晚定改动面越大 |
 
 ### 2. 编排：人就是编排器，不写编排层
 
@@ -103,5 +114,6 @@ STEPS: dict[str, StepFn] = {
 
 - **多租户预留**：ADR-003（`workspace.py` 的租户语义）。
 - **数据契约与"待确认"类型**：ADR-008。
+- **三个参数（`Workspace` / `StepConfig` / `StepOutcome` / `ReportWriter`）的具体语义**：STD-004。
 - **横切四文件与测试分层**：STD-002。
 - **下载路线**：ADR-004（其"不可进 CI"直接决定测试分层）。

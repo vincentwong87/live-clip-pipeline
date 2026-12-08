@@ -1,0 +1,96 @@
+"""步骤：下载回放（spec 环节 1，ADR-004 决策 5）。
+
+**幂等键 = 平台回放 ID**（spec §3.5）：已存在且校验通过 → 跳过。
+
+**风控红线**（ADR-004 决策 4，写进代码不靠人记得）：
+- 只读：不点任何写操作按钮
+- 不自动登录：登录态失效 → 硬失败停止 + 明确提示人工重新登录
+- 验证码 / 滑块 → 立即停止自动化
+
+URL 从环境变量读（``LIVECLIP_REPLAY_URL``），**签名 URL 不进命令行**，
+避免出现在 shell history。
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from liveclip.config import DownloadConfig
+from liveclip.errors import HardFailure
+from liveclip.outcome import StepOutcome
+from liveclip.report import ReportWriter
+from liveclip.workspace import Workspace
+
+__all__ = ["URL_ENV", "run"]
+
+#: 回放 URL 的环境变量名
+URL_ENV = "LIVECLIP_REPLAY_URL"
+
+
+def run(
+    ws: Workspace,
+    cfg: DownloadConfig,
+    report: ReportWriter,
+    *,
+    replay_id: str | None = None,
+    url: str | None = None,
+) -> StepOutcome:
+    """下载回放到 ``data/raw/<replay_id>.mp4``。
+
+    :param replay_id: 平台回放 ID。省略则取环境变量 ``LIVECLIP_REPLAY_ID``
+    :param url: 回放直链。省略则取环境变量 ``LIVECLIP_REPLAY_URL``
+    """
+    replay_id = replay_id or os.environ.get("LIVECLIP_REPLAY_ID")
+    url = url or os.environ.get(URL_ENV)
+    if not replay_id:
+        raise HardFailure("未提供回放 ID：请用 --replay 或设置环境变量 LIVECLIP_REPLAY_ID")
+    if not url:
+        raise HardFailure(f"未提供回放 URL：请用 --url 或设置环境变量 {URL_ENV}")
+
+    from liveclip.download import DownloadError, fetch_replay
+    from liveclip.ffmpeg import FfmpegError, run_ffmpeg
+
+    dest = ws.raw / f"{replay_id}.mp4"
+
+    def verify(path: Path) -> None:
+        """完整解码校验（spec §3.3 环节 1：文件可完整解码）。"""
+        run_ffmpeg(["-v", "error", "-i", str(path), "-f", "null", "-"], timeout=3600.0)
+
+    try:
+        result = fetch_replay(
+            url,
+            dest,
+            chunk_bytes=cfg.chunk_bytes,
+            max_attempts=cfg.max_attempts,
+            backoff_base=cfg.backoff_base,
+            connect_timeout=cfg.connect_timeout,
+            read_timeout=cfg.read_timeout,
+            user_agent=cfg.user_agent,
+            verify=verify,
+        )
+    except DownloadError as exc:
+        raise HardFailure(f"回放下载失败: {exc}") from exc
+    except FfmpegError as exc:
+        raise HardFailure(f"回放解码校验失败: {exc}") from exc
+
+    if result.skipped:
+        report.success("download", replay_id, "幂等命中，已存在且校验通过，跳过")
+        return StepOutcome(
+            status="ok",
+            exit_code=0,
+            skipped=(result.path,),
+            message=f"幂等命中，跳过下载（{result.path.name}）",
+        )
+
+    report.success(
+        "download", replay_id,
+        f"下载完成 {result.total_bytes / 1048576:.1f}MB（{result.chunks_downloaded}/{result.chunks_total} 片）",
+        path=str(result.path), bytes=result.total_bytes, attempts=result.attempts,
+    )
+    return StepOutcome(
+        status="ok",
+        exit_code=0,
+        artifacts=(result.path,),
+        message=f"下载完成 {result.total_bytes / 1048576:.1f}MB",
+    )

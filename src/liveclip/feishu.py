@@ -1,0 +1,311 @@
+"""飞书多维表格**只读**读取（plan §6.4 / ADR-007 决策 4）。
+
+**只读红线**（spec §4.1「商品清单只读读取（飞书多维表格）」）：
+
+> 允许**只读**读取，用作环节 2 的候选清单。**写回、改价、改库存仍然 Out**。
+> 历史脚本里的 ``write_records`` / ``upload_media`` **一律不得复用**。
+
+本模块**只有读接口** —— 没有 ``write_records``、没有 ``upload_media``、
+没有任何 POST 到 bitable 写端点的调用。这是刻意的：红线不能靠"记得别调"，
+要靠**根本没有那个函数**。
+
+**凭据不落盘、不进配置文件**（spec §4.1「复用当前浏览器 cookie」的精神）：
+凭据从环境变量读，读不到就报错，不写任何 ``.env``、不写 ``config.toml``。
+
+**数据外传边界**（spec §4.1）：本模块只读**本地**，不外传任何东西。
+真正会外传的是匹配环节（帧图 + 候选图发给 LLM）—— 那里的边界在
+:mod:`liveclip.match` 里强制执行。
+
+纯 IO 模块：不写文件、不调模型；落盘由调用方决定。
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "FeishuError",
+    "Product",
+    "download_image",
+    "fetch_products",
+    "gallery_index_path",
+    "load_gallery_index",
+    "save_gallery_index",
+]
+
+#: 飞书开放平台 API 根
+API_BASE = "https://open.feishu.cn/open-apis"
+
+#: 凭据的环境变量名
+ENV_APP_ID = "FEISHU_APP_ID"
+ENV_APP_SECRET = "FEISHU_APP_SECRET"
+
+#: 默认的 Base / 表（spec §6 已确认的事实）
+DEFAULT_BASE_ID = "Aet0bN2iQaes0BsbjX1cOzNMnT1"
+DEFAULT_TABLE_ID = "tblNJUtjqq1EhAPZ"
+
+
+class FeishuError(RuntimeError):
+    """飞书只读接口调用失败。"""
+
+
+@dataclass(frozen=True, slots=True)
+class Product:
+    """选品表里的一行 = **一款**。
+
+    STD-003 §1：飞书选品表的 ``sku`` 字段存的是**款式编号（款）**，不是商品编码。
+    该表一行 = 一款。
+
+    :param sku: 款号（款式编号，不含色码）
+    :param name: 商品名
+    :param category: 品类
+    :param status: 状态字段（多选，可能为空）
+    :param image_tokens: 附件的 file_token 列表
+    :param image_paths: 已缓存到本地的图片路径
+    """
+
+    sku: str
+    name: str
+    category: str
+    status: tuple[str, ...] = field(default_factory=tuple)
+    image_tokens: tuple[str, ...] = field(default_factory=tuple)
+    image_paths: tuple[Path, ...] = field(default_factory=tuple)
+
+    @property
+    def has_image(self) -> bool:
+        """是否有主图。**无图款只提示、不阻断**（spec §6「无图款」）。"""
+        return bool(self.image_tokens)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sku": self.sku,
+            "name": self.name,
+            "category": self.category,
+            "status": list(self.status),
+            "image_tokens": list(self.image_tokens),
+            "image_paths": [str(p) for p in self.image_paths],
+        }
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> Product:
+        return cls(
+            sku=str(row.get("sku", "")),
+            name=str(row.get("name", "")),
+            category=str(row.get("category", "")),
+            status=tuple(str(s) for s in row.get("status", []) or []),
+            image_tokens=tuple(str(t) for t in row.get("image_tokens", []) or []),
+            image_paths=tuple(Path(p) for p in row.get("image_paths", []) or []),
+        )
+
+
+def _credentials() -> tuple[str, str]:
+    """读凭据。
+
+    **不落盘、不进配置文件**（spec §4.1）。读不到就报错 ——
+    静默用空凭据只会换来一个更难懂的错误。
+    """
+    app_id = os.environ.get(ENV_APP_ID, "").strip()
+    app_secret = os.environ.get(ENV_APP_SECRET, "").strip()
+    if not app_id or not app_secret:
+        raise FeishuError(
+            f"缺少飞书凭据：请设置环境变量 {ENV_APP_ID} 与 {ENV_APP_SECRET}。"
+            "凭据不落盘、不进配置文件（spec §4.1）"
+        )
+    return app_id, app_secret
+
+
+def _tenant_token(client: Any) -> str:
+    """取 tenant_access_token（自建应用）。"""
+    app_id, app_secret = _credentials()
+    resp = client.post(
+        f"{API_BASE}/auth/v3/tenant_access_token/internal",
+        json={"app_id": app_id, "app_secret": app_secret},
+        timeout=20,
+    )
+    if resp.status_code != 200:
+        raise FeishuError(f"取 tenant_access_token 失败：HTTP {resp.status_code}")
+    body = resp.json()
+    if body.get("code") != 0:
+        raise FeishuError(f"取 tenant_access_token 失败：{body.get('msg')}")
+    return str(body["tenant_access_token"])
+
+
+def fetch_products(
+    base_id: str = DEFAULT_BASE_ID,
+    table_id: str = DEFAULT_TABLE_ID,
+    *,
+    page_size: int = 100,
+    client: Any | None = None,
+) -> list[Product]:
+    """**只读**拉取选品表全部记录。
+
+    分页：``page_size=100`` + ``page_token``（spec §6 已确认的读取方式）。
+
+    :param base_id: Base ID
+    :param table_id: 表 ID
+    :param page_size: 每页条数
+    :param client: 已注入的 httpx.Client（测试用）。None 则自建
+    :raises FeishuError: 接口失败 / 凭据缺失
+    """
+    import httpx
+
+    owns_client = client is None
+    if client is None:
+        client = httpx.Client(timeout=30)
+
+    try:
+        client.headers["Authorization"] = f"Bearer {_tenant_token(client)}"
+
+        out: list[Product] = []
+        page_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"page_size": page_size}
+            if page_token:
+                params["page_token"] = page_token
+            resp = client.get(
+                f"{API_BASE}/bitable/v1/apps/{base_id}/tables/{table_id}/records",
+                params=params,
+                timeout=30,
+            )
+            if resp.status_code != 200:
+                raise FeishuError(f"读记录失败：HTTP {resp.status_code}")
+            body = resp.json()
+            if body.get("code") != 0:
+                raise FeishuError(f"读记录失败：{body.get('msg')}")
+            data = body.get("data", {})
+            for item in data.get("items", []) or []:
+                product = _to_product(item.get("fields", {}) or {})
+                if product.sku:
+                    out.append(product)
+            if not data.get("has_more"):
+                break
+            page_token = data.get("page_token")
+            if not page_token:
+                break
+        return out
+    finally:
+        if owns_client:
+            client.close()
+
+
+def _to_product(fields: dict[str, Any]) -> Product:
+    """把飞书一行字段转成 :class:`Product`。"""
+    attachments = fields.get("照片") or []
+    tokens = tuple(
+        str(att.get("file_token", ""))
+        for att in attachments
+        if isinstance(att, dict) and att.get("file_token")
+    )
+    status_raw = fields.get("状态") or []
+    status: tuple[str, ...] = (
+        (status_raw,) if isinstance(status_raw, str) else tuple(str(s) for s in status_raw)
+    )
+
+    return Product(
+        sku=str(fields.get("sku", "")).strip(),
+        name=str(fields.get("商品名", "")).strip(),
+        category=str(fields.get("品类", "")).strip(),
+        status=status,
+        image_tokens=tokens,
+    )
+
+
+def download_image(
+    file_token: str,
+    out: Path,
+    *,
+    table_id: str = DEFAULT_TABLE_ID,
+    client: Any | None = None,
+) -> Path:
+    """**只读**下载一张附件图片（主图）。
+
+    走 ``drive/v1/medias/{file_token}/download`` —— 读接口。
+
+    :param file_token: 附件 token
+    :param out: 落盘路径
+    :raises FeishuError: 下载失败
+    """
+    import httpx
+
+    owns_client = client is None
+    if client is None:
+        client = httpx.Client(timeout=60)
+
+    try:
+        if "Authorization" not in client.headers:
+            client.headers["Authorization"] = f"Bearer {_tenant_token(client)}"
+        resp = client.get(
+            f"{API_BASE}/drive/v1/medias/{file_token}/download",
+            params={"extra": f'{{"bitablePerm":{{"tableId":"{table_id}"}}}}'},
+            timeout=60,
+        )
+        if resp.status_code != 200 or not resp.content:
+            raise FeishuError(
+                f"下载图片失败：HTTP {resp.status_code}（file_token={file_token[:12]}…）"
+            )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(resp.content)
+        return out
+    finally:
+        if owns_client:
+            client.close()
+
+
+# ── 图库索引（本地缓存的清单）─────────────────────────────────────────────
+
+
+def gallery_index_path(root: Path) -> Path:
+    """款图缓存的索引文件路径。
+
+    :param root: 缓存根目录（通常是 ``Workspace.cache``）
+    """
+    return root / "feishu_img" / "index.json"
+
+
+def save_gallery_index(products: Sequence[Product], root: Path) -> Path:
+    """写款图索引。
+
+    索引记 ``款号 → {图片文件名, sha256, 来源}``（ADR-007 决策 4：
+    「按款建索引，带 sha256 与来源字段」）。
+    """
+    import hashlib
+    import json
+
+    entries: list[dict[str, Any]] = []
+    for product in products:
+        for path in product.image_paths:
+            digest = ""
+            if path.exists():
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            entries.append(
+                {
+                    "sku": product.sku,
+                    "file": path.name,
+                    "sha256": digest,
+                    "source": "feishu",
+                }
+            )
+    target = gallery_index_path(root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return target
+
+
+def load_gallery_index(root: Path) -> list[dict[str, Any]]:
+    """读款图索引。索引不存在返回空列表。"""
+    import json
+
+    target = gallery_index_path(root)
+    if not target.exists():
+        return []
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return [r for r in payload if isinstance(r, dict)] if isinstance(payload, list) else []

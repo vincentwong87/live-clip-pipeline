@@ -24,14 +24,37 @@ UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple uv sync
 
 ## 目录结构
 
+**代码与文档（入 git）**
+
 | 路径 | 内容 |
 |---|---|
-| `specs/001-live-clip-pipeline/spec.md` | 需求 spec（只讲 what / why） |
-| `docs/adr/` | 架构决策留档 |
+| `specs/001-live-clip-pipeline/` | `spec.md`（what/why）+ `plan.md`（how） |
+| `docs/standards/` | 长期约定（怎么做事，不会被 supersede） |
+| `docs/research/` | 调研证据 |
+| `docs/adr/` | 架构决策留档（会被取代） |
 | `src/liveclip/` | 核心库：纯计算 + 本地文件 IO，**不含模型调用** |
-| `scripts/` | CLI 入口，可直接 `uv run python scripts/<name>.py` |
+| `src/liveclip/steps/` | 步骤层：实现 `run(ws, cfg, report) -> StepOutcome` 契约 |
+| `scripts/` | CLI 薄壳，只做参数解析 + 退出码 |
 | `tests/` | 测试断言由人写，AI 不改 |
-| `data/`、`runs/` | 本地数据，**不入 git**（红线：代码备份，数据不备份） |
+| `archive/poc/` | 已完成调研的 PoC 代码，**结论已进 docs/，不属交付物** |
+| `config.toml` | 全部阈值与策略配置（不进代码） |
+
+**数据（不入 git）**
+
+`data/` 是唯一数据根，由 `Workspace` 派生（`src/liveclip/workspace.py`）：
+
+| 路径 | 内容 | 产生者 |
+|---|---|---|
+| `data/raw/<replay_id>.mp4` | 原始回放 | `download` |
+| `data/frames/` | 抽帧 | `gallery` |
+| `data/segments/<replay_id>/plan.json` | 切分计划 + 空档 + L1 指标 | `segment` |
+| `data/clips/<replay_id>/<sku>/` | 已确认款的切片 | `cut` |
+| `data/clips/<replay_id>/_pending/<起>-<止>/` | 款号未确认的切片 | `cut` |
+| `data/unmatched/<replay_id>/` | 空档期片段 | `cut` |
+| `data/cache/` | 可再生中间产物（帧图 / 候选图） | 各步骤 |
+
+**路径约定**：所有 CLI 的 `--root` 默认 `data`，不在仓库根另建数据目录。
+文件命名规则（`<replay_id>.mp4` / `<起>-<止>`）属各步骤业务语义，不由 `Workspace` 派生。
 
 ## 核心模块
 
@@ -39,10 +62,15 @@ UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple uv sync
 |---|---|---|
 | `liveclip.probe` | 环节 1 | 媒体探测：时长 / 分辨率 / 音轨（PyAV） |
 | `liveclip.ffmpeg` | 环节 1/2/3 | 定位并调用 imageio-ffmpeg 自带二进制 |
-| `liveclip.segment` | 环节 2 | 款清单校验与切分计划生成 |
+| `liveclip.download` | 环节 1 | 分片下载 + Range 续传 + 片级重试 |
+| `liveclip.gap` | 环节 2 | 空档检测（信号 → 组合策略 → 切分，三层） |
+| `liveclip.cut` | 环节 2 | 按计划切片落盘 |
+| `liveclip.segment` | 环节 2 | 款清单校验（V1b 前的历史实现） |
+| `liveclip.match` | 环节 3 | 帧 ↔ 候选图匹配（**V1b，暂冻**） |
 | `liveclip.audit` | 环节 3/4 | 成片机械校验 + append-only 审核结论落盘 |
 | `liveclip.report` | 全环节 | 运行报告（显式列出全部成功/警告/失败条目） |
 | `liveclip.upload` | 环节 5 | 上传幂等账本与逐条记录 |
+| `liveclip.workspace` | 全环节 | 落盘路径派生（只到目录层，无行为） |
 
 ## 尚未实现（受 spec 开放问题阻塞）
 

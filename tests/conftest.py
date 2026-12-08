@@ -7,12 +7,23 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Callable
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 
 from liveclip.ffmpeg import ffmpeg_binary
+
+
+class MakeVideo(Protocol):
+    """合成视频工厂的签名（供测试文件标注 fixture 参数类型）。"""
+
+    def __call__(
+        self,
+        duration: float = ...,
+        with_audio: bool = ...,
+        name: str = ...,
+    ) -> Path: ...
 
 
 @pytest.fixture(scope="session")
@@ -22,7 +33,7 @@ def ffmpeg_path() -> str:
 
 
 @pytest.fixture(scope="session")
-def make_video(ffmpeg_path: str, tmp_path_factory: pytest.TempPathFactory) -> Callable[..., Path]:
+def make_video(ffmpeg_path: str, tmp_path_factory: pytest.TempPathFactory) -> MakeVideo:
     """生成合成视频。
 
     :param duration: 时长（秒）

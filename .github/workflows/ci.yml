@@ -14,8 +14,8 @@ concurrency:
 env:
   UV_VERSION: "0.13.13"
   PYTHON_VERSION: "3.11"
-  # CI 零模型额度消耗：显式声明无模型密钥
-  UV_NO_SYNC: "0"
+  # CI 零模型额度消耗：本 workflow 不注入任何模型密钥，也不调用任何模型 API
+  # （spec §5 Q8 的文案生成属 V1b，仅在本地运行，不进 CI）
 
 permissions:
   contents: read
@@ -40,7 +40,7 @@ jobs:
         run: uv python install ${{ env.PYTHON_VERSION }}
 
       - name: 同步依赖（locked）
-        run: uv sync --locked --all-extras --dev
+        run: uv sync --locked --all-groups
 
       - name: ruff check
         run: uv run ruff check --output-format=github .
@@ -70,7 +70,7 @@ jobs:
         run: uv python install ${{ env.PYTHON_VERSION }}
 
       - name: 同步依赖（locked）
-        run: uv sync --locked --all-extras --dev
+        run: uv sync --locked --all-groups
 
       - name: 跑测试
         run: uv run pytest --cov=liveclip --cov-report=term-missing --cov-report=xml
@@ -106,7 +106,10 @@ jobs:
         run: uv lock --check
 
       - name: 校验依赖可复现安装（--locked）
-        run: uv sync --locked --all-extras --dev
+        run: uv sync --locked --all-groups
+
+      - name: 依赖准入检查（ADR-001）
+        run: uv run python scripts/check_dependencies.py
 
   # ── 门禁 4：脚本冒烟（真实跑一遍 CLI）──────────────────────────────────
   smoke:
@@ -127,7 +130,7 @@ jobs:
         run: uv python install ${{ env.PYTHON_VERSION }}
 
       - name: 同步依赖（locked）
-        run: uv sync --locked --all-extras --dev
+        run: uv sync --locked --all-groups
 
       - name: 生成合成媒体
         run: |
@@ -176,8 +179,10 @@ jobs:
 
       - name: audit_pending（缺元数据应硬失败）
         run: |
-          cp data/smoke/sample.mp4 data/smoke/A001.mp4
-          if uv run python scripts/audit_pending.py --dir data/smoke; then
+          # 待审目录单独建，避免 sample.mp4 等素材被当成待审条目
+          mkdir -p data/smoke/pending
+          cp data/smoke/sample.mp4 data/smoke/pending/A001.mp4
+          if uv run python scripts/audit_pending.py --dir data/smoke/pending; then
             echo "::error::缺元数据应返回非零退出码，但返回了 0"
             exit 1
           fi
@@ -186,11 +191,11 @@ jobs:
         run: |
           uv run python scripts/record_review.py \
             --log data/smoke/reviews.jsonl \
-            --clip data/smoke/A001.mp4 \
+            --clip data/smoke/pending/A001.mp4 \
             --approved --note "冒烟通过"
           uv run python scripts/record_review.py \
             --log data/smoke/reviews.jsonl \
-            --clip data/smoke/A001.mp4 \
+            --clip data/smoke/pending/A001.mp4 \
             --approved --note "重复写入应被拒绝" && exit 1 || true
           test "$(wc -l < data/smoke/reviews.jsonl)" -eq 1
 
@@ -198,7 +203,7 @@ jobs:
         run: |
           HASH=$(uv run python -c "
           from liveclip.audit import file_sha256
-          print(file_sha256(__import__('pathlib').Path('data/smoke/A001.mp4')))
+          print(file_sha256(__import__('pathlib').Path('data/smoke/pending/A001.mp4')))
           ")
           uv run python scripts/record_upload.py \
             --ledger data/smoke/uploads.json \

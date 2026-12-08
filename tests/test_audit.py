@@ -93,7 +93,9 @@ def test_missing_directory_is_hard_failure(tmp_path: Path) -> None:
 def test_review_log_is_append_only(tmp_path: Path) -> None:
     log_path = tmp_path / "reviews.jsonl"
     log = ReviewLog.load(log_path)
-    assert len(log.decisions) == 0
+    # 用局部变量承接，避免 mypy 把 log.decisions 窄化成空 tuple
+    initial = log.decisions
+    assert len(initial) == 0
 
     digest = "a" * 64
     assert log.append(ReviewDecision("A001", digest, True, "ok"))

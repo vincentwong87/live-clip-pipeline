@@ -18,8 +18,8 @@ import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
 from pathlib import Path
+from typing import Any
 
 __all__ = [
     "ABSOLUTE_WORD_PATTERNS",

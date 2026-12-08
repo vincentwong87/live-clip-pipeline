@@ -3,7 +3,7 @@
 **状态**：accepted
 **日期**：2026-12-06
 **关联**：plan §5 领域模型与存储；[ADR-006](006-step-abstraction.md)（步骤抽象）
-**影响范围**：跨步骤产物格式、SKU 归属类型、落盘目录布局
+**影响范围**：跨步骤产物格式、款号归属类型、落盘目录布局
 
 > 从原 ADR-006 决策 3 拆出。它是独立决策（"跨步骤怎么传数据"），与"步骤怎么抽象"正交。
 
@@ -32,9 +32,11 @@
 class Confirmed:
     sku: str
 
+
 @dataclass(frozen=True, slots=True)
 class NeedsConfirm:
-    candidates: tuple[tuple[str, float], ...]   # (sku, score) × Top3
+    candidates: tuple[tuple[str, float], ...]  # (sku, score) × Top3
+
 
 SkuAssignment = Confirmed | NeedsConfirm
 ```
@@ -47,7 +49,7 @@ SkuAssignment = Confirmed | NeedsConfirm
 
 ```
 clips/<id>/<sku>/                    # 已确认
-clips/<id>/_pending/<起>-<止>/        # 待确认（只有 Top3、无确定 SKU）
+clips/<id>/_pending/<起>-<止>/        # 待确认（只有 Top3、无确定款）
 ```
 
 ### 4. 已确认的归属落盘后不重跑改写

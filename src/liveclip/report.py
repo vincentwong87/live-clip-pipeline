@@ -12,9 +12,9 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 __all__ = [
     "ReportEntry",
@@ -64,12 +64,16 @@ class RunReport:
     :param stage: 本次运行覆盖的环节
     :param entries: 全部条目
     :param environment: 环境信息（ffmpeg 版本、Python 版本等）
+    :param workspace_id: 租户标识（ADR-003 决策 3 挂载点 2）。
+        **结构预留，不是功能** —— V1 恒为 ``default``，不做任何校验。
+        存在的意义是：将来加租户维度时，**历史报告不用回填**
     """
 
     run_id: str
     stage: str
     entries: tuple[ReportEntry, ...] = field(default_factory=tuple)
     environment: dict[str, str] = field(default_factory=dict)
+    workspace_id: str = "default"
 
     def by_severity(self, severity: Severity) -> tuple[ReportEntry, ...]:
         """筛选某个级别的条目。"""
@@ -99,6 +103,7 @@ class RunReport:
         return {
             "run_id": self.run_id,
             "stage": self.stage,
+            "workspace_id": self.workspace_id,
             "environment": dict(self.environment),
             "summary": {
                 "success": self.success_count,
@@ -120,9 +125,10 @@ class ReportWriter:
     半途落盘会让人误以为报告已完整。
     """
 
-    def __init__(self, run_id: str, stage: str) -> None:
+    def __init__(self, run_id: str, stage: str, *, workspace_id: str = "default") -> None:
         self._run_id = run_id
         self._stage = stage
+        self._workspace_id = workspace_id
         self._entries: list[ReportEntry] = []
         self._environment: dict[str, str] = {}
 
@@ -172,6 +178,7 @@ class ReportWriter:
             stage=self._stage,
             entries=tuple(self._entries),
             environment=dict(self._environment),
+            workspace_id=self._workspace_id,
         )
 
     def write(self, path: Path) -> Path:

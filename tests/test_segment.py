@@ -117,7 +117,7 @@ def test_ledger_roundtrip(tmp_path: Path) -> None:
     assert again.to_dict() == ledger.to_dict()
 
 
-def test_load_ledger_missing_file(tmp_path) -> None:
+def test_load_ledger_missing_file(tmp_path: Path) -> None:
     with pytest.raises(SegmentError, match="不存在"):
         load_ledger(tmp_path / "nope.json")
 
