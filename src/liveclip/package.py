@@ -46,6 +46,7 @@ __all__ = [
     "TitleOverlay",
     "build_title_overlay_args",
     "download_artifact",
+    "extract_frames",
     "package_clip",
     "smartedit_args",
     "submit_smartedit",
@@ -88,12 +89,20 @@ class TitleOverlay:
     :param subtitle_color: 副标题颜色（RRGGBB）
     :param title_y: 主标题基线纵坐标（None = 底条内自动居中）
     :param subtitle_y: 副标题基线纵坐标（None = 底条内自动居中）
+    :param draw_box: True = 画黑色底条；False = **只用描边字覆盖**。
+
+        ⚠️ **默认 False**（用户 2026-12-08 定：「不用黑色矩形框就好了」，
+        「开拍自己的 AI 生成封面挺好的」）。理由：
+        - 底条 300px 遮画面 15.6%，会遮主播面部上缘（ADR-012 决策 4 残留问题）
+        - 随机模板下标题行数/位置不可预知，底条容易盖不全还留残影
+        - 描边字（``borderw``）能精确盖住原字，不遮画面
     """
 
     x: int = 100
     y: int = 140
     width: int = 940
     height: int = 300
+    draw_box: bool = False
     fontfile: str = "/System/Library/Fonts/STHeiti Medium.ttc"
     title_size: int = 110
     subtitle_size: int = 96
@@ -444,7 +453,7 @@ def build_title_overlay_args(
     :param source: smartedit 成片
     :param dest: 输出
     :param title: 主标题（术语表正词）
-    :param subtitle: 副标题（可空）
+    :param subtitle: 副标题
     :param overlay: 覆盖配置
     :raises PackageError: 标题为空
     """
@@ -453,12 +462,17 @@ def build_title_overlay_args(
 
     cfg = overlay or TitleOverlay()
 
-    filters = [
-        f"drawbox=x={cfg.x}:y={cfg.y}:w={cfg.width}:h={cfg.height}:"
-        "color=black@0.9:t=fill"
-    ]
+    filters: list[str] = []
+    if cfg.draw_box:
+        filters.append(
+            f"drawbox=x={cfg.x}:y={cfg.y}:w={cfg.width}:h={cfg.height}:"
+            "color=black@0.9:t=fill"
+        )
 
     title_y = cfg.title_y if cfg.title_y is not None else cfg.y + 25
+    if not cfg.draw_box and overlay is None:
+        # 默认配置无底条 ⇒ 用画面顶部起算的坐标（不是"底条内居中"）
+        title_y = 120
     filters.append(
         f"drawtext=fontfile={_escape(cfg.fontfile)}:text='{_escape(title)}':"
         f"fontsize={cfg.title_size}:fontcolor={cfg.title_color}:"
@@ -467,6 +481,8 @@ def build_title_overlay_args(
 
     if subtitle.strip():
         sub_y = cfg.subtitle_y if cfg.subtitle_y is not None else cfg.y + cfg.height - 40
+        if not cfg.draw_box and overlay is None:
+            sub_y = 260
         filters.append(
             f"drawtext=fontfile={_escape(cfg.fontfile)}:text='{_escape(subtitle)}':"
             f"fontsize={cfg.subtitle_size}:fontcolor={cfg.subtitle_color}:"
@@ -544,6 +560,8 @@ def package_clip(
     ledger_key: str,
     title: str,
     subtitle: str = "",
+    sku: str = "",
+    apply_overlay: bool = False,
     overlay: TitleOverlay | None = None,
     enable_quick_cut: int = 1,
     lang: str = "zh-Hans",
@@ -561,6 +579,13 @@ def package_clip(
     :param ledger_key: 台账 key（``场次ID + 款起始时间戳``，V1 退化方案）
     :param title: 主标题（术语表正词）
     :param subtitle: 副标题
+    :param sku: 款号。写进台账的 ``sku`` 字段 ——
+        **R5 跨场去重靠它**（ADR-013 决策 2.5：人工补的款号让 R5 真能用）
+    :param apply_overlay: 是否做本地标题覆盖。**默认 False —— 不动画面。**
+
+        ⚠️ **用户 2026-12-08 定：「不要对画面处理」**（无论是加标题还是别的）。
+        开拍自己的 AI 封面 + ASR 标题**本来就挺好**（实测款07「宋锦」识别正确）。
+        ⇒ 默认直接用开拍原片；只有明确需要纠错（ASR 认错正词）时才开。
     :param overlay: 标题覆盖配置
     :param dry_run: True 时只做本地预检（``--validate-only``），**不扣费不提交**
     :param ledger_writer: 台账写入回调 ``(key, record) -> None``。
@@ -620,7 +645,14 @@ def package_clip(
 
     # ── ③ 标题覆盖 ──────────────────────────────────────────────────────
     final = out_dir / f"{ledger_key}.mp4"
-    apply_title_overlay(raw, final, title, subtitle, overlay)
+    if apply_overlay:
+        apply_title_overlay(raw, final, title, subtitle, overlay)
+    else:
+        # ⚠️ **默认不动画面**（用户 2026-12-08 定）—— 直接用开拍原片。
+        # 开拍的 AI 封面与 ASR 标题本就可用；本地描边字反而会压住模板装饰。
+        import shutil
+
+        shutil.copyfile(raw, final)
 
     # ── ④ 成功才写台账 ──────────────────────────────────────────────────
     recorded = False
@@ -632,6 +664,7 @@ def package_clip(
                 "last_edited_at": _today(),
                 "clip_paths": [str(final)],
                 "source_session": _session_of(clip),
+                "sku": sku,
             },
         )
         recorded = True
@@ -646,6 +679,42 @@ def package_clip(
         task_ids=task_ids,
         message=f"包装完成：{final}",
     )
+
+
+def extract_frames(video: Path, times: Sequence[float], out_dir: Path) -> list[Path]:
+    """从成片抽几帧（**只用于核对覆盖矩形**，不用于替用户决策）。
+
+    :param times: 抽帧时间点（秒）
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    import subprocess
+
+    ffmpeg = _ffmpeg_binary()
+    out: list[Path] = []
+    for index, moment in enumerate(times, start=1):
+        dest = out_dir / f"frame_{index:02d}_{moment:g}s.jpg"
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{moment:.3f}",
+                "-i",
+                str(video),
+                "-frames:v",
+                "1",
+                "-y",
+                str(dest),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and dest.exists():
+            out.append(dest)
+    return out
 
 
 def _today() -> str:
@@ -694,6 +763,8 @@ def package_many(
                 ledger_key=str(item["ledger_key"]),
                 title=str(item.get("title", "")),
                 subtitle=str(item.get("subtitle", "")),
+                sku=str(item.get("style_code", "") or ""),
+                apply_overlay=bool(item.get("apply_overlay", False)),
                 overlay=overlay,
                 enable_quick_cut=enable_quick_cut,
                 lang=lang,
@@ -754,11 +825,10 @@ def _make_ledger_writer(ledger_path: Path) -> Any:
             "last_edited_at": record.get("last_edited_at", ""),
             "source_session": record.get("source_session", ""),
             "clip_paths": clip_paths,
-            # ⚠️ **sku 留空位**（ADR-013 决策 6 Step 2 / 未决项）：
-            # V1 的台账 key 是「场次ID + 款起始时间戳」，跨场同款去不掉 ——
-            # 人工补上 sku 后，**靠人比对台账里的 sku 字段**识别重复款。
-            # 没有这个字段，人工补的款号就没地方落 ⇒ 去重彻底失效。
-            "sku": existing.get("sku", ""),
+            # ⚠️ **sku**（ADR-013 决策 2.5）：台账 key 是「场次ID + 款起始时间戳」，
+            # 跨场同款去不掉 —— 人工补上的款号记在这里，**靠它比对识别重复款**。
+            # 已有值不覆盖（人工补的优先）。
+            "sku": record.get("sku") or existing.get("sku", ""),
         }
         ledger_path.write_text(
             json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

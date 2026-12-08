@@ -32,7 +32,7 @@ from pathlib import Path
 
 from liveclip.config import ConfigError, PackageConfig, load_step_config
 from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.package import TitleOverlay, package_many
+from liveclip.package import TitleOverlay, extract_frames, package_many
 from liveclip.workspace import Workspace
 
 
@@ -48,11 +48,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="预选择清单（默认 data/segments/<session>/preselect.json）",
     )
     parser.add_argument(
+        "--items",
+        default=None,
+        type=Path,
+        help="款级清单（默认 data/segments/<session>/dense.json）—— 逐条试跑时用",
+    )
+    parser.add_argument(
         "--submit",
         action="store_true",
         help="真提交（扣费）。**省略即 dry-run**，这是默认",
     )
-    parser.add_argument("--only", default=None, help="只处理某一条（台账 key）")
+    parser.add_argument("--only", default=None, help="只处理某一条（台账 key，如 20261207@1153.000）")
+    parser.add_argument(
+        "--style-index",
+        default=None,
+        type=int,
+        help="只处理第几款（配合 --items）。**逐条试跑用**，防并发/防多提交",
+    )
+    parser.add_argument(
+        "--sku",
+        default=None,
+        help="款号（如 101-25C23）—— 写进台账的 sku 字段（R5 跨场去重靠它）",
+    )
+    parser.add_argument(
+        "--apply-overlay",
+        action="store_true",
+        help="做本地标题覆盖。**默认不做** —— 用户 2026-12-08 定「不要对画面处理」",
+    )
+    parser.add_argument(
+        "--frames",
+        default="",
+        help="成片后抽这几个时间点的帧（秒，逗号分隔），供核对覆盖矩形",
+    )
+    parser.add_argument(
+        "--frames",
+        default="",
+        help="成片后抽这几个时间点的帧（秒，逗号分隔），供核对覆盖矩形",
+    )
     parser.add_argument(
         "--template-material-id",
         default=None,
@@ -116,15 +148,20 @@ def main(argv: list[str] | None = None) -> int:
     wait_timeout = args.wait_timeout if args.wait_timeout is not None else cfg.wait_timeout
     dry_run = not args.submit
 
-    preselect_path = args.preselect or (ws.segments / args.session / "preselect.json")
-    if not preselect_path.exists():
+    if args.items:
+        items_path = args.items
+        items = _load_items_from_dense(items_path)
+    else:
+        items_path = args.preselect or (ws.segments / args.session / "preselect.json")
+        items = _load_items(items_path)
+    if not items_path.exists():
         print(
-            f"硬失败：缺少预选择清单 {preselect_path}，请先跑 run_preselect.py",
+            f"硬失败：缺少清单 {items_path}（preselect.json 或 dense.json）",
             file=sys.stderr,
         )
         return EXIT_FAILED
-
-    items = _load_items(preselect_path)
+    if items is None:
+        return EXIT_FAILED
     if items is None:
         return EXIT_FAILED
     if not items:
@@ -136,6 +173,23 @@ def main(argv: list[str] | None = None) -> int:
         if not items:
             print(f"参数错误：清单里没有 {args.only}", file=sys.stderr)
             return EXIT_USAGE
+
+    if args.style_index is not None:
+        items = [i for i in items if i.get("style_index") == args.style_index]
+        if not items:
+            print(f"参数错误：清单里没有第 {args.style_index} 款", file=sys.stderr)
+            return EXIT_USAGE
+
+    if args.sku:
+        for item in items:
+            item["style_code"] = args.sku
+    if args.apply_overlay:
+        for item in items:
+            item["apply_overlay"] = True
+
+    if args.sku:
+        for item in items:
+            item["style_code"] = args.sku
 
     out_dir = ws.clips / args.session / "_packaged"
 
@@ -165,6 +219,30 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {mark} {result.ledger_key}：{result.message}")
         if result.status == "failed":
             failed += 1
+        # 抽帧 —— **只用于核对覆盖矩形**，不用于替用户做内容判断
+        if args.frames and result.output_path:
+            times = [
+                float(x)
+                for x in args.frames.split(",")
+                if x.strip()
+            ]
+            frames = extract_frames(
+                result.output_path, times, out_dir / "_frames"
+            )
+            for frame in frames:
+                print(f"     📷 {frame}")
+        # 抽帧 —— **只用于核对覆盖矩形**，不用于替用户做内容判断
+        if args.frames and result.output_path:
+            times = [
+                float(x)
+                for x in args.frames.split(",")
+                if x.strip()
+            ]
+            frames = extract_frames(
+                result.output_path, times, out_dir / "_frames"
+            )
+            for frame in frames:
+                print(f"     📷 {frame}")
 
     if failed:
         print(f"\n❌ {failed} 条失败（已成功的条目照常记账）")
@@ -268,6 +346,38 @@ def _set_sku(ledger_path: Path, assignment: str) -> int:
     )
     print(f"✅ {key}：sku {old or '(空)'} → {sku}")
     return EXIT_OK
+
+
+def _load_items_from_dense(dense_path: Path) -> list[dict[str, object]] | None:
+    """从 ``dense.json``（款级清单）读条目。
+
+    **逐条试录用** —— 与 ``preselect.json`` 的区别：那份是**预选择结果**
+    （已剔掉不合格的款），这份是**全部款**（含会被剔的）。
+    """
+    import json
+
+    try:
+        payload = json.loads(dense_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"硬失败：款级清单读取失败 —— {exc}", file=sys.stderr)
+        return None
+
+    out: list[dict[str, object]] = []
+    for item in payload.get("styles", []) or []:
+        clip_path = str(item.get("path", ""))
+        if not clip_path:
+            continue
+        out.append(
+            {
+                "clip": clip_path,
+                "ledger_key": f"{payload.get('session', '')}@{float(item['start']):.3f}",
+                "title": str(item.get("fabric_term", "") or ""),
+                "subtitle": str(item.get("color_and_style", "") or ""),
+                "style_index": int(item.get("index", 0)),
+                "style_code": str(item.get("style_code", "") or ""),
+            }
+        )
+    return out
 
 
 def _load_items(preselect_path: Path) -> list[dict[str, object]] | None:

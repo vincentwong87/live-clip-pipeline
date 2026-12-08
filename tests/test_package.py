@@ -63,12 +63,16 @@ def test_smartedit_dry_run_has_no_template_by_default() -> None:
 
 
 def test_title_overlay_args_structure() -> None:
-    """覆盖参数含 drawbox + drawtext（STD-006 §2.1）。"""
+    """覆盖参数含 drawtext（STD-006 §2.1）。
+
+    ⚠️ **默认不画黑底条**（用户 2026-12-08 定：「不用黑色矩形框」）——
+    描边字精确盖原字，不遮画面（ADR-012 决策 4 残留问题「底条遮脸」）。
+    """
     args = build_title_overlay_args(
         Path("in.mp4"), Path("out.mp4"), "四经绞罗", "黑色上衣橙边"
     )
     vf = args[args.index("-vf") + 1]
-    assert "drawbox=" in vf
+    assert "drawbox=" not in vf
     assert "drawtext=" in vf
     assert "四经绞罗" in vf
     assert "黑色上衣橙边" in vf
@@ -79,12 +83,32 @@ def test_title_overlay_args_structure() -> None:
 
 def test_title_overlay_uses_configured_rectangle() -> None:
     """⚠️ 矩形必须来自配置，**不能 hard code**（随机模板下位置不同）。"""
-    overlay = TitleOverlay(x=11, y=22, width=333, height=444)
+    overlay = TitleOverlay(x=11, y=22, width=333, height=444, draw_box=True)
     args = build_title_overlay_args(
         Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay
     )
     vf = args[args.index("-vf") + 1]
     assert "x=11:y=22:w=333:h=444" in vf
+
+
+def test_title_overlay_draw_box_can_be_enabled() -> None:
+    """黑底条**仍可开**（显式配置时）—— 开关，不是一刀切。"""
+    overlay = TitleOverlay(draw_box=True)
+    args = build_title_overlay_args(
+        Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay
+    )
+    vf = args[args.index("-vf") + 1]
+    assert "drawbox=" in vf
+    assert "drawtext=" in vf
+
+
+def test_title_overlay_without_box_uses_border_only() -> None:
+    """无底条时必须有描边（borderw>0）—— 否则盖不住原标题。"""
+    args = build_title_overlay_args(
+        Path("in.mp4"), Path("out.mp4"), "标题", overlay=TitleOverlay(draw_box=False)
+    )
+    vf = args[args.index("-vf") + 1]
+    assert "borderw=4" in vf
 
 
 def test_title_overlay_default_rectangle_is_conservative() -> None:
@@ -277,6 +301,9 @@ def test_package_clip_does_not_record_on_failure(
             tmp_path / "out2",
             ledger_key="20261207@100.000",
             title="标题",
+            # ⚠️ 必须显式开覆盖 —— 默认**不动画面**（用户 2026-12-08 定），
+            # 不开的话覆盖这步不会执行，测不到「失败不记账」
+            apply_overlay=True,
             ledger_writer=_recorder(recorded),
         )
     assert recorded == []
@@ -305,6 +332,49 @@ def test_package_clip_dry_run_does_not_submit(
     # 只调了 smartedit，且带 --validate-only
     assert len(calls) == 1
     assert "--validate-only" in calls[0]
+
+
+def test_package_clip_does_not_touch_frame_by_default(
+    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+) -> None:
+    """⚠️ **默认不对画面做任何处理**（用户 2026-12-08 定）。
+
+    开拍自己的 AI 封面 + ASR 标题本来就挺好 ⇒ 默认直接用开拍原片，
+    不跑本地 drawtext 覆盖（跑了反而会压住模板装饰）。
+    """
+    clip = make_video(duration=3.0, name="src_nooverlay.mp4")
+    _patch_cli(
+        monkeypatch,
+        {
+            "smartedit": _smartedit_ok(),
+            "task-progress": _FakeProc(
+                returncode=0, stdout=json.dumps({"url": "https://x/a.mp4"}) + "\n"
+            ),
+        },
+    )
+
+    def fake_download(url: str, out_dir: Path, **kw):  # type: ignore[no-untyped-def]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        target.write_bytes(b"raw-bytes")
+        return target
+
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    def boom(*a, **kw):  # type: ignore[no-untyped-def]
+        raise AssertionError("默认不该调用本地覆盖")
+
+    monkeypatch.setattr("liveclip.package.apply_title_overlay", boom)
+
+    result = package_clip(
+        clip,
+        tmp_path / "out_nooverlay",
+        ledger_key="20261207@200.000",
+        title="标题",
+    )
+    assert result.status == "packaged"
+    assert result.output_path is not None
+    assert result.output_path.read_bytes() == b"raw-bytes"
 
 
 def test_package_clip_missing_source_raises(make_video, tmp_path: Path) -> None:
