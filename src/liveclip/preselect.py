@@ -75,6 +75,16 @@ class RejectReason:
     NO_SELLING_POINT = "R4"
     #: 台账已剪过（edited_count >= 1）
     ALREADY_EDITED = "R5"
+    #: 卖点密集区间 < 20s —— 成片时长不足，不可��
+    #:
+    #: ⚠️ **TODO（未进 ADR-013 决策 6 Step 1）** —— 本判据由用户 2026-12-08
+    #: 口头提出，实现先行。台账见 docs/README.md「未决项台账」的 P-15。
+    #: 理由：quick-cut 实测精简 19%，20s → 约 16s；低于此成片不可用。
+    #:
+    #: ⚠️ **与 ADR-013 决策 6 Step 1「时长不是硬剔除项」有张力**：
+    #: 那条讲的是**段总时长**（倾向不阻断）；这里限的是**卖点密集区间长度**
+    #: （是硬门槛，否则成片不可用）。两者不是同一个量。
+    MIN_DENSE_DURATION = "R6"
 
     @staticmethod
     def all() -> tuple[str, ...]:
@@ -84,6 +94,7 @@ class RejectReason:
             RejectReason.CHAT_RATIO,
             RejectReason.NO_SELLING_POINT,
             RejectReason.ALREADY_EDITED,
+            RejectReason.MIN_DENSE_DURATION,
         )
 
 
@@ -94,6 +105,7 @@ REASON_TEXT: dict[str, str] = {
     RejectReason.CHAT_RATIO: "闲聊占比 > 50%",
     RejectReason.NO_SELLING_POINT: "卖点密集区间缺失或 < 3s",
     RejectReason.ALREADY_EDITED: "该款已剪过（台账 edited_count >= 1）",
+    RejectReason.MIN_DENSE_DURATION: "卖点密集区间 < 20s（成片时长不足）",
 }
 
 
@@ -104,14 +116,25 @@ REASON_TEXT: dict[str, str] = {
 
 @dataclass(frozen=True, slots=True)
 class Segment:
-    """环节 2 切片清单里的一条。
+    """**款级**片段清单里的一条（ADR-013 决策 7.3）。
+
+    ⚠️ **输入契约已变更**（ADR-013 决策 7）：preselect 的输入不再是
+    「环节 2 的切片清单」，而是「**按 chat 款边界重切后的款级片段**」。
+    环节 2 的空档段是**粗切容器**（决策 7.5），款边界以 chat 为准。
 
     :param session_id: 场次 ID（如 ``20261207``）
-    :param index: 段序号（1 起）
-    :param start: 段起始秒
-    :param end: 段结束秒
-    :param clip_path: 切片文件路径
-    :param style_code: 款号。**允许为空** —— V1 的 SKU 靠人工补
+    :param index: 款序号（1 起）
+    :param start: 起始秒（**全场绝对秒**）
+    :param end: 结束秒（**全场绝对秒**）
+    :param clip_path: 款级切片文件路径
+    :param style_code: 款号。**允许为空** —— V1 的 SKU 靠人工补。
+        ⚠️ 段级款号**不得**继承给拆出的所有款（ADR-013 决策 7.4）
+    :param fabric_term: 面料术语表正词（标题用，来自 chat 分析）
+    :param color_and_style: 画面可见的颜色与轮廓（来自 chat 分析）
+    :param dense_seconds: **卖点密集区间长度**（= 重切后片段时长）。
+        0 = 未提供，回退到从 analysis 推导
+    :param style_duration: **原 style 区间长度**（主播讲这款的总时长）。
+        0 = 未提供，回退到从 analysis 推导
     """
 
     session_id: str
@@ -120,6 +143,10 @@ class Segment:
     end: float
     clip_path: Path
     style_code: str = ""
+    fabric_term: str = ""
+    color_and_style: str = ""
+    dense_seconds: float = 0.0
+    style_duration: float = 0.0
 
     @property
     def duration(self) -> float:
@@ -152,6 +179,8 @@ class Segment:
             "duration": round(self.duration, 3),
             "clip_path": str(self.clip_path),
             "style_code": self.style_code,
+            "fabric_term": self.fabric_term,
+            "color_and_style": self.color_and_style,
             "ledger_key": self.ledger_key,
         }
 
@@ -534,6 +563,7 @@ def preselect(
     min_dense_seconds: float = 3.0,
     static_threshold: float = 2.0,
     static_min_run_seconds: float = 5.0,
+    min_final_duration: float = 20.0,
     target_duration: tuple[float, float] = (25.0, 60.0),
     weight_dense: float = 0.5,
     weight_style: float = 0.3,
@@ -554,6 +584,8 @@ def preselect(
     :param min_dense_seconds: R4 卖点密集区间最短秒数
     :param static_threshold: 静止判定的运动量阈值
     :param static_min_run_seconds: 静止判定要求的连续时长
+    :param min_final_duration: R6 门槛 —— 卖点密集区间短于此值即剔除
+        （TODO：未进 ADR-013 决策 6 Step 1，见 docs/README.md P-15）
     :param target_duration: 理想时长区间，超出即产生 ``dur_penalty``
     :param weight_repeat: 「上次选中的款」降权权重。
         **软信号**（用户 2026-12-08 定）：降权不排除 ——
@@ -578,6 +610,7 @@ def preselect(
             min_dense_seconds=min_dense_seconds,
             static_threshold=static_threshold,
             static_min_run_seconds=static_min_run_seconds,
+            min_final_duration=min_final_duration,
         )
         if reason is not None:
             code, detail = reason
@@ -633,11 +666,15 @@ def _reject_reason(
     min_dense_seconds: float,
     static_threshold: float,
     static_min_run_seconds: float,
+    min_final_duration: float = 20.0,
 ) -> tuple[str, str] | None:
     """Step 1–2 的剔除判定。命中即返回 ``(原因编号, 说明)``，否则 None。
 
-    **判据顺序固定**：R1 → R2 → R3 → R4 → R5。
+    **判据顺序固定**：R1 → R2 → R3 → R4 → R6 → R5。
     一段可能命中多条，**记第一条**（最先命中的原因最能解释「为什么剔」）。
+
+    ⚠️ **R6 放在 R5 之前**：R6 是 Step 1 判据（内容质量），R5 是 Step 2
+    （台账去重）。ADR-013 决策 6 的步骤顺序是 Step 1 → Step 2。
     """
     duration = segment.duration
     if duration <= 0:
@@ -675,11 +712,18 @@ def _reject_reason(
         )
 
     # R4 卖点密集区间缺失或过短
-    dense_seconds = _max_dense_seconds(segment, analysis)
+    dense_seconds = _dense_seconds(segment, analysis)
     if dense_seconds < min_dense_seconds:
         return (
             RejectReason.NO_SELLING_POINT,
             f"卖点密集区间 {dense_seconds:.1f}s < {min_dense_seconds:.1f}s",
+        )
+
+    # R6 卖点密集区间太短 ⇒ 成片时长不足（TODO：未进 ADR-013 决策 6 Step 1）
+    if dense_seconds < min_final_duration:
+        return (
+            RejectReason.MIN_DENSE_DURATION,
+            f"卖点密集区间 {dense_seconds:.1f}s < {min_final_duration:.1f}s（成片不可用）",
         )
 
     # R5 台账去重 —— **按 SKU 判**（ADR-013 决策 6 Step 2 原文：
@@ -715,12 +759,38 @@ def _raw_metrics(
     segment: Segment,
     analysis: AnalysisResult,
 ) -> tuple[float, float, float]:
-    """取三个原始指标：卖点密集秒数 / 款在镜头秒数 / 闲聊占比。"""
+    """取三个原始指标：卖点密集秒数 / 款在镜头秒数 / 闲聊占比。
+
+    ⚠️ **两个时长是不同信号，不可混用**（ADR-013 决策 6 Step 3）：
+
+    | 指标 | 含义 | 取值 |
+    |---|---|---|
+    | ``dense_seconds`` | 卖点密集区间有多长 | **重切后片段时长** |
+    | ``style_seconds`` | 主推程度（主播讲这款多久） | **原 style 区间长度** |
+
+    ⚠️ 若两者都取 dense 长度，``0.5 + 0.3`` 会退化成一项 ——
+    等于把 dense 的权重从 0.5 悄悄提到 0.8。
+    """
     duration = segment.duration
-    dense = _max_dense_seconds(segment, analysis)
-    style_seconds = _style_seconds(segment, analysis)
+    dense = _dense_seconds(segment, analysis)
+    style_seconds = (
+        segment.style_duration
+        if segment.style_duration > 0
+        else _style_seconds(segment, analysis)
+    )
     chat_ratio = analysis.chat_seconds_in(segment.start, segment.end) / duration
     return dense, style_seconds, chat_ratio
+
+
+def _dense_seconds(segment: Segment, analysis: AnalysisResult) -> float:
+    """卖点密集区间长度。
+
+    **优先用片段自带的**（重切后即为 dense_range 长度），
+    没有才从 analysis 推导（兼容旧契约的段级输入）。
+    """
+    if segment.dense_seconds > 0:
+        return segment.dense_seconds
+    return _max_dense_seconds(segment, analysis)
 
 
 def _max_dense_seconds(segment: Segment, analysis: AnalysisResult) -> float:

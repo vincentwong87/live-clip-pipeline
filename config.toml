@@ -88,6 +88,10 @@ empty_ratio_threshold = 0.30
 chat_ratio_threshold = 0.50
 # R4 卖点密集区间最短秒数
 min_dense_seconds = 3.0
+# R6 卖点密集区间最短成片秒数。**TODO：未进 ADR-013 决策 6 Step 1**（台账 P-15）
+# 理由：quick-cut 实测精简 19%，20s → 约 16s；低于此成片不可用
+# ⚠️ 这与「时长不是硬剔除项」不冲突 —— 那条讲段总时长，这里限 dense 长度
+min_final_duration = 20.0
 # 静止判定阈值（与 gap 的 motion_threshold 同值）
 static_threshold = 2.0
 # 静止判定要求的**连续**时长（ADR-011：单帧不可分，连续段才零漏检）

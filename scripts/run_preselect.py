@@ -55,10 +55,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="chat 分析 JSON（默认 data/segments/<session>/analysis.json）",
     )
     parser.add_argument(
-        "--plan",
+        "--styles",
         default=None,
         type=Path,
-        help="切分计划（默认 data/segments/<session>/plan.json）",
+        help="款级片段清单（默认 data/segments/<session>/dense.json）",
     )
     parser.add_argument("--quota", default=None, type=int, help="配额（覆盖 config）")
     parser.add_argument(
@@ -97,13 +97,17 @@ def main(argv: list[str] | None = None) -> int:
         print("参数错误：--quota 不能为负", file=sys.stderr)
         return EXIT_USAGE
 
-    plan_path = args.plan or (ws.segments / args.session / "plan.json")
+    styles_path = args.styles or (ws.segments / args.session / "dense.json")
     analysis_path = args.analysis or (ws.segments / args.session / "analysis.json")
     ledger_path = ws.ledger / "edited.json"
     raw_path = ws.raw / f"{args.session}.mp4"
 
-    if not plan_path.exists():
-        print(f"硬失败：缺少切分计划 {plan_path}，请先跑 segment 步骤", file=sys.stderr)
+    if not styles_path.exists():
+        print(
+            f"硬失败：缺少款级清单 {styles_path}。"
+            "请先跑 resegment_by_styles.py（按卖点密集区间重切，ADR-013 决策 7.3）",
+            file=sys.stderr,
+        )
         return EXIT_FAILED
     if not analysis_path.exists():
         print(
@@ -113,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_FAILED
 
-    segments = _load_segments(plan_path, ws.root)
+    segments = _load_segments(styles_path)
     if segments is None:
         return EXIT_FAILED
 
@@ -136,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         empty_ratio_threshold=cfg.empty_ratio_threshold,
         chat_ratio_threshold=cfg.chat_ratio_threshold,
         min_dense_seconds=cfg.min_dense_seconds,
+        min_final_duration=cfg.min_final_duration,
         static_threshold=cfg.static_threshold,
         static_min_run_seconds=cfg.static_min_run_seconds,
         target_duration=(cfg.target_min_seconds, cfg.target_max_seconds),
@@ -238,72 +243,70 @@ def _fill_sku_interactively(
     )
 
 
-def _load_segments(plan_path: Path, root: Path) -> list[Segment] | None:
-    """从切分计划读段清单。
+def _load_segments(styles_path: Path) -> list[Segment] | None:
+    """读**款级**片段清单（``styles.json``，重切产出）。
 
-    ⚠️ ``plan.json`` **不带** ``clip_path`` —— 环节 2 的切分清单只记时间轴，
-    文件落点由 ``cut`` 步骤按命名约定决定（ADR-008 决策 3）。
-    这里按同一约定反推路径，两边改一处即可。
+    ⚠️ **输入契约已变**（ADR-013 决策 7）：输入不再是「环节 2 的切片清单」
+    （那是粗切容器，决策 7.5），而是「按 chat 款边界重切后的款级片段」。
     """
     import json
 
     try:
-        payload = json.loads(plan_path.read_text(encoding="utf-8"))
+        payload = json.loads(styles_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        print(f"硬失败：切分计划读取失败 —— {exc}", file=sys.stderr)
+        print(f"硬失败：款级清单读取失败 —— {exc}", file=sys.stderr)
         return None
 
-    ledger = payload.get("ledger", {})
-    session_id = str(ledger.get("replay_id", ""))
+    session_id = str(payload.get("session", ""))
     out: list[Segment] = []
-    for index, item in enumerate(ledger.get("segments", []) or [], start=1):
-        start = float(item["start"])
-        end = float(item["end"])
-        style_code = str(item.get("style_code", "") or "")
+    for item in payload.get("styles", []) or []:
         out.append(
             Segment(
                 session_id=session_id,
-                index=index,
-                start=start,
-                end=end,
-                clip_path=_resolve_clip_path(root, session_id, index, start, end, style_code),
-                style_code=style_code,
+                index=int(item["index"]),
+                start=float(item["start"]),
+                end=float(item["end"]),
+                clip_path=Path(str(item["path"])),
+                # ⚠️ 段级款号**不继承**（ADR-013 决策 7.4）：一律空，由人工判断
+                style_code=str(item.get("style_code", "") or ""),
+                fabric_term=str(item.get("fabric_term", "") or ""),
+                color_and_style=str(item.get("color_and_style", "") or ""),
+                # ⚠️ 两个时长是不同信号（ADR-013 决策 6 Step 3）
+                dense_seconds=float(item.get("dense_seconds", 0.0) or 0.0),
+                style_duration=float(item.get("style_duration", 0.0) or 0.0),
             )
         )
     return out
 
 
-def _resolve_clip_path(
-    root: Path,
-    session_id: str,
-    index: int,
-    start: float,
-    end: float,
-    style_code: str,
-) -> Path:
-    """解析切片路径。
+def _load_motion(raw_path: Path, cfg: PreselectConfig) -> object:
+    """测本地帧间运动量（0 成本，ADR-011 的 static_frame 信号）。
 
-    **与 ``steps/cut.py`` 的落点规则一致**（ADR-008 决策 3）：
-
-    - 已确认款 → ``clips/<id>/<sku>/clip_NN.mp4``
-    - 待确认 → ``clips/<id>/_pending/<起>-<止>/clip_NN.mp4``
-
-    ⚠️ **款号可能在切片之后才被填上**（P-10：``match`` 只写 plan.json，
-    不移动文件）⇒ 同一个段可能有**两个候选落点**。
-    所以按候选顺序探测，**以磁盘实际存在为准**。
+    **测不出来不算致命** —— 退化是没有空镜过滤，R2 永不命中。
     """
-    label = f"{start:.0f}-{end:.0f}"
-    filename = f"clip_{index:02d}.mp4"
-    candidates = []
-    if style_code:
-        candidates.append(root / "clips" / session_id / style_code / filename)
-    candidates.append(root / "clips" / session_id / "_pending" / label / filename)
+    if not raw_path.exists():
+        print(f"⚠️ 缺少回放 {raw_path}，跳过空镜过滤（R2 不生效）", file=sys.stderr)
+        from liveclip.preselect import MotionSamples
 
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    # 都不存在时返回最可能的落点（供报错信息用）
-    return candidates[0]
+        return MotionSamples()
+    try:
+        samples = measure_motion(raw_path, fps=1.0)
+    except GapDetectionError as exc:
+        print(f"⚠️ 运动量测量失败，跳过空镜过滤（R2 不生效）：{exc}", file=sys.stderr)
+        from liveclip.preselect import MotionSamples
+
+        return MotionSamples()
+    return _samples_to_motion(samples)
+
+
+def _samples_to_motion(samples: object) -> object:
+    """把 gap 的采样转成 preselect 的 :class:`MotionSamples`。"""
+    from liveclip.preselect import MotionSamples
+
+    return MotionSamples(
+        times=tuple(s.time for s in samples),  # type: ignore[union-attr]
+        motions=tuple(s.motion for s in samples),  # type: ignore[union-attr]
+    )
 
 
 def _load_motion(raw_path: Path, cfg: PreselectConfig) -> object:
@@ -355,7 +358,11 @@ def _print_report(report: PreselectReport) -> None:
             f"闲聊 {result.chat_ratio:.0%}(s={result.chat_score:.2f}) ｜ "
             f"时长惩罚 {result.dur_penalty:.2f}"
         )
-        print(f"     款号 {seg.style_code or '(空，待人工补)'} ｜ 台账key {seg.ledger_key}")
+        print(
+            f"     {seg.fabric_term or '(无术语)'} ｜ {seg.color_and_style or '(无描述)'} "
+            f"｜ 款号 {seg.style_code or '(空，待人工补)'}"
+        )
+        print(f"     台账key {seg.ledger_key}")
 
     if report.overflow:
         print(f"\n═══ 因配额超额未入选（{len(report.overflow)} 条）═══")

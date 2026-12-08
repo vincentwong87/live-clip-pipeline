@@ -128,6 +128,10 @@ class PreselectConfig:
     :param empty_ratio_threshold: R2 空镜占比阈值
     :param chat_ratio_threshold: R3 闲聊占比阈值
     :param min_dense_seconds: R4 卖点密集区间最短秒数
+    :param min_final_duration: R6 门槛 —— 卖点密集区间短于此值即剔除。
+        **TODO：未进 ADR-013 决策 6 Step 1**，见 docs/README.md P-15
+    :param min_final_duration: R6 门槛 —— 卖点密集区间短于此值即剔除。
+        **TODO：未进 ADR-013 决策 6 Step 1**，见 docs/README.md P-15
     :param static_threshold: 静止判定的运动量阈值（与 ADR-011 的 gap 同值）
     :param static_min_run_seconds: 静止判定要求的**连续**时长
     :param target_min_seconds: 理想时长下界（超出即产生 dur_penalty）
@@ -144,6 +148,7 @@ class PreselectConfig:
     empty_ratio_threshold: float = 0.30
     chat_ratio_threshold: float = 0.50
     min_dense_seconds: float = 3.0
+    min_final_duration: float = 20.0
     static_threshold: float = 2.0
     static_min_run_seconds: float = 5.0
     target_min_seconds: float = 25.0

@@ -266,10 +266,16 @@ def test_r4_rejects_short_dense_range() -> None:
 
 
 def test_r4_accepts_exactly_3_seconds() -> None:
-    """恰好 3s 通过。"""
+    """恰好 3s 通过 R4。
+
+    ⚠️ 这里传 ``min_final_duration=0`` 关掉 R6 —— 本用例**只测 R4 的 3s 边界**，
+    R6（<20s 硬剔除）是另一条独立判据，由 ``test_r6_*`` 专门覆盖。
+    """
     seg = _seg(1, 0.0, 40.0)
     analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 8.0)),))
-    report = preselect([seg], analysis, EditedLedger(), MotionSamples())
+    report = preselect(
+        [seg], analysis, EditedLedger(), MotionSamples(), min_final_duration=0.0
+    )
     assert report.selected_count == 1
 
 
@@ -412,10 +418,16 @@ def test_duration_is_not_a_hard_reject() -> None:
 
 
 def test_short_duration_also_not_rejected() -> None:
-    """过短也不剔除。"""
+    """**段总时长**过短也不剔除（spec §3.3：时长是倾向不是硬约束）。
+
+    ⚠️ 传 ``min_final_duration=0`` 关掉 R6 —— 本用例验证的是「**段总时长**」
+    不构成硬剔除；R6 限的是**卖点密集区间长度**，是另一个量。
+    """
     seg = _seg(1, 0.0, 8.0)
     analysis = _analysis(styles=(_one_style(0.0, 8.0, (1.0, 7.0)),))
-    report = preselect([seg], analysis, EditedLedger(), MotionSamples())
+    report = preselect(
+        [seg], analysis, EditedLedger(), MotionSamples(), min_final_duration=0.0
+    )
     assert report.selected_count == 1
     assert report.selected[0].dur_penalty > 0.0
 
@@ -461,7 +473,7 @@ def test_selected_is_sorted_by_score_descending() -> None:
     segments = [_seg(1, 0.0, 40.0), _seg(2, 100.0, 140.0)]
     analysis = _analysis(
         styles=(
-            _one_style(0.0, 40.0, (5.0, 10.0)),    # 卖点 5s
+            _one_style(0.0, 40.0, (5.0, 27.0)),    # 卖点 22s（≥ R6 门槛）
             _one_style(100.0, 140.0, (105.0, 135.0)),  # 卖点 30s
         )
     )
@@ -522,8 +534,8 @@ def test_normalization_spans_zero_to_one() -> None:
     segments = [_seg(1, 0.0, 40.0), _seg(2, 100.0, 140.0)]
     analysis = _analysis(
         styles=(
-            _one_style(0.0, 40.0, (5.0, 10.0)),
-            _one_style(100.0, 140.0, (105.0, 135.0)),
+            _one_style(0.0, 40.0, (5.0, 27.0)),    # 卖点 22s
+            _one_style(100.0, 140.0, (105.0, 135.0)),  # 卖点 30s
         )
     )
     report = preselect(segments, analysis, EditedLedger(), MotionSamples(), quota=2)
@@ -707,3 +719,73 @@ def test_record_selections_preserves_manual_sku(tmp_path: Path) -> None:
     payload = json.loads(ledger.read_text(encoding="utf-8"))
     assert payload["20261208@0.000"]["sku"] == "人工补的"
     assert payload["20261208@0.000"]["selected_count"] == 1
+
+
+# ── R6：卖点密集区间太短（TODO：未进 ADR-013 决策 6 Step 1）──────────────
+
+
+def test_r6_rejects_short_dense_range() -> None:
+    """R6：卖点密集区间 < 20s → 剔除，带 R6。
+
+    理由：quick-cut 实测精简 19%，20s → 约 16s；低于此成片不可用。
+    """
+    seg = _seg(1, 0.0, 40.0)
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 18.0)),))
+    report = preselect([seg], analysis, EditedLedger(), MotionSamples())
+
+    assert report.selected_count == 0
+    rejected = report.rejected[0]
+    assert rejected.reason == "R6"
+    assert rejected.reason_text
+    assert "13.0s" in rejected.detail
+
+
+def test_r6_accepts_exactly_20_seconds() -> None:
+    """恰好 20s 通过 R6（阈值是 < 而非 <=）。"""
+    seg = _seg(1, 0.0, 40.0)
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 25.0)),))
+    report = preselect([seg], analysis, EditedLedger(), MotionSamples())
+    assert report.selected_count == 1
+
+
+def test_r6_uses_segment_dense_seconds_not_derived() -> None:
+    """⚠️ dense_seconds 取**片段自带值**，不从 analysis 重算。
+
+    重切后片段就是 dense_range，analysis 里那个款区间可能更宽。
+    """
+    seg = Segment(
+        session_id="20261207", index=1, start=676.0, end=718.0,
+        clip_path=Path("c.mp4"), dense_seconds=42.0, style_duration=389.0,
+    )
+    analysis = _analysis(styles=(_one_style(615.0, 1004.0, (676.0, 718.0)),))
+    report = preselect([seg], analysis, EditedLedger(), MotionSamples())
+
+    assert report.selected_count == 1
+    assert report.selected[0].dense_seconds == pytest.approx(42.0)
+
+
+def test_style_seconds_uses_style_duration_not_dense() -> None:
+    """⚠️ style_seconds = **原 style 区间长度**，不是 dense 长度。
+
+    若两者都取 dense，0.5+0.3 会退化成一项（dense 权重悄悄从 0.5 变 0.8）。
+    """
+    seg = Segment(
+        session_id="20261207", index=1, start=676.0, end=718.0,
+        clip_path=Path("c.mp4"), dense_seconds=42.0, style_duration=389.0,
+    )
+    analysis = _analysis(styles=(_one_style(615.0, 1004.0, (676.0, 718.0)),))
+    report = preselect([seg], analysis, EditedLedger(), MotionSamples())
+
+    assert report.selected[0].style_seconds == pytest.approx(389.0)
+    assert report.selected[0].style_seconds != pytest.approx(42.0)
+
+
+def test_r6_threshold_is_configurable() -> None:
+    """R6 门槛可配置（config.toml 的 min_final_duration）。"""
+    seg = _seg(1, 0.0, 40.0)
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 18.0)),))
+
+    assert preselect([seg], analysis, EditedLedger(), MotionSamples()).selected_count == 0
+    assert preselect(
+        [seg], analysis, EditedLedger(), MotionSamples(), min_final_duration=10.0
+    ).selected_count == 1
