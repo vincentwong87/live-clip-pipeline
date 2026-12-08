@@ -34,6 +34,7 @@ from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.gap import GapDetectionError, measure_motion
 from liveclip.preselect import (
     PreselectReport,
+    PreselectResult,
     Segment,
     load_analysis,
     load_ledger,
@@ -64,6 +65,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="只打印结果，不落盘",
+    )
+    parser.add_argument(
+        "--fill-sku",
+        action="store_true",
+        help="交互式补款号：把**匹配失败**（款号为空）的入选段逐条问一遍",
+    )
+    parser.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="跳过所有交互确认（配合 --fill-sku 时不提问，直接用现���款号）",
     )
     return parser
 
@@ -131,9 +143,16 @@ def main(argv: list[str] | None = None) -> int:
         weight_style=cfg.weight_style,
         weight_chat=cfg.weight_chat,
         weight_dur=cfg.weight_dur,
+        weight_repeat=cfg.weight_repeat,
     )
 
     _print_report(report)
+
+    # ── 交互补款号（匹配失败的段）──────────────────────────────────────
+    # ⚠️ 必须在**选出之后**做 —— 只有入选的段才值得花人工成本去补款号
+    # （用户 2026-12-08：「理论不会有很多，这点成本我来负责」）。
+    if args.fill_sku and not args.yes:
+        report = _fill_sku_interactively(report, segments)
 
     if args.dry_run:
         print("\n（dry-run：未落盘）")
@@ -143,8 +162,80 @@ def main(argv: list[str] | None = None) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(report.to_json(), encoding="utf-8")
     print(f"\n待审清单已写入 {out_path}")
+
+    # ── 记录本场选中的款（供下次降权）──────────────────────────────────
+    from liveclip.preselect import record_selections
+
+    record_selections(report.selected, ledger_path, session_id=args.session)
+    print(f"已记录本场选中 {report.selected_count} 条到 {ledger_path}（下次降权用）")
+
     print("⚠️ 确认之后才能提交 smartedit —— 提交即扣 8 豆，不可退。")
     return EXIT_OK
+
+
+def _fill_sku_interactively(
+    report: PreselectReport, segments: list[Segment]
+) -> PreselectReport:
+    """逐条问「这个段是哪个款」，把款号补上。
+
+    **只问匹配失败（款号为空）的入选段** —— 匹配成功的已有款号。
+    用户成本自负（用户 2026-12-08：「理论不会有很多，这点成本我来负责」）。
+
+    **不改动已经算好的排序** —— 补款号只影响台账记录与下次降权，
+    本次的排序是按内容分算的（款号不参与打分）。
+
+    :return: 补完款号后的**新**报告（``PreselectReport`` 是 frozen 的）
+    """
+    from dataclasses import replace
+
+    by_index = {seg.index: seg for seg in segments}
+
+    pending = [r for r in report.selected if not r.segment.style_code]
+    if not pending:
+        print("\n（没有款号为空的入选段 —— 无需补）")
+        return report
+
+    print(f"\n═══ 补款号（{len(pending)} 条待补）═══")
+    print("输入款号回车确认；留空跳过；输入 q 结束。")
+
+    filled: dict[int, str] = {}
+    for result in pending:
+        segment = by_index.get(result.segment.index)
+        if segment is None:
+            continue
+        print(
+            f"  段{segment.index:02d} [{segment.start:.0f}-{segment.end:.0f}] "
+            f"{segment.duration:.0f}s score={result.score:.3f}"
+        )
+        try:
+            answer = input("    款号 = ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n（已中断）")
+            break
+        if answer.lower() == "q":
+            break
+        if answer:
+            filled[segment.index] = answer
+            print(f"    ✅ 段{segment.index:02d} → {answer}")
+
+    if not filled:
+        return report
+
+    def swap(items: tuple[PreselectResult, ...]) -> tuple[PreselectResult, ...]:
+        out = []
+        for item in items:
+            sku = filled.get(item.segment.index)
+            if sku:
+                out.append(replace(item, segment=replace(item.segment, style_code=sku)))
+            else:
+                out.append(item)
+        return tuple(out)
+
+    return replace(
+        report,
+        selected=swap(report.selected),
+        overflow=swap(report.overflow),
+    )
 
 
 def _load_segments(plan_path: Path, root: Path) -> list[Segment] | None:

@@ -342,6 +342,56 @@ class EditedLedger:
         except (TypeError, ValueError):
             return 0
 
+    def selected_sku_counts(self) -> dict[str, int]:
+        """各 SKU 被**选中过**的次数（跨场累计）。
+
+        ⚠️ 与 ``edited_count`` 不同 —— 这里数的是「**被预选择选中过**」，
+        即**上一次的选中的款**，用来给下次降权。
+
+        **为什么单独记**（用户 2026-12-08 定）：「上次剪过的款下次降权」是
+        **软信号** —— 不排除（排除是 R5 的活），只是排后面。
+        而「剪成功过」是硬事实（记账时机 = smartedit 成功之后）。
+
+        所以台账记两类：
+        - ``edited_count``：**剪成功**的次数 → R5 硬去重用
+        - ``selected_count``（本方法）：**被选中**的次数 → 下次降权用
+
+        只认有 ``sku`` 的条目 —— 人工补过款号才谈得上「同款」。
+        """
+        counts: dict[str, int] = {}
+        for entry in self.entries.values():
+            sku = str(entry.get("sku", "") or "")
+            if not sku:
+                continue
+            try:
+                count = int(entry.get("selected_count", 0))
+            except (TypeError, ValueError):
+                count = 0
+            counts[sku] = counts.get(sku, 0) + count
+        return counts
+
+    def selection_count_for(self, sku: str) -> int:
+        """某 SKU 被选中过几次。"""
+        return self.selected_sku_counts().get(sku, 0)
+
+    def edited_count_for_sku(self, sku: str) -> int:
+        """某 SKU **剪成功**过几次（跨场累计）。
+
+        **R5 的判据**（ADR-013 决策 6 Step 2：「匹配到 SKU 且 edited_count >= 1」）。
+
+        ⚠️ 同一个 SKU 可能在多个场次各有一条台账记录（key 是时间戳），
+        所以要把**所有**该 SKU 的条目加起来 —— 这才拦得住跨场重复。
+        """
+        total = 0
+        for entry in self.entries.values():
+            if str(entry.get("sku", "") or "") != sku:
+                continue
+            try:
+                total += int(entry.get("edited_count", 0))
+            except (TypeError, ValueError):
+                continue
+        return total
+
 
 # ══════════════════════════════════════════════════════════════════════════
 # 输出
@@ -361,6 +411,8 @@ class PreselectResult:
     :param dense_norm: 归一化后的卖点密度分项
     :param style_norm: 归一化后的主推时长分项
     :param chat_score: 归一化后的闲聊分项
+    :param repeat_penalty: 「上次选中的款」降权系数（0~1）。
+        1 = 上次选中过（降权最狠），0 = 没选中过
     """
 
     segment: Segment
@@ -372,6 +424,7 @@ class PreselectResult:
     dense_norm: float = 0.0
     style_norm: float = 0.0
     chat_score: float = 0.0
+    repeat_penalty: float = 0.0
 
     @property
     def fabric_term(self) -> str:
@@ -390,6 +443,7 @@ class PreselectResult:
                 "chat_ratio": round(self.chat_ratio, 4),
                 "chat_score": round(self.chat_score, 4),
                 "dur_penalty": round(self.dur_penalty, 4),
+                "repeat_penalty": round(self.repeat_penalty, 4),
             },
         }
 
@@ -485,6 +539,7 @@ def preselect(
     weight_style: float = 0.3,
     weight_chat: float = 0.2,
     weight_dur: float = 0.2,
+    weight_repeat: float = 0.3,
     include_overflow: bool = True,
 ) -> PreselectReport:
     """跑 ADR-013 决策 6 的六步算法。
@@ -500,6 +555,9 @@ def preselect(
     :param static_threshold: 静止判定的运动量阈值
     :param static_min_run_seconds: 静止判定要求的连续时长
     :param target_duration: 理想时长区间，超出即产生 ``dur_penalty``
+    :param weight_repeat: 「上次选中的款」降权权重。
+        **软信号**（用户 2026-12-08 定）：降权不排除 ——
+        排除是 R5 的活（已剪过就不剪），这里是「上次选中的排后面」
     :param include_overflow: 是否把「因配额被截断」的段记进 ``overflow``
     """
     if quota < 0:
@@ -537,6 +595,7 @@ def preselect(
                 style_seconds=style_secs,
                 chat_ratio=chat_ratio,
                 dur_penalty=_dur_penalty(segment.duration, target_duration),
+                repeat_penalty=_repeat_penalty(segment, ledger),
             )
         )
 
@@ -547,6 +606,7 @@ def preselect(
         weight_style=weight_style,
         weight_chat=weight_chat,
         weight_dur=weight_dur,
+        weight_repeat=weight_repeat,
     )
 
     # ── Step 4：配额截断 ─────────────────────────────────────────────────
@@ -622,14 +682,31 @@ def _reject_reason(
             f"卖点密集区间 {dense_seconds:.1f}s < {min_dense_seconds:.1f}s",
         )
 
-    # R5 台账去重（edited_count >= 1 默认跳过）
-    key = segment.ledger_key
-    count = ledger.edited_count(key)
-    if count >= 1:
-        return (
-            RejectReason.ALREADY_EDITED,
-            f"台账 {key} 已剪 {count} 次",
-        )
+    # R5 台账去重 —— **按 SKU 判**（ADR-013 决策 6 Step 2 原文：
+    # 「匹配到 SKU 且 edited_count >= 1」）。
+    #
+    # ⚠️ 不是按 ledger_key（时间戳）判 —— 那样只能防「同一段重跑」，
+    # 跨场同款一个都拦不住。**判据是款号**：
+    # ① 本段款号已知 → 查台账里该 SKU 剪过几次
+    # ② 本段款号未知 → 查台账里**同 key** 剪过几次（同一段重跑）
+    #
+    # 这也正是「SKU 由人工补」的用处 —— 补了款号，R5 才能跨场生效。
+    sku = segment.style_code
+    if sku:
+        count = ledger.edited_count_for_sku(sku)
+        if count >= 1:
+            return (
+                RejectReason.ALREADY_EDITED,
+                f"款 {sku} 已剪 {count} 次",
+            )
+    else:
+        key = segment.ledger_key
+        count = ledger.edited_count(key)
+        if count >= 1:
+            return (
+                RejectReason.ALREADY_EDITED,
+                f"台账 {key} 已剪 {count} 次",
+            )
 
     return None
 
@@ -705,6 +782,27 @@ def _dur_penalty(duration: float, target: tuple[float, float]) -> float:
     return min(1.0, deviation / (high - low))
 
 
+def _repeat_penalty(segment: Segment, ledger: EditedLedger) -> float:
+    """「上次选中的款」降权系数（0~1）。
+
+    **软信号**（用户 2026-12-08 定）：上次选中过的款，这次**排后面**，
+    但**不排除** —— 排除是 R5 的活（R5 看的是「剪成功过」）。
+
+    系数算法：``min(1.0, 被选中次数)``。
+
+    - 0 次 → 0（不降权）
+    - 1 次 → 1（降满档）
+
+    **只认有 ``sku`` 的台账条目** —— 人工补过款号才谈得上「同款」。
+    款号未知的段（匹配失败、还没补）降权不了 —— 这是 V1 的已知缺口，
+    靠人工补款号解决（ADR-013 决策 6 Step 2）。
+    """
+    sku = segment.style_code
+    if not sku:
+        return 0.0
+    return min(1.0, float(ledger.selection_count_for(sku)))
+
+
 def _score(
     results: list[PreselectResult],
     *,
@@ -712,6 +810,7 @@ def _score(
     weight_style: float,
     weight_chat: float,
     weight_dur: float,
+    weight_repeat: float,
 ) -> list[PreselectResult]:
     """Step 3 打分。min-max 归一化**在本场通过的段内**做。"""
     if not results:
@@ -729,11 +828,15 @@ def _score(
         style_norm = _normalize(result.style_seconds, style_min, style_max)
         chat_score = 1.0 - result.chat_ratio
 
+        # 「上次选中的款」降权（用户 2026-12-08 定）
+        repeat_penalty = result.repeat_penalty
+
         score = (
             weight_dense * dense_norm
             + weight_style * style_norm
             + weight_chat * chat_score
             - weight_dur * result.dur_penalty
+            - weight_repeat * repeat_penalty
         )
         out.append(
             PreselectResult(
@@ -746,6 +849,7 @@ def _score(
                 dense_norm=dense_norm,
                 style_norm=style_norm,
                 chat_score=chat_score,
+                repeat_penalty=repeat_penalty,
             )
         )
     return out
@@ -864,3 +968,72 @@ def load_ledger(path: Path) -> EditedLedger:
         if isinstance(value, dict)
     }
     return EditedLedger(entries=entries)
+
+
+def record_selections(
+    results: Sequence[PreselectResult],
+    path: Path,
+    *,
+    session_id: str = "",
+) -> Path:
+    """记录「本场选中了哪些款」（供下次降权用）。
+
+    **与「剪成功记账」是两件事**：
+
+    | 记什么 | 何时记 | 用来做什么 |
+    |---|---|---|
+    | ``selected_count`` | **预选择确认后**（本函数） | 下次给该款降权 |
+    | ``edited_count`` | **smartedit 成功后**（package.py） | R5 硬去重 |
+
+    「上次选中的款下次降权」是**软信号**（用户 2026-12-08 定）——
+    降权不是排除，所以**选中时就该记**，不必等剪成功：
+    选了但没剪成（如剪辑失败），下次也不该再优先选它。
+
+    **不覆盖已有条目** —— 台账可能有 ``sku``（人工补的）等字段，
+    这里只增 ``selected_count`` 与相关字段。
+
+    :param results: 选中的段
+    :param path: 台账文件
+    :param session_id: 场次 ID
+    """
+    entries: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                entries = {k: v for k, v in loaded.items() if isinstance(v, dict)}
+        except (OSError, json.JSONDecodeError):
+            entries = {}
+
+    for result in results:
+        segment = result.segment
+        key = segment.ledger_key
+        existing = entries.get(key, {})
+
+        try:
+            selected_count = int(existing.get("selected_count", 0))
+        except (TypeError, ValueError):
+            selected_count = 0
+
+        existing["selected_count"] = selected_count + 1
+        existing.setdefault("edited_count", 0)
+        existing["last_selected_at"] = _today()
+        if session_id:
+            existing["source_session"] = session_id
+        # 款号已知就记上 —— 降权靠它
+        if segment.style_code and not existing.get("sku"):
+            existing["sku"] = segment.style_code
+        entries[key] = existing
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return path
+
+
+def _today() -> str:
+    """今天的日期（ISO）。"""
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).strftime("%Y-%m-%d")

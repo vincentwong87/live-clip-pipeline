@@ -10,7 +10,9 @@
 - 环节 3 包装落地（ADR-012）：`package.py` smartedit→下载→标题覆盖→**成功后**才记账；矩形可配置、模板随机、dry-run 默认不扣费
 - 新增 `scripts/run_preselect.py` / `scripts/run_package.py` 两个 CLI 薄壳；`config.toml` 增 `[steps.preselect]` / `[steps.package]`
 - 修掉两处真 bug：R2 连续静止按**墙钟**算（原实现收下 `min_run_seconds` 却没用，3s 静止会误判空镜）；`plan.json` 不带 `clip_path` 导致 CLI 找不到切片（改为按落盘约定反推并以磁盘存在为准）
-- 测试 105 → 166；ruff + mypy(28) + 文档门禁全绿
+- 测试 105 → 173；ruff + mypy(28) + 文档门禁全绿
+- **按用户 2026-12-08 新决策落地两项**：① 匹配失败的入选段交互补款号（`--fill-sku`）；② 「上次选中的款」下次降权（台账记 `selected_count`，打分减 `weight_repeat × 系数`）
+- **校准 R5 判据**：原实现按台账 key（时间戳）判，只能防「同一段重跑」，跨场同款一个都拦不住。按 ADR-013 决策 6 Step 2 原文改为**按 SKU 判**（同 SKU 跨场记录累加）—— 这也让人工补款号真正变得有用
 - **按 ADR-013 校准两处实现**：「款在镜头时长」改为**款边界跨度**（ADR 决策 3 信号表原文）；台账 key 改为**一律**用「场次ID+款起始时间戳」（原实现款号已知时会改用款号，跨场去重会失效）
 - 台账条目补 ``sku`` 空位 + 新增 ``--set-sku`` / ``--list-ledger``：ADR-013 说「SKU 由人工补」，但没给落点，等于没法补
 
@@ -20,7 +22,9 @@
 - 环节 3 包装落地（ADR-012）：`package.py` smartedit→下载→标题覆盖→**成功后**才记账；矩形可配置、模板随机、dry-run 默认不扣费
 - 新增 `scripts/run_preselect.py` / `scripts/run_package.py` 两个 CLI 薄壳；`config.toml` 增 `[steps.preselect]` / `[steps.package]`
 - 修掉两处真 bug：R2 连续静止按**墙钟**算（原实现收下 `min_run_seconds` 却没用，3s 静止会误判空镜）；`plan.json` 不带 `clip_path` 导致 CLI 找不到切片（改为按落盘约定反推并以磁盘存在为准）
-- 测试 105 → 166；ruff + mypy(28) + 文档门禁全绿
+- 测试 105 → 173；ruff + mypy(28) + 文档门禁全绿
+- **按用户 2026-12-08 新决策落地两项**：① 匹配失败的入选段交互补款号（`--fill-sku`）；② 「上次选中的款」下次降权（台账记 `selected_count`，打分减 `weight_repeat × 系数`）
+- **校准 R5 判据**：原实现按台账 key（时间戳）判，只能防「同一段重跑」，跨场同款一个都拦不住。按 ADR-013 决策 6 Step 2 原文改为**按 SKU 判**（同 SKU 跨场记录累加）—— 这也让人工补款号真正变得有用
 - **按 ADR-013 校准两处实现**：「款在镜头时长」改为**款边界跨度**（ADR 决策 3 信号表原文）；台账 key 改为**一律**用「场次ID+款起始时间戳」（原实现款号已知时会改用款号，跨场去重会失效）
 - 台账条目补 ``sku`` 空位 + 新增 ``--set-sku`` / ``--list-ledger``：ADR-013 说「SKU 由人工补」，但没给落点，等于没法补
 

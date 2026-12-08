@@ -100,6 +100,9 @@ weight_dense = 0.5
 weight_style = 0.3
 weight_chat = 0.2
 weight_dur = 0.2
+# 「上次选中的款」降权权重（用户 2026-12-08 定）。**软信号** ——
+# 降权不排除（排除是 R5 的活）；配合台账的 selected_count 生效
+weight_repeat = 0.3
 
 [steps.package]
 # 环节 3 包装（ADR-012）。**8 豆/条，提交即扣、不可退**

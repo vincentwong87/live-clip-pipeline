@@ -136,6 +136,8 @@ class PreselectConfig:
     :param weight_style: 打分权重 —— 主推时长
     :param weight_chat: 打分权重 —— 闲聊占比
     :param weight_dur: 时长偏离惩罚权重
+    :param weight_repeat: 「上次选中的款」降权权重。**软信号** ——
+        降权不排除（排除是 R5 的活）
     """
 
     quota: int = 5
@@ -150,6 +152,7 @@ class PreselectConfig:
     weight_style: float = 0.3
     weight_chat: float = 0.2
     weight_dur: float = 0.2
+    weight_repeat: float = 0.3
 
 
 @dataclass(frozen=True, slots=True)

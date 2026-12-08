@@ -105,7 +105,7 @@ def test_score_components_are_recorded() -> None:
     payload = result.to_dict()
     assert set(payload["components"]) == {
         "dense_seconds", "dense_norm", "style_seconds", "style_norm",
-        "chat_ratio", "chat_score", "dur_penalty",
+        "chat_ratio", "chat_score", "dur_penalty", "repeat_penalty",
     }
 
 
@@ -277,11 +277,16 @@ def test_r4_accepts_exactly_3_seconds() -> None:
 
 
 def test_r5_rejects_already_edited() -> None:
-    """R5：台账 edited_count >= 1 → 剔除，带 R5。"""
-    seg = _seg(1, 0.0, 40.0)
+    """R5：台账 edited_count >= 1 → 剔除，带 R5。
+
+    **按 SKU 判**（ADR-013 决策 6 Step 2 原文：「匹配到 SKU 且 edited_count >= 1」）。
+    """
+    seg = _seg(1, 0.0, 40.0, style_code="769-25069")
     analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
-    # key = 场次ID + 款起始时间戳（ADR-013 决策 6 Step 2）
-    ledger = EditedLedger(entries={"20261207@0.000": {"edited_count": 2}})
+    # 台账里该 SKU 在**另一个场次**剪过 —— 跨场同款也要拦
+    ledger = EditedLedger(
+        entries={"20261207@0.000": {"edited_count": 2, "sku": "769-25069"}}
+    )
     report = preselect([seg], analysis, ledger, MotionSamples())
 
     assert report.selected_count == 0
@@ -290,22 +295,42 @@ def test_r5_rejects_already_edited() -> None:
     assert "已剪 2 次" in rejected.detail
 
 
+def test_r5_sums_across_sessions_for_same_sku() -> None:
+    """同一 SKU 在多场各有一条记录 → 次数要累加（否则跨场拦不住）。"""
+    seg = _seg(1, 0.0, 40.0, style_code="769-25069")
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
+    ledger = EditedLedger(
+        entries={
+            "20261207@0.000": {"edited_count": 1, "sku": "769-25069"},
+            "20261208@120.500": {"edited_count": 1, "sku": "769-25069"},
+        }
+    )
+    report = preselect([seg], analysis, ledger, MotionSamples())
+    assert report.rejected[0].reason == "R5"
+    assert "已剪 2 次" in report.rejected[0].detail
+
+
+def test_r5_by_key_when_sku_unknown() -> None:
+    """款号未知时退化为按 key 判（防同一段重跑）。"""
+    seg = _seg(1, 0.0, 40.0)
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
+    ledger = EditedLedger(entries={"20261207@0.000": {"edited_count": 2}})
+    report = preselect([seg], analysis, ledger, MotionSamples())
+
+    assert report.selected_count == 0
+    assert report.rejected[0].reason == "R5"
+    assert "台账" in report.rejected[0].detail
+
+
 def test_ledger_key_never_uses_style_code() -> None:
     """⚠️ key **一律**用「场次ID + 款起始时间戳」，即使款号已知。
 
-    若 key 用纯款号：不同场的同一款会撞在一起（误判已剪），
-    同一场里同款两段也会被误判成同一款。ADR-013 的 V1 退化方案明写
-    「key 用场次ID + 款起始时间戳，SKU 由人工补进台账的 sku 字段」。
+    若 key 用纯款号：同一场里同款讲两次会共用一个 key（两段合成一条）。
+    ADR-013 的 V1 退化方案明写「key 用场次ID + 款起始时间戳，
+    SKU 由人工补进台账的 sku 字段」。
     """
     seg = _seg(1, 0.0, 40.0, style_code="101-ZLC26523")
     assert seg.ledger_key == "20261207@0.000"
-
-    # 有款号时也不该因为款号而改变 key
-    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
-    ledger = EditedLedger(entries={"101-ZLC26523": {"edited_count": 3}})
-    report = preselect([seg], analysis, ledger, MotionSamples())
-    # 台账里只有款号、没有该 key ⇒ 不该被 R5 命中
-    assert report.selected_count == 1
 
 
 def test_ledger_key_distinguishes_same_style_in_two_sessions() -> None:
@@ -590,3 +615,95 @@ def test_report_json_roundtrip() -> None:
     assert payload["summary"]["selected"] == 1
     assert payload["selected"][0]["segment"]["index"] == 1
     assert report.to_json().endswith("\n")
+
+
+# ── 「上次选中的款」降权（用户 2026-12-08 定）────────────────────────────
+
+
+def test_repeat_selected_style_gets_penalized() -> None:
+    """上次选中过的款 → 降权（软信号，不排除）。"""
+    seg = _seg(1, 0.0, 40.0, style_code="769-25069")
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
+
+    led_never = EditedLedger()
+    led_once = EditedLedger(
+        entries={"20261207@0.000": {"edited_count": 0, "selected_count": 1, "sku": "769-25069"}}
+    )
+
+    before = preselect([seg], analysis, led_never, MotionSamples())
+    after = preselect([seg], analysis, led_once, MotionSamples())
+
+    assert before.selected[0].repeat_penalty == 0.0
+    assert after.selected[0].repeat_penalty == 1.0
+    # 降权但不排除 —— 仍在 selected 里
+    assert after.selected_count == 1
+    assert after.selected[0].score < before.selected[0].score
+
+
+def test_repeat_penalty_is_zero_without_sku() -> None:
+    """款号未知的段降权不了（人工补款号才谈得上「同款」）。"""
+    seg = _seg(1, 0.0, 40.0)
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
+    ledger = EditedLedger(
+        entries={"20261207@0.000": {"edited_count": 0, "selected_count": 3, "sku": "769-25069"}}
+    )
+    report = preselect([seg], analysis, ledger, MotionSamples())
+    assert report.selected[0].repeat_penalty == 0.0
+
+
+def test_repeat_penalty_uses_selected_count_not_edited_count() -> None:
+    """降权看**被选中**次数，不是剪成功次数。
+
+    选了但没剪成（剪辑失败）→ 下次也不该再优先选它。
+    """
+    seg = _seg(1, 0.0, 40.0, style_code="769-25069")
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
+    ledger = EditedLedger(
+        entries={"20261207@0.000": {"edited_count": 0, "selected_count": 1, "sku": "769-25069"}}
+    )
+    report = preselect([seg], analysis, ledger, MotionSamples())
+    assert report.selected[0].repeat_penalty == 1.0
+
+
+def test_record_selections_accumulates_count(tmp_path: Path) -> None:
+    """记录选中 → selected_count 累加，且不影响 edited_count。"""
+    from liveclip.preselect import record_selections
+
+    seg = _seg(1, 0.0, 40.0, session_id="20261208", style_code="769-25069")
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
+    report = preselect([seg], analysis, EditedLedger(), MotionSamples())
+
+    ledger = tmp_path / "edited.json"
+    record_selections(report.selected, ledger, session_id="20261208")
+    record_selections(report.selected, ledger, session_id="20261208")
+
+    import json
+
+    payload = json.loads(ledger.read_text(encoding="utf-8"))
+    entry = payload["20261208@0.000"]
+    assert entry["selected_count"] == 2
+    assert entry["edited_count"] == 0
+    assert entry["sku"] == "769-25069"
+    assert entry["source_session"] == "20261208"
+
+
+def test_record_selections_preserves_manual_sku(tmp_path: Path) -> None:
+    """记录选中不能覆盖人工补的款号。"""
+    from liveclip.preselect import record_selections
+
+    ledger = tmp_path / "edited.json"
+    ledger.write_text(
+        '{"20261208@0.000": {"edited_count": 0, "sku": "人工补的", "selected_count": 0}}',
+        encoding="utf-8",
+    )
+    seg = _seg(1, 0.0, 40.0, session_id="20261208", style_code="自动识别的")
+    analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
+    report = preselect([seg], analysis, EditedLedger(), MotionSamples())
+
+    record_selections(report.selected, ledger, session_id="20261208")
+
+    import json
+
+    payload = json.loads(ledger.read_text(encoding="utf-8"))
+    assert payload["20261208@0.000"]["sku"] == "人工补的"
+    assert payload["20261208@0.000"]["selected_count"] == 1
