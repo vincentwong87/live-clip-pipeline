@@ -1,0 +1,708 @@
+"""环节 3 包装：开拍 ``smartedit`` → 下载成片 → 本地标题覆盖（ADR-012）。
+
+**链路定式**（ADR-012 决策 1）：
+
+```
+① chat 分析（0 豆）        ← 上游（不在本模块）
+② 本地 ffmpeg 精确切（0 豆）  ← 上游（环节 2）
+③ smartedit 包装（8 豆）   ← 本模块
+④ 本地标题覆盖（0 豆）      ← 本模块
+```
+
+**四条硬要求**（交接文档 §1.2）：
+
+1. ``smartedit`` **不传** ``--template-material-id`` —— 模板随机
+   （用户 2026-12-08 定：锁一个未经比选的模板是伪确定性）。
+2. **顺序提交，不并发**。单条失败立即停下 —— 不能让 5 条里已经扣了 3 条
+   才发现问题（ADR-013 决策 6 Step 6）。
+3. 标题覆盖矩形 **必须可配置**，不能 hard code —— 随机模板下标题区位置不同
+   （STD-006 §2.1）。
+4. **提交前必须能 dry-run** —— ``smartedit`` 扣费在提交时、不可退。
+
+**记账时机 = 覆盖成功之后**（ADR-013 决策 6 Step 6）：
+失败不记账，允许重试。否则失败会留下假记录，导致后续误判为「已剪过」而漏剪。
+
+**⚠️ HTTP 504 的坑**（交接文档 §5）：``smartedit`` 超时后 CLI 会警告
+「可能已被接受」⇒ **必须先查会话是否已建，再决定是否重发**。直接重发可能重复扣费。
+本模块因此把「提交」与「等待结果」分成两步，``wait_timeout`` 到了就返回
+``submitted`` 状态（交由调用方查会话），**不自动重发**。
+
+纯计算 + CLI 调用模块：不含落盘策略决策，落盘由调用方决定。
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "KaipaiError",
+    "PackageError",
+    "PackageResult",
+    "TitleOverlay",
+    "build_title_overlay_args",
+    "download_artifact",
+    "package_clip",
+    "smartedit_args",
+    "submit_smartedit",
+    "wait_for_artifact",
+]
+
+
+class PackageError(RuntimeError):
+    """环节 3 包装失败。"""
+
+
+class KaipaiError(PackageError):
+    """``kaipai`` CLI 调用失败。"""
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 配置
+# ══════════════════════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True, slots=True)
+class TitleOverlay:
+    """标题覆盖矩形与样式（STD-006 §2.1）。
+
+    **必须可配置** —— 随机模板下标题行数/字号/位置都不同，
+    写死矩形会导致覆盖不到（ADR-012 决策 4 残留风险）。
+
+    坐标基于**输出分辨率**（``smartedit`` 实测输出 1080×1920）。
+    默认值给保守的小高度 —— 底条会遮主播面部上缘
+    （ADR-012 决策 4：300px 底条遮住 15.6% 画面）。
+
+    :param x: 底条左边距（像素）
+    :param y: 底条上边距（像素）
+    :param width: 底条宽度（像素）
+    :param height: 底条高度（像素）。**保守值，别遮脸**
+    :param fontfile: 字体文件路径
+    :param title_size: 主标题字号
+    :param subtitle_size: 副标题字号
+    :param title_color: 主标题颜色（RRGGBB）
+    :param subtitle_color: 副标题颜色（RRGGBB）
+    :param title_y: 主标题基线纵坐标（None = 底条内自动居中）
+    :param subtitle_y: 副标题基线纵坐标（None = 底条内自动居中）
+    """
+
+    x: int = 100
+    y: int = 140
+    width: int = 940
+    height: int = 300
+    fontfile: str = "/System/Library/Fonts/STHeiti Medium.ttc"
+    title_size: int = 110
+    subtitle_size: int = 96
+    title_color: str = "white"
+    subtitle_color: str = "0xFFE08A"
+    title_y: int | None = 165
+    subtitle_y: int | None = 305
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+            "fontfile": self.fontfile,
+            "title_size": self.title_size,
+            "subtitle_size": self.subtitle_size,
+            "title_color": self.title_color,
+            "subtitle_color": self.subtitle_color,
+            "title_y": self.title_y,
+            "subtitle_y": self.subtitle_y,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PackageResult:
+    """一次包装的结果。
+
+    :param status: ``packaged`` = 成功并已记账 / ``submitted`` = 已提交但未拿到成片
+        （需要查会话，**不能重发**）/ ``dry_run`` = 只做了预检
+    :param clip_path: 原切片
+    :param output_path: 成片路径（``submitted`` 时为 None）
+    :param ledger_key: 台账 key
+    :param recorded: 是否已写台账
+    :param session_id: kaipai 会话 ID
+    :param task_ids: kaipai 任务 ID
+    :param message: 人类可读说明
+    """
+
+    status: str
+    clip_path: Path
+    output_path: Path | None = None
+    ledger_key: str = ""
+    recorded: bool = False
+    session_id: str | None = None
+    task_ids: tuple[str, ...] = field(default_factory=tuple)
+    message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status in ("packaged", "dry_run")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "clip_path": str(self.clip_path),
+            "output_path": str(self.output_path) if self.output_path else None,
+            "ledger_key": self.ledger_key,
+            "recorded": self.recorded,
+            "session_id": self.session_id,
+            "task_ids": list(self.task_ids),
+            "message": self.message,
+        }
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# smartedit 调用
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def smartedit_args(
+    clip: Path,
+    *,
+    enable_quick_cut: int = 1,
+    lang: str = "zh-Hans",
+    template_material_id: str | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """生成 ``kaipai smartedit`` 的参数。
+
+    **默认不传 ``--template-material-id``** —— 模板随机
+    （用户 2026-12-08 定，ADR-012 决策 4 / STD-006 §2）。
+    需要可复现时才显式传。
+
+    :param dry_run: True 时加 ``--validate-only``（本地预检，不认证不上传不提交）
+    """
+    args = [
+        "kaipai",
+        "smartedit",
+        "--video-file",
+        str(clip),
+        "--enable-quick-cut",
+        str(enable_quick_cut),
+        "--lang",
+        lang,
+    ]
+    if template_material_id:
+        args += ["--template-material-id", template_material_id]
+    if dry_run:
+        args.append("--validate-only")
+    return args
+
+
+def _ffmpeg_binary() -> str:
+    """定位 ffmpeg 二进制。
+
+    **刻意不 import ``liveclip.ffmpeg``** —— plan §3.1 规定原语层
+    「纯计算 / IO，无状态，**零互相 import**」。
+    """
+    import os
+
+    override = os.environ.get("LIVE_CLIP_FFMPEG")
+    if override:
+        return override
+    try:
+        import imageio_ffmpeg
+    except ImportError as exc:  # pragma: no cover - 依赖缺失属于环境错误
+        raise PackageError("imageio-ffmpeg 未安装，无法调用 ffmpeg；请用 `uv sync` 安装依赖") from exc
+    return str(imageio_ffmpeg.get_ffmpeg_exe())
+
+
+def _run_cli(
+    args: Sequence[str],
+    *,
+    timeout: float = 600.0,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """跑一次 CLI。"""
+    try:
+        return subprocess.run(
+            list(args),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            cwd=str(cwd) if cwd else None,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise KaipaiError(f"CLI 超时（{timeout}s）：{' '.join(args[:2])}") from exc
+    except FileNotFoundError as exc:
+        raise KaipaiError(f"找不到可执行文件：{args[0]}") from exc
+    except OSError as exc:
+        raise KaipaiError(f"CLI 执行失败：{exc}") from exc
+
+
+def _parse_event_stream(text: str) -> list[dict[str, Any]]:
+    """解析 CLI 输出（每行一个 JSON 值）。
+
+    ``smartedit`` 的 stdout 是「每个 JSON 值一行」或 SSE 记录
+    ``{event?, id?, data}``（见 ``kaipai smartedit --help``）。
+    """
+    out: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            out.append(payload)
+    return out
+
+
+def submit_smartedit(
+    clip: Path,
+    *,
+    enable_quick_cut: int = 1,
+    lang: str = "zh-Hans",
+    template_material_id: str | None = None,
+    dry_run: bool = False,
+    timeout: float = 600.0,
+) -> tuple[str | None, tuple[str, ...]]:
+    """提交一次 ``smartedit``，返回 ``(session_id, task_ids)``。
+
+    :param dry_run: True 时只做本地预检（``--validate-only``），**不扣费**
+    :raises KaipaiError: CLI 失败或输出无法解析
+    """
+    args = smartedit_args(
+        clip,
+        enable_quick_cut=enable_quick_cut,
+        lang=lang,
+        template_material_id=template_material_id,
+        dry_run=dry_run,
+    )
+    proc = _run_cli(args, timeout=timeout)
+    if proc.returncode != 0:
+        raise KaipaiError(
+            f"smartedit 失败（退出码 {proc.returncode}）\n"
+            f"stdout: {proc.stdout[-500:]}\nstderr: {proc.stderr[-500:]}"
+        )
+
+    events = _parse_event_stream(proc.stdout or "")
+    session_id = _extract_session_id(events)
+    task_ids = _extract_task_ids(events)
+
+    if dry_run:
+        return session_id, task_ids
+
+    if not session_id:
+        raise KaipaiError(
+            f"smartedit 输出里没有会话 ID，无法追踪结果\n"
+            f"stdout: {(proc.stdout or '')[-500:]}"
+        )
+    return session_id, task_ids
+
+
+def _extract_session_id(events: Sequence[dict[str, Any]]) -> str | None:
+    """从事件流里找会话 ID。"""
+    for event in events:
+        for key in ("sessionId", "session_id", "roomId", "room_id"):
+            value = event.get(key)
+            if isinstance(value, str) and value:
+                return value
+        data = event.get("data")
+        if isinstance(data, dict):
+            for key in ("sessionId", "session_id", "roomId", "room_id"):
+                value = data.get(key)
+                if isinstance(value, str) and value:
+                    return value
+    return None
+
+
+def _extract_task_ids(events: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    """从事件流里找任务 ID（``execution.result`` 里的真实 Task ID）。"""
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("taskId", "task_id") and isinstance(value, str) and value:
+                    if value not in found:
+                        found.append(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for event in events:
+        walk(event)
+    return tuple(found)
+
+
+def wait_for_artifact(
+    session_id: str,
+    task_ids: Sequence[str],
+    *,
+    timeout: float = 600.0,
+    poll_interval: float = 10.0,
+) -> str | None:
+    """等任务完成，返回成片的 artifact URL。
+
+    **不重发** —— 只查进度。HTTP 504 / 超时都可能意味着服务端已在跑，
+    重发会重复扣费（ADR-013 决策 6 Step 6 / 交接文档 §5）。
+
+    :return: artifact URL；超时或未产出返回 None
+    """
+    import time
+
+    if not task_ids:
+        return None
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        proc = _run_cli(
+            [
+                "kaipai",
+                "task-progress",
+                "-r",
+                session_id,
+                "--task-id",
+                *task_ids,
+            ],
+            timeout=min(120.0, max(30.0, timeout)),
+        )
+        if proc.returncode == 0:
+            url = _extract_artifact_url(_parse_event_stream(proc.stdout or ""))
+            if url:
+                return url
+        time.sleep(poll_interval)
+    return None
+
+
+def _extract_artifact_url(events: Sequence[dict[str, Any]]) -> str | None:
+    """从事件流里找 A2A Artifact 的下载 URL。"""
+    candidates: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("url", "downloadUrl", "download_url") and isinstance(value, str):
+                    if value.startswith("http"):
+                        candidates.append(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for event in events:
+        walk(event)
+    return candidates[0] if candidates else None
+
+
+def download_artifact(url: str, out_dir: Path, *, timeout: float = 600.0) -> Path:
+    """下载成片。
+
+    走 ``kaipai download --url <url> --output-dir <dir>``（读接口，不扣费）。
+
+    :raises KaipaiError: 下载失败
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proc = _run_cli(
+        ["kaipai", "download", "--url", url, "--output-dir", str(out_dir)],
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise KaipaiError(
+            f"下载成片失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}"
+        )
+
+    files = sorted(
+        p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".mov", ".mkv")
+    )
+    if not files:
+        raise KaipaiError(f"下载后目录里没有视频文件：{out_dir}")
+    return files[0]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 标题覆盖
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def build_title_overlay_args(
+    source: Path,
+    dest: Path,
+    title: str,
+    subtitle: str = "",
+    overlay: TitleOverlay | None = None,
+) -> list[str]:
+    """生成标题覆盖的 ffmpeg 参数（STD-006 §2.1）。
+
+    **矩形来自配置**，不 hard code —— 随机模板下标题区位置不同。
+
+    :param source: smartedit 成片
+    :param dest: 输出
+    :param title: 主标题（术语表正词）
+    :param subtitle: 副标题（可空）
+    :param overlay: 覆盖配置
+    :raises PackageError: 标题为空
+    """
+    if not title.strip():
+        raise PackageError("标题不能为空 —— 覆盖没有意义")
+
+    cfg = overlay or TitleOverlay()
+
+    filters = [
+        f"drawbox=x={cfg.x}:y={cfg.y}:w={cfg.width}:h={cfg.height}:"
+        "color=black@0.9:t=fill"
+    ]
+
+    title_y = cfg.title_y if cfg.title_y is not None else cfg.y + 25
+    filters.append(
+        f"drawtext=fontfile={_escape(cfg.fontfile)}:text='{_escape(title)}':"
+        f"fontsize={cfg.title_size}:fontcolor={cfg.title_color}:"
+        f"x=(w-text_w)/2:y={title_y}:borderw=4"
+    )
+
+    if subtitle.strip():
+        sub_y = cfg.subtitle_y if cfg.subtitle_y is not None else cfg.y + cfg.height - 40
+        filters.append(
+            f"drawtext=fontfile={_escape(cfg.fontfile)}:text='{_escape(subtitle)}':"
+            f"fontsize={cfg.subtitle_size}:fontcolor={cfg.subtitle_color}:"
+            f"x=(w-text_w)/2:y={sub_y}:borderw=4"
+        )
+
+    return [
+        _ffmpeg_binary(),
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-i",
+        str(source),
+        "-vf",
+        ",".join(filters),
+        "-c:v",
+        "libx264",
+        "-crf",
+        "20",
+        "-c:a",
+        "copy",
+        "-y",
+        str(dest),
+    ]
+
+
+def _escape(text: str) -> str:
+    """转义 ffmpeg filtergraph 里的特殊字符。
+
+    **冒号与单引号是 filtergraph 的分隔符**，标题里有就会破图。
+    """
+    return (
+        text.replace("\\", "\\\\")
+        .replace(":", r"\:")
+        .replace("'", r"\'")
+        .replace("%", r"\%")
+        .replace(",", r"\,")
+    )
+
+
+def apply_title_overlay(
+    source: Path,
+    dest: Path,
+    title: str,
+    subtitle: str = "",
+    overlay: TitleOverlay | None = None,
+    *,
+    timeout: float = 600.0,
+) -> Path:
+    """执行标题覆盖。
+
+    :raises PackageError: ffmpeg 失败
+    """
+    args = build_title_overlay_args(source, dest, title, subtitle, overlay)
+    proc = _run_cli(args, timeout=timeout)
+    if proc.returncode != 0:
+        raise PackageError(
+            f"标题覆盖失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}"
+        )
+    if not dest.exists():
+        raise PackageError(f"标题覆盖未产出文件：{dest}")
+    return dest
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 编排
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def package_clip(
+    clip: Path,
+    out_dir: Path,
+    *,
+    ledger_key: str,
+    title: str,
+    subtitle: str = "",
+    overlay: TitleOverlay | None = None,
+    enable_quick_cut: int = 1,
+    lang: str = "zh-Hans",
+    template_material_id: str | None = None,
+    dry_run: bool = False,
+    wait_timeout: float = 600.0,
+    ledger_writer: Any = None,
+) -> PackageResult:
+    """包装一条切片。
+
+    流程：``smartedit`` → 下载成片 → 标题覆盖 → **成功后**写台账。
+
+    :param clip: 原切片
+    :param out_dir: 成片输出目录
+    :param ledger_key: 台账 key（``场次ID + 款起始时间戳``，V1 退化方案）
+    :param title: 主标题（术语表正词）
+    :param subtitle: 副标题
+    :param overlay: 标题覆盖配置
+    :param dry_run: True 时只做本地预检（``--validate-only``），**不扣费不提交**
+    :param ledger_writer: 台账写入回调 ``(key, record) -> None``。
+        **只在覆盖成功后调用** —— 失败不记账，允许重试
+    :raises PackageError: 任一步失败
+    """
+    if not clip.exists():
+        raise PackageError(f"切片不存在：{clip}")
+
+    # ── dry-run：只预检，不提交不扣费 ──────────────────────────────────
+    if dry_run:
+        session_id, task_ids = submit_smartedit(
+            clip,
+            enable_quick_cut=enable_quick_cut,
+            lang=lang,
+            template_material_id=template_material_id,
+            dry_run=True,
+        )
+        return PackageResult(
+            status="dry_run",
+            clip_path=clip,
+            ledger_key=ledger_key,
+            session_id=session_id,
+            task_ids=task_ids,
+            message="预检通过（未提交、未扣费）",
+        )
+
+    # ── ① smartedit（这一步开始扣费）──────────────────────────────────
+    session_id, task_ids = submit_smartedit(
+        clip,
+        enable_quick_cut=enable_quick_cut,
+        lang=lang,
+        template_material_id=template_material_id,
+    )
+    # submit_smartedit 在非 dry-run 时保证有 session_id（无则抛错）
+    assert session_id is not None
+
+    # ── ② 等成片 ────────────────────────────────────────────────────────
+    url = wait_for_artifact(session_id, task_ids, timeout=wait_timeout)
+    if url is None:
+        # **不重发** —— 可能是服务端仍在跑。重发会重复扣费。
+        return PackageResult(
+            status="submitted",
+            clip_path=clip,
+            ledger_key=ledger_key,
+            session_id=session_id,
+            task_ids=task_ids,
+            message=(
+                f"已提交但未在 {wait_timeout:.0f}s 内拿到成片。"
+                f"**不要重发** —— 先查 `kaipai history-detail -r {session_id}` "
+                "确认任务状态"
+            ),
+        )
+
+    raw_dir = out_dir / "_raw"
+    raw = download_artifact(url, raw_dir)
+
+    # ── ③ 标题覆盖 ──────────────────────────────────────────────────────
+    final = out_dir / f"{ledger_key}.mp4"
+    apply_title_overlay(raw, final, title, subtitle, overlay)
+
+    # ── ④ 成功才写台账 ──────────────────────────────────────────────────
+    recorded = False
+    if ledger_writer is not None:
+        ledger_writer(
+            ledger_key,
+            {
+                "edited_count": 1,
+                "last_edited_at": _today(),
+                "clip_paths": [str(final)],
+                "source_session": _session_of(clip),
+            },
+        )
+        recorded = True
+
+    return PackageResult(
+        status="packaged",
+        clip_path=clip,
+        output_path=final,
+        ledger_key=ledger_key,
+        recorded=recorded,
+        session_id=session_id,
+        task_ids=task_ids,
+        message=f"包装完成：{final}",
+    )
+
+
+def _today() -> str:
+    """今天的日期（ISO）。"""
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).strftime("%Y-%m-%d")
+
+
+def _session_of(clip: Path) -> str:
+    """从切片路径推断场次 ID（``.../<session_id>/...``）。"""
+    for part in reversed(clip.parts):
+        if part.isdigit() and len(part) == 8:
+            return part
+    return ""
+
+
+def package_many(
+    items: Sequence[dict[str, Any]],
+    out_dir: Path,
+    *,
+    dry_run: bool = False,
+    stop_on_failure: bool = True,
+) -> list[PackageResult]:
+    """**顺序**包装多条（ADR-013 决策 6 Step 6：不并发）。
+
+    :param items: 每项含 ``clip`` / ``ledger_key`` / ``title`` / 可选 ``subtitle``
+    :param stop_on_failure: True 时单条失败立即停（默认）；
+        False 时继续下一条
+    """
+    results: list[PackageResult] = []
+    for item in items:
+        try:
+            result = package_clip(
+                Path(str(item["clip"])),
+                out_dir,
+                ledger_key=str(item["ledger_key"]),
+                title=str(item.get("title", "")),
+                subtitle=str(item.get("subtitle", "")),
+                dry_run=dry_run,
+                ledger_writer=item.get("ledger_writer"),
+            )
+        except PackageError as exc:
+            results.append(
+                PackageResult(
+                    status="failed",
+                    clip_path=Path(str(item["clip"])),
+                    ledger_key=str(item["ledger_key"]),
+                    message=str(exc),
+                )
+            )
+            if stop_on_failure:
+                break
+            continue
+        results.append(result)
+
+        # 单条失败（非 submitted）立即停 —— 别让后面几条继续扣费
+        if result.status == "failed" and stop_on_failure:
+            break
+    return results
