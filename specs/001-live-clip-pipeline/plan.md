@@ -67,11 +67,25 @@ TikTok Seller Center
    ledger/
 ```
 
+**⚠️ 付费路径是另一条线**（ADR-013 决策 1：预选择必须在付费之前）：
+
+```
+   clips/  +  chat 分析（0 豆）
+        │  ③.5 预选择（0 豆）── 配额 5 条 + 人工确认
+        ▼
+   segments/<id>/preselect.json
+        │  ④.5 包装（8 豆/条）── smartedit + 标题覆盖
+        ▼
+   clips/<id>/_packaged/  ──► 成功后写 ledger/edited.json
+```
+
 | 环节 | 输入 | 输出 | 详见 |
 |---|---|---|---|
 | ① 下载 | 平台回放 ID | `raw/<id>.mp4` | ADR-004 |
 | ② 抽帧切分 | `raw/<id>.mp4` | `frames/` + `segments/<id>/*.json`（无 sku） | §6.2 |
 | ③ 切片 | `segments/*.json` | `clips/<id>/<sku>/` 或 `_pending/` | §6.3 |
+| ③.5 预选择 | 切片 + chat 分析 + 台账 | `segments/<id>/preselect.json`（待审清单） | §6.3.5、ADR-013 |
+| ④.5 包装 | 切片 + 标题 | `clips/<id>/_packaged/` | §6.3.6、ADR-012 |
 | ④ 图库同步 | 飞书 bitable | `cache/feishu_img/<sku>.jpg` + 索引 | ADR-007 决策 4 |
 | ⑤ LLM 匹配 | 帧 + 候选图 | 回写 `segments/*.json` 的 sku 字段 | ADR-007、ADR-009 |
 | ⑥ 上传账本 | 切片 + sku | `ledger/*.json`（append-only） | §6.6 |
@@ -184,11 +198,15 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 ├── cache/feishu_img/index.json             # sku → {sha256, source}
 ├── frames/<replay_id>/f_%04d.jpg           # 抽帧
 ├── segments/<replay_id>/<seg>.json         # 切分计划 + 款号归属 + L1 原值
+├── segments/<replay_id>/analysis.json      # chat 分析结果（0 豆，三类分段 + 款边界）
+├── segments/<replay_id>/preselect.json     # 环节 2.5 待审清单（selected[] + rejected[]）
 ├── clips/<replay_id>/<sku>/                # 已确认款的原片片段
 ├── clips/<replay_id>/_pending/<起>-<止>/    # 待确认（只有候选、无确定款）
+├── clips/<replay_id>/_packaged/            # 环节 3.5 成片（smartedit + 标题覆盖）
 ├── unmatched/<replay_id>/                  # 匹配不上任何款的缺口
 ├── deferred/<replay_id>/                   # Step 2：低分款（ADR-002，不删）
 ├── ledger/                                 # append-only 账本
+│   └── edited.json                         # 已剪台账（ADR-013 决策 4）
 ├── reports/<run_id>.json                   # 运行报告（覆盖写）
 └── models/                                 # 模型制品（Step 1 不需要）
 ```
@@ -204,8 +222,23 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 | `ledger/sku_clips.jsonl` | JSONL | append-only | `(sku, clip_sha256)` |
 | `ledger/review.jsonl` | JSONL | append-only | `(sku, clip_sha256)` |
 | `ledger/upload.jsonl` | JSONL | append-only | `(clip_sha256, account)` |
+| `ledger/edited.json` | JSON | **按 key 增量更新**（不是整体重写） | `场次ID + 款起始时间戳` |
 | `reports/<run_id>.json` | JSON | 覆盖 | `run_id` |
 | `segments/<id>/<seg>.json` | JSON | 覆盖 | `(replay_id, seg)` |
+| `segments/<id>/analysis.json` | JSON | 覆盖 | `(replay_id)` |
+| `segments/<id>/preselect.json` | JSON | 覆盖 | `(replay_id)` |
+
+**⚠️ `ledger/edited.json` 为什么不是 JSONL**：它需要**按 SKU 累加**（跨场统计
+同款剪过几次），JSONL 每次读全量累加还得改写 —— 违背 append-only。
+它记的是**聚合计数**（`edited_count` / `selected_count`），
+不是事件流，所以按 key 增量更新是安全的：写入时读现有条目、累加、整体重写。
+
+**两类计数字段（ADR-013 决策 2.6，别混）**：
+
+| 字段 | 何时记 | 用途 | 性质 |
+|---|---|---|---|
+| `selected_count` | 预选择确认后 | 下次降权 | 软信号（降权不排除） |
+| `edited_count` | `smartedit` 成功后 | R5 硬剔除 | 硬事实 |
 
 `cfgver = hash(prompt, target_duration, subtitle 参数, 模板 ID, copy_source)`。改任一项即新版，旧版审核结论自动失效。
 
@@ -285,9 +318,38 @@ L1 指标**原值落盘**（时长 / 语音活跃占比 / 镜头切换密度 / �
 **每条被剔除的段必须带原因编号** —— 静默丢弃会让人误以为「所有段都进了待审清单」。
 **时长不是硬剔除项**（spec §3.3）—— 只进打分的 `dur_penalty`。
 
+**R5 按 SKU 判**（ADR-013 决策 6 Step 2 原文：「匹配到 SKU 且 `edited_count >= 1`」）：
+同 SKU 在多个场次的台账记录**累加**。不按时间戳 key 判 —— 那样只能防「同一段重跑」，
+跨场同款一个都拦不住。
+
+**打分公式**：
+
+```
+score = 0.5 * n(dense_seconds)      # 卖点密集区间长度
+      + 0.3 * n(style_seconds)      # 款边界跨度（ADR-013 决策 3 信号表）
+      + 0.2 * (1 - chat_ratio)      # 闲聊占比越低越好
+      - 0.2 * dur_penalty           # 时长偏离 25–60s 的程度（0~1）
+      - weight_repeat * repeat_penalty   # 上次选中过的款降权
+```
+
+`n(x)` = 本场通过 Step 1–2 的段内 min-max 归一化。
+`style_seconds` = **款边界跨度**（该款从出现到消失的整段时长），
+**不是**与本段重叠的时长 —— ADR 的理由是「主播停留越久 = 主推程度越高」。
+
+**两类台账记录（ADR-013 决策 2.6）**：
+
+| 字段 | 何时记 | 用途 | 性质 |
+|---|---|---|---|
+| `selected_count` | **预选择确认后**（`record_selections`） | 下次降权 | 软信号 |
+| `edited_count` | **`smartedit` 成功后**（package.py） | R5 硬剔除 | 硬事实 |
+
+**人工补款号**（ADR-013 决策 2.5）：`--fill-sku` 交互式问「匹配失败的入选段是哪个款」。
+只问入选的（没入选的补了也白补）；不改变本次排序（排序按内容分算）；
+补的款号记进台账 `sku` 字段 ⇒ R5 跨场去重随之生效。
+
 产出：`segments/<id>/preselect.json`（含 `selected[]` 与 `rejected[]`）。
 
-CLI：`uv run python scripts/run_preselect.py --root data --session <id>`
+CLI：`uv run python scripts/run_preselect.py --root data --session <id> [--fill-sku]`
 
 ### 6.3.6 包装与标题覆盖（序 4.5，ADR-012）
 
@@ -300,6 +362,16 @@ CLI：`uv run python scripts/run_preselect.py --root data --session <id>`
 
 **顺序提交，不并发**；单条失败立即停。**提交即扣 8 豆、不可退** ⇒ 默认 dry-run。
 标题覆盖矩形**必须可配置**（随机模板下标题区位置不同，STD-006 §2.1）。
+
+**超时返回 `submitted` 状态，不自动重发** —— HTTP 504 可能是服务端已在跑，
+重发会重复扣费。先查 `kaipai history-detail -r <session>` 确认状态。
+
+**台账相关命令**（`run_package.py`）：
+
+```bash
+--set-sku KEY=SKU     # 人工补款号（ADR-013 V1 退化方案的落点）
+--list-ledger         # 按 sku 分组列重复款（跨场去重的实际依据）
+```
 
 CLI：`uv run python scripts/run_package.py --root data --session <id> [--submit]`
 
