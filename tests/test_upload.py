@@ -1,16 +1,18 @@
 """上传幂等账本测试。
 
 对应 spec §3.4「写操作零自动重试」、§3.5 幂等键、§3.6 部分成功。
+
+⚠️ **D-2（2026-12-09）**：「已上传过」从**硬拒绝**改为**强提醒 + 用户选择**
+（spec §3.5「已上传过 → 强提醒 + 用户选择，不硬拒绝」，P-7 已关闭）。
+断言已同步到新口径 —— **默认行为仍是不上传**，只是从「抛异常」
+变成「停下等人决策」。**没有放宽**：强提醒必须存在、必须要求确认。
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from liveclip.upload import (
-    UploadBlocked,
     UploadLedger,
     UploadRecord,
     UploadStatus,
@@ -28,11 +30,39 @@ def _record(code: str, digest: str, status: UploadStatus, video_id: str = "") ->
     )
 
 
-def test_already_uploaded_blocks() -> None:
+def test_already_uploaded_is_detected() -> None:
+    """已上传过 → 判定为 True（幂等检查本身仍成立）。"""
     ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED, "v1"),))
     assert ledger.already_uploaded("A001", "d" * 64, "acct")
-    with pytest.raises(UploadBlocked, match="已上传过"):
-        ledger.assert_not_uploaded("A001", "d" * 64, "acct")
+
+
+def test_upload_warning_replaces_hard_rejection() -> None:
+    """⚠️ **D-2**：已上传过 → 返回**可判定结果 + 提醒文案**，不再抛异常。
+
+    默认行为仍是不上传 —— 提醒带 ``requires_confirmation=True``。
+    """
+    ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED, "v1"),))
+    warning = ledger.upload_warning("A001", "d" * 64, "acct")
+    assert warning is not None
+    assert warning.style_code == "A001"
+    assert "已上传过" in warning.message
+    assert warning.requires_confirmation is True
+    assert warning.existing is not None
+    assert warning.existing.platform_video_id == "v1"
+
+
+def test_upload_warning_is_none_when_not_uploaded() -> None:
+    """没上传过 → 无提醒，可正常上传。"""
+    ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED),))
+    assert ledger.upload_warning("A002", "e" * 64, "acct") is None
+
+
+def test_already_uploaded_is_false_after_platform_deletion() -> None:
+    """⚠️ **D-3**：「发过但已删」**不算已上传过** —— 用户在后台删了就是想重发。"""
+    ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED, "v1"),))
+    deleted = frozenset({"d" * 64})
+    assert not ledger.already_uploaded("A001", "d" * 64, "acct", deleted_hashes=deleted)
+    assert ledger.upload_warning("A001", "d" * 64, "acct", deleted_hashes=deleted) is None
 
 
 def test_different_account_is_not_blocked() -> None:
@@ -45,22 +75,43 @@ def test_failed_record_does_not_block() -> None:
     assert not ledger.already_uploaded("A001", "d" * 64, "acct")
 
 
-def test_plan_upload_batch_filters_succeeded() -> None:
+def test_plan_upload_batch_warns_instead_of_blocking() -> None:
+    """⚠️ **D-2**：已上传过的条目进 ``warned``，**不进 ``blocked``**。"""
     ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED),))
-    uploadable, blocked = plan_upload_batch(
-        ledger, [("A001", "d" * 64), ("A002", "e" * 64)], "acct"
+    plan = plan_upload_batch(ledger, [("A001", "d" * 64), ("A002", "e" * 64)], "acct")
+    assert plan.uploadable == (("A002", "e" * 64),)
+    assert len(plan.warned) == 1
+    assert plan.warned[0].style_code == "A001"
+    assert plan.blocked == ()
+    assert plan.needs_decision is True
+
+
+def test_plan_upload_batch_allow_reupload_switch() -> None:
+    """**用户明确选择重发**的显式开关 —— True 才跳过强提醒。"""
+    ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED),))
+    plan = plan_upload_batch(ledger, [("A001", "d" * 64)], "acct", allow_reupload=True)
+    assert plan.uploadable == (("A001", "d" * 64),)
+    assert plan.warned == ()
+
+
+def test_plan_upload_batch_deleted_is_uploadable() -> None:
+    """⚠️ **D-3**：「发过但已删」的条目**可正常上传**（不提醒、不阻断）。"""
+    ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED),))
+    plan = plan_upload_batch(
+        ledger, [("A001", "d" * 64)], "acct", deleted_hashes=frozenset({"d" * 64})
     )
-    assert uploadable == [("A002", "e" * 64)]
-    assert len(blocked) == 1
+    assert plan.uploadable == (("A001", "d" * 64),)
+    assert plan.warned == ()
+    assert plan.blocked == ()
 
 
 def test_plan_upload_batch_blocks_duplicate_in_batch() -> None:
-    uploadable, blocked = plan_upload_batch(
+    plan = plan_upload_batch(
         UploadLedger(), [("A001", "d" * 64), ("A001", "d" * 64)], "acct"
     )
-    assert uploadable == [("A001", "d" * 64)]
-    assert len(blocked) == 1
-    assert "款号重复" in blocked[0].message
+    assert plan.uploadable == (("A001", "d" * 64),)
+    assert len(plan.blocked) == 1
+    assert "款号重复" in plan.blocked[0].message
 
 
 def test_with_record_replaces_same_key() -> None:

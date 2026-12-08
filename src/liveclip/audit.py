@@ -1,9 +1,20 @@
 """成片/待审目录的机械校验（spec 环节 4 的可机械检查部分）。
 
 spec §3.3 环节 4 的判据：
-- 硬失败：元数据缺失（款号 / 文案 / 来源回放 ID）；同名已存在但内容不同
-- 警告：文案为空；疑似含绝对化用语
+- 硬失败：元数据缺失（**来源回放 ID**）；同名已存在但内容不同
+- 警告：**款号为空（匹配未落地）**；文案为空；疑似含绝对化用语
 - 判据：目录内每条成片都有同名元数据文件；已审核过的条目未被重跑改动
+
+⚠️ **款号为空是警告不是硬失败**（用户 2026-12-09 定，见本轮 Step 2）：
+款号靠匹配落地，匹配未落地时款号为空是**已知状态**不是错误
+（与 spec §3.3 环节 2「匹配关闭或整体失败时款号为空不算失败」/ ADR-007 一致）。
+**来源回放 ID 仍保持硬失败** —— 那是自己能填的，填不上才是真问题。
+⚠️ **这是改动既有判据**：spec §3.3 环节 4 表格与 §2.2 环节 4 表述**尚未同步**，
+须由 **01 会话**补齐（⚠️ **本轮禁止改 spec**）。
+
+**TODO（未决项台账 `docs/README.md`）**：
+- **P-7a 已由本轮消解** —— 测试断言固化旧硬拒绝行为的问题，随 D-2 改造同步为新口径。
+- 需新增未决项：**环节 4 款号判据降级**（spec §3.3 环节 4 表格 + §2.2 环节 4 表述两处待同步）。
 
 「槽位齐备可机械检查，不靠人眼」（spec §3.3 环节 3）—— 本模块承担这个职责。
 
@@ -13,13 +24,15 @@ spec §3.3 环节 4 的判据：
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from liveclip.hashing import file_sha256
+from liveclip.meta import MediaMeta, media_meta_path, read_media_meta
 
 __all__ = [
     "ABSOLUTE_WORD_PATTERNS",
@@ -50,55 +63,6 @@ _ABSOLUTE_RE = re.compile(
 
 
 @dataclass(frozen=True, slots=True)
-class MediaMeta:
-    """一条成片的同名元数据文件内容。
-
-    :param style_code: 款号
-    :param replay_id: 来源回放 ID
-    :param title: 标题文案，可为空（空 → 警告）
-    :param description: 描述文案
-    :param hashtags: 话题标签
-    :param duration_seconds: 成片时长
-    :param template_version: 模板版本（幂等键的一部分）
-    :param product_id: 挂车商品 ID，可为空
-    """
-
-    style_code: str
-    replay_id: str
-    title: str = ""
-    description: str = ""
-    hashtags: tuple[str, ...] = ()
-    duration_seconds: float = 0.0
-    template_version: str = ""
-    product_id: str = ""
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "style_code": self.style_code,
-            "replay_id": self.replay_id,
-            "title": self.title,
-            "description": self.description,
-            "hashtags": list(self.hashtags),
-            "duration_seconds": round(self.duration_seconds, 3),
-            "template_version": self.template_version,
-            "product_id": self.product_id,
-        }
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> MediaMeta:
-        return cls(
-            style_code=str(payload.get("style_code", "")),
-            replay_id=str(payload.get("replay_id", "")),
-            title=str(payload.get("title", "")),
-            description=str(payload.get("description", "")),
-            hashtags=tuple(str(t) for t in (payload.get("hashtags", []) or [])),
-            duration_seconds=float(payload.get("duration_seconds", 0.0) or 0.0),
-            template_version=str(payload.get("template_version", "")),
-            product_id=str(payload.get("product_id", "")),
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class ReviewDecision:
     """一条人工审核结论。
 
@@ -107,6 +71,11 @@ class ReviewDecision:
     :param approved: 是否通过
     :param note: 备注
     :param decided_at: 决策时间（ISO 8601）
+    :param corrects: **更正指向** —— 本条更正的是哪条旧结论（``decided_at`` + hash）。
+        空串 = 这是一条**原始**结论，不是更正。
+
+    ⚠️ **更正记录不改写旧记录**（spec §3.5「人工产物不得被重跑改写」）：
+    记错时**追加**一条带 ``corrects`` 的新记录，旧记录一个字节都不动。
     """
 
     style_code: str
@@ -114,6 +83,7 @@ class ReviewDecision:
     approved: bool
     note: str = ""
     decided_at: str = ""
+    corrects: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -122,6 +92,7 @@ class ReviewDecision:
             "approved": self.approved,
             "note": self.note,
             "decided_at": self.decided_at,
+            "corrects": self.corrects,
         }
 
     @classmethod
@@ -132,6 +103,7 @@ class ReviewDecision:
             approved=bool(payload["approved"]),
             note=str(payload.get("note", "")),
             decided_at=str(payload.get("decided_at", "")),
+            corrects=str(payload.get("corrects", "")),
         )
 
 
@@ -139,34 +111,72 @@ class ReviewDecision:
 class ReviewLog:
     """append-only 的审核结论日志。
 
-    关键性质：**已存在的结论不得改写**（spec §3.5）。相同幂等键
-    （款号 + 成片 hash）重复写入时保留最早那条，不覆盖。
+    关键性质：**已存在的结论不得改写**（spec §3.5）。记错时**追加一条
+    带 ``corrects`` 的更正记录**，旧记录一个字节都不动（spec §2.7：
+    「不修改已有记录，append 一条更正记录」）。
+
+    ⚠️ **D-4 修正（2026-12-09）**：早期实现同键已存在就**拒绝写入**，
+    保留最早那条 —— 那让「记错走 append 更正」根本走不通。本版改为
+    同键**照常追加**，由 ``corrects`` 字段表达更正关系。
 
     刻意不用 frozen —— append 语义本身就是「追加后状态变化」。
     """
 
     decisions: tuple[ReviewDecision, ...] = field(default_factory=tuple)
+    #: 已落盘的条数 —— ``save`` 只写 ``decisions[persisted_count:]``，
+    #: 保证**只追加新记录，不重写旧记录**（spec §3.5）。
+    persisted_count: int = 0
 
     def append(self, decision: ReviewDecision) -> bool:
         """追加一条结论。
 
-        :return: True 表示新增；False 表示已存在同键结论（未写入）。
-        """
-        if self.has(decision.style_code, decision.clip_sha256):
-            return False
-        self.decisions = (*self.decisions, decision)
-        return True
+        **同键已存在时不拒绝** —— 照常追加（可能是更正，也可能是重复登记）。
+        更正关系由 ``decision.corrects`` 表达。
 
-    def has(self, style_code: str, clip_sha256: str) -> bool:
+        :return: True = **首次**记录该键；False = 同键已有记录（本次为更正/重复）。
+        """
+        is_first = not self.has(
+            decision.style_code, decision.clip_sha256, before=len(self.decisions)
+        )
+        self.decisions = (*self.decisions, decision)
+        return is_first
+
+    def has(self, style_code: str, clip_sha256: str, *, before: int | None = None) -> bool:
+        """是否已有同键结论。
+
+        :param before: 只看前 ``before`` 条（用于 append 前判断「是否首次」）。
+            None = 看全部。
+        """
+        decisions = self.decisions if before is None else self.decisions[:before]
         return any(
-            d.style_code == style_code and d.clip_sha256 == clip_sha256 for d in self.decisions
+            d.style_code == style_code and d.clip_sha256 == clip_sha256 for d in decisions
         )
 
     def get(self, style_code: str, clip_sha256: str) -> ReviewDecision | None:
+        """取**最新一条**同键结论。
+
+        ⚠️ **返回最新不是最早** —— 更正记录是后追加的，它才是当前有效结论
+        （spec §2.7「记错走 append 更正」）。
+        """
+        found: ReviewDecision | None = None
         for d in self.decisions:
             if d.style_code == style_code and d.clip_sha256 == clip_sha256:
-                return d
-        return None
+                found = d
+        return found
+
+    def latest(self, style_code: str, clip_sha256: str) -> ReviewDecision | None:
+        """``get`` 的别名 —— 显式表达「最新」语义，避免调用方误读成「最早」。"""
+        return self.get(style_code, clip_sha256)
+
+    def corrections(self, style_code: str, clip_sha256: str) -> tuple[ReviewDecision, ...]:
+        """某键的全部更正记录（按落盘顺序）。"""
+        return tuple(
+            d
+            for d in self.decisions
+            if d.style_code == style_code
+            and d.clip_sha256 == clip_sha256
+            and d.corrects
+        )
 
     def to_dict(self) -> dict[str, object]:
         return {"decisions": [d.to_dict() for d in self.decisions]}
@@ -187,14 +197,20 @@ class ReviewLog:
             if not line:
                 continue
             decisions.append(ReviewDecision.from_dict(json.loads(line)))
-        return cls(decisions=tuple(decisions))
+        return cls(decisions=tuple(decisions), persisted_count=len(decisions))
 
     def save(self, path: Path) -> Path:
-        """以 JSONL 追加模式写入（append-only）。"""
+        """以 JSONL 追加模式写入（append-only）。
+
+        ⚠️ **只追加本次新增的记录**（``decisions[persisted_count:]``）——
+        不能把整份日志重写一遍（重写 = 「人工产物被重跑改写」，
+        违反 spec §3.5「人工产物不得被重跑改写」）。
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
-            for d in self.decisions:
+            for d in self.decisions[self.persisted_count :]:
                 fh.write(json.dumps(d.to_dict(), ensure_ascii=False) + "\n")
+        self.persisted_count = len(self.decisions)
         return path
 
 
@@ -237,31 +253,13 @@ class AuditResult:
         return not self.hard_failures
 
 
-def file_sha256(path: Path, *, chunk_size: int = 1 << 20) -> str:
-    """计算文件 sha256。
-
-    幂等键用（成片 hash + 账号），所以 hash 必须稳定且与文件路径无关。
-    """
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(chunk_size):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _meta_path(clip_path: Path) -> Path:
     """同名元数据文件路径：``a.mp4`` → ``a.json``。"""
-    return clip_path.with_suffix(".json")
+    return media_meta_path(clip_path)
 
 
 def _load_meta(path: Path) -> MediaMeta | None:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    return MediaMeta.from_dict(payload)
+    return read_media_meta(path)
 
 
 def audit_directory(
@@ -299,8 +297,14 @@ def audit_directory(
             continue
 
         if not meta.style_code:
-            issues.append(AuditIssue("hard", clip.name, "元数据缺少款号"))
+            # ⚠️ **警告不是硬失败**（用户 2026-12-09 定，见本轮 Step 2）：
+            # 款号靠匹配落地，未落地是**已知状态**不是错误。
+            # 与 spec §3.3 环节 2「匹配关闭或整体失败时款号为空不算失败」/ ADR-007 一致。
+            issues.append(
+                AuditIssue("warning", clip.name, "款号为空（匹配未落地），审核时需人工补")
+            )
         if not meta.replay_id:
+            # ⚠️ **保持硬失败** —— 来源回放 ID 是自己能填的，填不上才是真问题。
             issues.append(AuditIssue("hard", clip.name, "元数据缺少来源回放 ID"))
 
         if not meta.title.strip():

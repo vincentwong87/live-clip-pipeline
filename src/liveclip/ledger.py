@@ -31,10 +31,12 @@ from typing import Any
 
 __all__ = [
     "ClipRecord",
+    "DeletionRecord",
     "DuplicateAlert",
     "ReviewRecord",
     "UploadRecord",
     "clip_records",
+    "deletion_records",
     "duplicate_alerts",
     "read_jsonl",
     "review_records",
@@ -219,6 +221,61 @@ class UploadRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class DeletionRecord:
+    """平台侧删除记录（``ledger/deleted.jsonl``）—— **D-3**。
+
+    **删除是唯一发生在流水线之外的纠错动作**（spec §3.6）：用户在 TikTok
+    后台手工删掉不合格的成片，流水线这边**必须**留痕，否则：
+
+    - 查重（R5）与上传幂等会把「发过但已删」的款永久当成「发过」⇒ 好款被跳过
+    - 「删了多少条、为什么删」无处可查 ⇒ 失去校准 AI 质检判据的唯一真实数据
+
+    **append-only**：每条删除都追加一行，**不校验幂等** ——
+    同一条成片被删多次（删了又发又删）是合法历史，每次都记。
+
+    :param style_code: 款号。**允许为空**（款号未补时）
+    :param clip_sha256: 被删成片的 hash —— 与上传账本对账的键
+    :param account: 账号（**V1 只跑大账号**，字段已预留）
+    :param deleted_at: 删除时间（ISO 8601）
+    :param reason: 删除原因（人给，AI 不自定）
+    :param platform_video_id: 被删视频的平台 ID（能拿到就填）
+    """
+
+    style_code: str
+    clip_sha256: str
+    account: str
+    deleted_at: str
+    reason: str = ""
+    platform_video_id: str = ""
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """对账键：``(clip_sha256, account)`` —— 与上传账本同口径。"""
+        return (self.clip_sha256, self.account)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "style_code": self.style_code,
+            "clip_sha256": self.clip_sha256,
+            "account": self.account,
+            "deleted_at": self.deleted_at,
+            "reason": self.reason,
+            "platform_video_id": self.platform_video_id,
+        }
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> DeletionRecord:
+        return cls(
+            style_code=str(row.get("style_code", "")),
+            clip_sha256=str(row.get("clip_sha256", "")),
+            account=str(row.get("account", "")),
+            deleted_at=str(row.get("deleted_at", "")),
+            reason=str(row.get("reason", "")),
+            platform_video_id=str(row.get("platform_video_id", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class DuplicateAlert:
     """重复款提醒（spec §3.7）。
 
@@ -261,6 +318,11 @@ def review_records(path: Path) -> list[ReviewRecord]:
 def upload_records(path: Path) -> list[UploadRecord]:
     """读上传记录。"""
     return [UploadRecord.from_dict(r) for r in read_jsonl(path)]
+
+
+def deletion_records(path: Path) -> list[DeletionRecord]:
+    """读平台侧删除记录（**D-3**）。"""
+    return [DeletionRecord.from_dict(r) for r in read_jsonl(path)]
 
 
 def duplicate_alerts(
@@ -356,3 +418,8 @@ class LedgerPaths:
     def uploads(self) -> Path:
         """上传账。"""
         return self.root / "upload.jsonl"
+
+    @property
+    def deletions(self) -> Path:
+        """平台侧删除账（**D-3**）—— append-only JSONL。"""
+        return self.root / "deleted.jsonl"

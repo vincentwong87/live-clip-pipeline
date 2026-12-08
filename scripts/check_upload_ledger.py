@@ -16,12 +16,16 @@
     {"account": "my_account", "items": [["A001", "<sha256>"], ["A002", "<sha256>"]]}
 
 退出码：
-- 0 = 无阻断项
-- 1 = 存在已被上传过的条目（批次必须停下等人工决策）
+- 0 = 无阻断项、无待决策项
+- 1 = 存在**待决策项**（已上传过，需人选择）或硬阻断项（批次必须停下等人工决策）
 - 2 = 参数/IO 错误
 
 这个脚本是**只读**的，不触发任何上传。真正的上传在 V1b 实现，
 且必须走 HITL 显式确认。
+
+**D-2（2026-12-09）**：「已上传过」不再硬拒绝 —— 进 ``warned`` 列表，
+等**用户明确选择**（仍然上传 / 跳过 / 先去平台确认）。
+``--allow-reupload`` 是「用户明确选择重发」的显式开关。
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import json
 import sys
 from pathlib import Path
 
+from liveclip.ledger import read_jsonl
 from liveclip.upload import UploadLedger, plan_upload_batch
 
 
@@ -38,6 +43,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="检查上传账本")
     parser.add_argument("--ledger", required=True, type=Path, help="上传账本 JSON 路径")
     parser.add_argument("--batch", type=Path, default=None, help="待传批次 JSON 路径")
+    parser.add_argument(
+        "--deleted",
+        type=Path,
+        default=None,
+        help="平台侧删除账 JSONL（**D-3**）——「发过但已删」不算已上传过",
+    )
+    parser.add_argument(
+        "--allow-reupload",
+        action="store_true",
+        help="**用户明确选择重发**的显式开关（默认关 = 只提醒不上传）",
+    )
     return parser
 
 
@@ -73,14 +89,38 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     items = [(str(i[0]), str(i[1])) for i in raw_items]
-    uploadable, blocked = plan_upload_batch(ledger, items, account)
 
-    print(f"\n本批共 {len(items)} 条，可传 {len(uploadable)} 条，被阻断 {len(blocked)} 条")
-    if blocked:
-        print("\n被幂等闸门拦下（必须停下等人工决策，不得自动跳过继续发）:")
-        for record in blocked:
+    deleted_hashes = frozenset(
+        str(row.get("clip_sha256", "") or "")
+        for row in read_jsonl(args.deleted)
+        if row.get("clip_sha256")
+    ) if args.deleted else frozenset()
+
+    plan = plan_upload_batch(
+        ledger,
+        items,
+        account,
+        allow_reupload=args.allow_reupload,
+        deleted_hashes=deleted_hashes,
+    )
+
+    print(
+        f"\n本批共 {len(items)} 条，可传 {len(plan.uploadable)} 条，"
+        f"待决策 {len(plan.warned)} 条，被阻断 {len(plan.blocked)} 条"
+    )
+    if plan.warned:
+        print("\n⚠️ 强提醒 —— **已上传过，等你选**（默认不上传）:")
+        for warning in plan.warned:
+            print(f"  {warning.style_code}  {warning.message}")
+    if plan.blocked:
+        print("\n被硬阻断（批次必须停下等人工决策，不得自动跳过继续发）:")
+        for record in plan.blocked:
             print(f"  {record.style_code}  {record.message}")
-    return 1 if blocked else 0
+    if plan.warned and not args.allow_reupload:
+        print(
+            "\n（要发这些条，请显式加 --allow-reupload —— 那是「用户明确选择重发」的开关）"
+        )
+    return 1 if (plan.warned or plan.blocked) else 0
 
 
 if __name__ == "__main__":

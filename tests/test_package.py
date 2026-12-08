@@ -21,10 +21,12 @@ from liveclip.package import (
     TitleOverlay,
     apply_title_overlay,
     build_title_overlay_args,
+    compute_template_version,
     package_clip,
     package_many,
     smartedit_args,
     submit_smartedit,
+    write_meta_sidecar,
 )
 
 # ── 参数生成（纯函数，不调 CLI）──────────────────────────────────────────
@@ -527,3 +529,100 @@ def test_ledger_entry_has_sku_placeholder(tmp_path: Path) -> None:
     payload = json.loads(ledger.read_text(encoding="utf-8"))
     assert "sku" in payload["20261207@0.000"]
     assert payload["20261207@0.000"]["sku"] == ""
+
+
+# ── 同名元数据（环节 4 的机械校验输入）───────────────────────────────────
+
+
+def test_write_meta_sidecar_fills_replay_id_and_duration(
+    make_video, tmp_path: Path
+) -> None:
+    """成片落盘时写同名 ``.json`` —— **实测成片时长**，不是切前时长。"""
+    source = make_video(duration=4.0, name="meta_src.mp4")
+    out_dir = tmp_path / "pkg" / "20261207" / "_packaged"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = out_dir / "20261207@0.000.mp4"
+    final.write_bytes(source.read_bytes())
+
+    path = write_meta_sidecar(final, source, sku="101-25C23", replay_id="20261207")
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert path.name == "20261207@0.000.json"
+    assert payload["style_code"] == "101-25C23"
+    assert payload["replay_id"] == "20261207"
+    # 实测成片时长（不是 0，也不是切前时长）
+    assert payload["duration_seconds"] > 0.0
+
+
+def test_write_meta_sidecar_leaves_empty_values_empty(
+    make_video, tmp_path: Path
+) -> None:
+    """⚠️ **没有来源就留空，绝不编造**（款号空、文案空、product_id 空）。"""
+    source = make_video(duration=2.0, name="meta_src2.mp4")
+    out_dir = tmp_path / "pkg2" / "20261207" / "_packaged"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = out_dir / "20261207@100.000.mp4"
+    final.write_bytes(source.read_bytes())
+
+    path = write_meta_sidecar(final, source, sku="")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+
+    assert payload["style_code"] == ""
+    assert payload["title"] == ""
+    assert payload["description"] == ""
+    assert payload["hashtags"] == []
+    assert payload["product_id"] == ""
+
+
+def test_template_version_distinguishes_configs() -> None:
+    """配置版本能区分版本即可（spec §3.5「配置版本变 → 出新版」）。"""
+    v1 = compute_template_version(enable_quick_cut=1, lang="zh-Hans")
+    v2 = compute_template_version(enable_quick_cut=1, lang="en")
+    v3 = compute_template_version(enable_quick_cut=1, lang="zh-Hans")
+    assert v1 != v2
+    assert v1 == v3  # 同一配置 → 同一版本
+    assert len(v1) == 12
+
+
+def test_package_clip_writes_meta_sidecar(
+    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+) -> None:
+    """端到端：包装成功后**成片与同名元数据同时落盘**。"""
+    clip = make_video(duration=3.0, name="src_meta.mp4")
+    _patch_cli(
+        monkeypatch,
+        {
+            "smartedit": _smartedit_ok(),
+            "task-progress": _FakeProc(
+                returncode=0, stdout=json.dumps({"url": "https://x/a.mp4"}) + "\n"
+            ),
+        },
+    )
+
+    def fake_download(url: str, out_dir: Path, **kw):  # type: ignore[no-untyped-def]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        target.write_bytes(source_bytes)
+        return target
+
+    source_bytes = clip.read_bytes()
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    out_dir = tmp_path / "pkg3" / "20261207" / "_packaged"
+    result = package_clip(
+        clip,
+        out_dir,
+        ledger_key="20261207@0.000",
+        title="标题",
+        sku="101-25C23",
+    )
+
+    assert result.status == "packaged"
+    assert result.output_path is not None
+    assert result.meta_path is not None
+    assert result.meta_path.exists()
+    assert result.meta_path.name == "20261207@0.000.json"
+
+    payload = json.loads(result.meta_path.read_text(encoding="utf-8"))
+    assert payload["style_code"] == "101-25C23"
+    assert payload["replay_id"] == "20261207"

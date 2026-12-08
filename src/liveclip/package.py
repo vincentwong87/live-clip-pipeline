@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from collections.abc import Sequence
@@ -39,18 +40,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from liveclip.meta import MediaMeta, write_media_meta
+
 __all__ = [
     "KaipaiError",
     "PackageError",
     "PackageResult",
     "TitleOverlay",
     "build_title_overlay_args",
+    "compute_template_version",
     "download_artifact",
     "extract_frames",
     "package_clip",
     "smartedit_args",
     "submit_smartedit",
     "wait_for_artifact",
+    "write_meta_sidecar",
 ]
 
 
@@ -91,11 +96,17 @@ class TitleOverlay:
     :param subtitle_y: 副标题基线纵坐标（None = 底条内自动居中）
     :param draw_box: True = 画黑色底条；False = **只用描边字覆盖**。
 
-        ⚠️ **默认 False**（用户 2026-12-08 定：「不用黑色矩形框就好了」，
-        「开拍自己的 AI 生成封面挺好的」）。理由：
+        ⚠️ **默认 False**（用户 2026-12-08 定：「不用黑色矩形框就好了」）。理由：
         - 底条 300px 遮画面 15.6%，会遮主播面部上缘（ADR-012 决策 4 残留问题）
         - 随机模板下标题行数/位置不可预知，底条容易盖不全还留残影
         - 描边字（``borderw``）能精确盖住原字，不遮画面
+
+        📌 **封面不再是「开拍随剪辑附送」**（2026-12-09 实测纠正）：
+        开拍 ``smartedit`` 契约里**没有任何封面参数**；``tool`` 只有修复/移除。
+        封面必须**单独调用** ``chat``（选帧 + 提示词）才会产出，且首次调用会停在
+        「提案」确认点（CLI ``reply --approve`` 报 ``no pending interrupt``），
+        需在提示词里显式写「不需要提案，直接生成」才跳过。
+        ⇒ 本地描边字覆盖与开拍 chat 封面是**两条独立路线**，不是同一件事。
     """
 
     x: int = 100
@@ -135,6 +146,7 @@ class PackageResult:
         （需要查会话，**不能重发**）/ ``dry_run`` = 只做了预检
     :param clip_path: 原切片
     :param output_path: 成片路径（``submitted`` 时为 None）
+    :param meta_path: 同名元数据路径（``submitted`` / ``dry_run`` 时为 None）
     :param ledger_key: 台账 key
     :param recorded: 是否已写台账
     :param session_id: kaipai 会话 ID
@@ -145,6 +157,7 @@ class PackageResult:
     status: str
     clip_path: Path
     output_path: Path | None = None
+    meta_path: Path | None = None
     ledger_key: str = ""
     recorded: bool = False
     session_id: str | None = None
@@ -160,6 +173,7 @@ class PackageResult:
             "status": self.status,
             "clip_path": str(self.clip_path),
             "output_path": str(self.output_path) if self.output_path else None,
+            "meta_path": str(self.meta_path) if self.meta_path else None,
             "ledger_key": self.ledger_key,
             "recorded": self.recorded,
             "session_id": self.session_id,
@@ -584,8 +598,12 @@ def package_clip(
     :param apply_overlay: 是否做本地标题覆盖。**默认 False —— 不动画面。**
 
         ⚠️ **用户 2026-12-08 定：「不要对画面处理」**（无论是加标题还是别的）。
-        开拍自己的 AI 封面 + ASR 标题**本来就挺好**（实测款07「宋锦」识别正确）。
         ⇒ 默认直接用开拍原片；只有明确需要纠错（ASR 认错正词）时才开。
+
+        📌 **2026-12-09 实测纠正**：原先写的「开拍自己的 AI 封面 + ASR 标题本来就挺好」
+        **是错的** —— ``smartedit`` 契约无封面参数（见 docs/research/005 §4），
+        开拍成片**不带封面**。封面要单独调 ``chat``（选帧 + 提示词）才有，
+        属独立环节，不在本函数范围内。ASR 标题识别正确 ≠ 有封面。
     :param overlay: 标题覆盖配置
     :param dry_run: True 时只做本地预检（``--validate-only``），**不扣费不提交**
     :param ledger_writer: 台账写入回调 ``(key, record) -> None``。
@@ -649,10 +667,27 @@ def package_clip(
         apply_title_overlay(raw, final, title, subtitle, overlay)
     else:
         # ⚠️ **默认不动画面**（用户 2026-12-08 定）—— 直接用开拍原片。
-        # 开拍的 AI 封面与 ASR 标题本就可用；本地描边字反而会压住模板装饰。
+        # 📌 2026-12-09 纠正：原注释「开拍的 AI 封面与 ASR 标题本就可用」不成立，
+        #    开拍成片**不带封面**（smartedit 无封面参数）。封面是独立环节。
         import shutil
 
         shutil.copyfile(raw, final)
+
+    # ── ③.5 写同名元数据（环节 4 的机械校验输入）────────────────────────
+    # ⚠️ **文案留空**（title / description / hashtags）—— 本轮**没有文案来源**
+    # （Q20 未决，文案是下一轮上传的前置）。不编造。
+    # ⚠️ **款号取台账 sku** —— 为空就写空串（匹配未落地是已知状态）。
+    meta_path = write_meta_sidecar(
+        final,
+        clip,
+        sku=sku,
+        replay_id=_replay_id_from_key(ledger_key),
+        template_version=compute_template_version(
+            enable_quick_cut=enable_quick_cut,
+            lang=lang,
+            template_material_id=template_material_id,
+        ),
+    )
 
     # ── ④ 成功才写台账 ──────────────────────────────────────────────────
     recorded = False
@@ -673,11 +708,12 @@ def package_clip(
         status="packaged",
         clip_path=clip,
         output_path=final,
+        meta_path=meta_path,
         ledger_key=ledger_key,
         recorded=recorded,
         session_id=session_id,
         task_ids=task_ids,
-        message=f"包装完成：{final}",
+        message=f"包装完成：{final}（元数据 {meta_path.name}）",
     )
 
 
@@ -730,6 +766,113 @@ def _session_of(clip: Path) -> str:
         if part.isdigit() and len(part) == 8:
             return part
     return ""
+
+
+def _replay_id_from_key(ledger_key: str) -> str:
+    """从台账 key 推断场次 ID。
+
+    台账 key 恒为 ``<场次ID>@<款起始时间戳>``（ADR-013 决策 6 Step 2），
+    ⇒ **场次 ID 是 key 的前缀**，比路径推断更可靠。
+    """
+    prefix = ledger_key.split("@", 1)[0].strip()
+    return prefix if prefix.isdigit() and len(prefix) == 8 else ""
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 同名元数据（环节 4 的机械校验输入）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def compute_template_version(
+    *,
+    enable_quick_cut: int = 1,
+    lang: str = "zh-Hans",
+    template_material_id: str | None = None,
+    target_duration: tuple[float, float] | None = None,
+    subtitle_mode: str = "kaipai-zh",
+    copy_source: str = "kaipai-raw",
+) -> str:
+    """算「配置版本」—— spec §3.5「配置版本变 → 出新版，不覆盖旧版」的依据。
+
+    **Q21 已关闭**：配置版本 = ``hash(开拍 prompt, target-duration, 字幕/模板参数, 文案来源)``。
+    这里取该四项的可稳定重算的子集（prompt 本身本轮无输入 —— Q20 文案来源未定），
+    哈希前 12 位足够区分版本（只需「能区分版本即可」）。
+
+    ⚠️ **模板随机**：``template_material_id`` 为空时，模板由服务端随机决定
+    ⇒ 版本号**不随成片变化**（同一配置产出的成片算同一版本）。这是刻意的：
+    版本号标识的是「配置」，不是「这一条成片」。
+    """
+    payload = json.dumps(
+        {
+            "enable_quick_cut": enable_quick_cut,
+            "lang": lang,
+            "template_material_id": template_material_id or "",
+            "target_duration": list(target_duration) if target_duration else None,
+            "subtitle_mode": subtitle_mode,
+            "copy_source": copy_source,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _probe_duration(video: Path) -> float:
+    """实测成片时长（秒）。
+
+    ⚠️ **实测不是估算，也不是切前时长** —— 环节 3 判据「成片时长 20–60s」
+    量的是**成片**，填切前时长会骗过环节 4 的机械校验。
+
+    探测走 PyAV（``probe.py``）—— imageio-ffmpeg 不带 ffprobe（STD-001）。
+    探测失败返回 0.0（调用方记警告，不阻断）。
+    """
+    try:
+        from liveclip.probe import ProbeError, probe
+
+        return probe(video).duration_seconds
+    except (ProbeError, OSError, ImportError):
+        return 0.0
+
+
+def write_meta_sidecar(
+    clip_path: Path,
+    source_clip: Path,
+    *,
+    sku: str = "",
+    title: str = "",
+    description: str = "",
+    hashtags: Sequence[str] = (),
+    template_version: str = "",
+    product_id: str = "",
+    replay_id: str = "",
+) -> Path:
+    """为成片写同名元数据 ``<同名>.json``。
+
+    **字段来源（无来源就留空，绝不编造）**：
+
+    | 字段 | 来源 |
+    |---|---|
+    | ``style_code`` | 台账 ``sku`` 字段。**为空就写空串** —— 匹配未落地是已知状态 |
+    | ``replay_id`` | 场次 ID（台账 key 前缀，其次从切片路径推断） |
+    | ``duration_seconds`` | **实测成片时长**（不是切前时长） |
+    | ``template_version`` | 配置版本哈希（能区分版本即可） |
+    | ``title`` / ``description`` / ``hashtags`` | **本轮无文案来源 → 空值**（Q20 未决，下一轮上传前置） |
+    | ``product_id`` | **V1 不挂车 → 恒空** |
+
+    :param replay_id: 显式给场次 ID；不给则从切片路径推断
+    :return: 元数据文件路径
+    """
+    meta = MediaMeta(
+        style_code=sku or "",
+        replay_id=replay_id or _session_of(source_clip),
+        title=title,
+        description=description,
+        hashtags=tuple(hashtags),
+        duration_seconds=_probe_duration(clip_path),
+        template_version=template_version,
+        product_id=product_id,
+    )
+    return write_media_meta(clip_path, meta)
 
 
 def package_many(

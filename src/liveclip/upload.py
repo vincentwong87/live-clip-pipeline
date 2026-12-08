@@ -5,8 +5,10 @@
 
 三个不可让步的性质：
 
-1. **幂等键 = 成片文件 hash + 账号**。已上传过 → 拒绝再次上传。
-   上传是写操作，重试 = 可能重复发布（spec §3.4）。
+1. **幂等键 = 成片文件 hash + 账号**。已上传过 → **强提醒 + 用户选择**
+   （**D-2**，2026-12-09 改）：不再抛异常硬拒绝，而是返回可判定的结果 +
+   提醒文案，由调用方决定。**默认行为仍是不上传** —— 只是从「抛异常」
+   变成「停下等人决策」。
 2. **逐条记录**：哪条、什么时间、结果、平台返回的视频 ID。
    只记批次成败是不够的（spec §3.6：部分成功是最危险的状态）。
 3. **失败即停剩余条目**：由人决定是否续传，不自动跳过失败条继续发。
@@ -22,10 +24,13 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "UploadBatchPlan",
     "UploadBlocked",
     "UploadLedger",
     "UploadRecord",
     "UploadStatus",
+    "UploadWarning",
+    "plan_upload_batch",
 ]
 
 
@@ -38,7 +43,48 @@ class UploadStatus(StrEnum):
 
 
 class UploadBlocked(RuntimeError):
-    """请求的上传违反幂等或红线约束，调用方必须停下。"""
+    """请求的上传违反**硬红线**约束，调用方必须停下。
+
+    ⚠️ **不再用于「已上传过」**（**D-2**，2026-12-09）——
+    spec §3.5：「已上传过 → **强提醒 + 用户选择**，不硬拒绝」。
+    「已上传过」现在走 :class:`UploadWarning` + ``plan_upload_batch`` 的
+    ``warned`` 列表；本异常只留给真正的红线违规（如批次内款号重复）。
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class UploadWarning:
+    """一条**强提醒**（不阻断整个批次，但要人决策）。
+
+    :param style_code: 款号
+    :param clip_sha256: 成片 hash
+    :param account: 账号
+    :param message: 提醒文案（**含要人做的选择**）
+    :param existing: 触发提醒的旧记录（已上传过的那条），无则 None
+    :param requires_confirmation: True = 上传前**必须**有人明确选择「仍然上传」
+
+    ⚠️ **「发过但已删」不算已上传过**（**D-3**）—— 平台侧删除回填后，
+    这条不再进 ``warned``，可以正常上传。
+    """
+
+    style_code: str
+    clip_sha256: str
+    account: str
+    message: str
+    existing: UploadRecord | None = None
+    requires_confirmation: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "style_code": self.style_code,
+            "clip_sha256": self.clip_sha256,
+            "account": self.account,
+            "message": self.message,
+            "requires_confirmation": self.requires_confirmation,
+            "existing_video_id": (
+                self.existing.platform_video_id if self.existing else ""
+            ),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,21 +153,64 @@ class UploadLedger:
                 return r
         return None
 
-    def already_uploaded(self, style_code: str, clip_sha256: str, account: str) -> bool:
-        """是否已成功上传过（幂等检查）。"""
+    def already_uploaded(
+        self,
+        style_code: str,
+        clip_sha256: str,
+        account: str,
+        *,
+        deleted_hashes: frozenset[str] = frozenset(),
+    ) -> bool:
+        """是否已成功上传过（幂等检查）。
+
+        ⚠️ **「发过但已删」≠「发过」**（**D-3**）—— 若该成片 hash 在平台侧
+        删除账本里（``ledger/deleted.jsonl``），**不算已上传过**：
+        用户在后台删了就是想重发，硬拦会卡死（spec §2.7 D-3 / §3.5）。
+
+        :param deleted_hashes: 平台侧已删除的成片 hash 集合
+        """
+        if clip_sha256 and clip_sha256 in deleted_hashes:
+            return False
         record = self.find(style_code, clip_sha256, account)
         return record is not None and record.status is UploadStatus.SUCCEEDED
 
-    def assert_not_uploaded(self, style_code: str, clip_sha256: str, account: str) -> None:
-        """幂等闸门：已上传过则抛 :class:`UploadBlocked`。
+    def upload_warning(
+        self,
+        style_code: str,
+        clip_sha256: str,
+        account: str,
+        *,
+        deleted_hashes: frozenset[str] = frozenset(),
+    ) -> UploadWarning | None:
+        """「已上传过」的**可判定结果 + 提醒文案**（**D-2**）。
 
-        这是**零自动重试**策略的落地：上传器在动手前必须先过这一关，
-        任何重试路径都不允许绕过。
+        **不再抛异常** —— spec §3.5：「已上传过 → 强提醒 + 用户选择，
+        不硬拒绝」。账本只记「我们发过」，**不知道平台侧是否已手工删除**
+        （删除回填落地后这个不确定性才收窄，见 D-3）。
+
+        :return: ``None`` = 没上传过，可正常上传；
+            否则返回带提醒文案的 :class:`UploadWarning`（**默认仍不上传**）。
         """
-        if self.already_uploaded(style_code, clip_sha256, account):
-            raise UploadBlocked(
-                f"款 {style_code} (hash {clip_sha256[:12]}…, 账号 {account}) 已上传过，拒绝重复上传"
-            )
+        if not self.already_uploaded(
+            style_code, clip_sha256, account, deleted_hashes=deleted_hashes
+        ):
+            return None
+
+        record = self.find(style_code, clip_sha256, account)
+        video_id = record.platform_video_id if record else ""
+        return UploadWarning(
+            style_code=style_code,
+            clip_sha256=clip_sha256,
+            account=account,
+            message=(
+                f"款 {style_code} (hash {clip_sha256[:12]}…, 账号 {account}) "
+                f"已上传过{f'（平台视频 ID {video_id}）' if video_id else ''}。"
+                "⚠️ 请选择：「仍然上传」/「跳过」/「先在平台后台确认是否已删」。"
+                "**默认不上传**。"
+            ),
+            existing=record,
+            requires_confirmation=True,
+        )
 
     def succeeded(self) -> tuple[UploadRecord, ...]:
         return tuple(r for r in self.records if r.status is UploadStatus.SUCCEEDED)
@@ -169,21 +258,61 @@ class UploadLedger:
         return path
 
 
+@dataclass(frozen=True, slots=True)
+class UploadBatchPlan:
+    """一批上传的规划结果。
+
+    :param uploadable: 可以上传的条目
+    :param warned: **强提醒**条目（已上传过）—— 不阻断批次，但要人决策
+    :param blocked: **硬阻断**条目（批次内款号重复等红线违规）
+
+    ⚠️ **三态分开**（**D-2**，2026-12-09）：「已上传过」不再是硬阻断，
+    也不是「跳过继续发」—— 它进 ``warned``，**等���人明确选择**。
+    """
+
+    uploadable: tuple[tuple[str, str], ...] = ()
+    warned: tuple[UploadWarning, ...] = ()
+    blocked: tuple[UploadRecord, ...] = ()
+
+    @property
+    def needs_decision(self) -> bool:
+        """有需要人决策的条目 ⇒ 停下。"""
+        return bool(self.warned)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "uploadable": [list(item) for item in self.uploadable],
+            "warned": [w.to_dict() for w in self.warned],
+            "blocked": [r.to_dict() for r in self.blocked],
+        }
+
+
 def plan_upload_batch(
     ledger: UploadLedger,
     items: Sequence[tuple[str, str]],
     account: str,
-) -> tuple[list[tuple[str, str]], list[UploadRecord]]:
+    *,
+    allow_reupload: bool = False,
+    deleted_hashes: frozenset[str] = frozenset(),
+) -> UploadBatchPlan:
     """规划本批要上传的条目。
 
     :param ledger: 当前账本
     :param items: ``(款号, 成片 hash)`` 列表
     :param account: 目标账号
-    :return: ``(可上传列表, 被阻断的记录列表)``
+    :param allow_reupload: **用户明确选择重发**的显式开关。
+        True ⇒ 已上传过的条目直接进 ``uploadable``（**跳过强提醒**）。
+        **默认 False —— 默认行为仍是不上传**（spec §3.5「已上传过 → 强提醒 +
+        用户选择」，P-7）。
+    :param deleted_hashes: 平台侧已删除的成片 hash 集合（**D-3**）——
+        「发过但已删」**不算已上传过**，不触发强提醒。
+    :return: :class:`UploadBatchPlan`（uploadable / warned / blocked 三态分开）
 
-    被阻断的条目**不是**跳过继续发，而是整个批次应当停下等人工决策。
+    ⚠️ **warned 不阻断、也不跳过** —— 批次应当停下等人决策，
+    但它**不是**违规（不像 ``blocked``）。
     """
     uploadable: list[tuple[str, str]] = []
+    warned: list[UploadWarning] = []
     blocked: list[UploadRecord] = []
     seen: set[str] = set()
 
@@ -201,13 +330,24 @@ def plan_upload_batch(
             continue
         seen.add(style_code)
 
-        existing = ledger.find(style_code, clip_sha256, account)
-        if existing is not None and existing.status is UploadStatus.SUCCEEDED:
-            blocked.append(existing)
+        warning = ledger.upload_warning(
+            style_code, clip_sha256, account, deleted_hashes=deleted_hashes
+        )
+        if warning is not None:
+            if allow_reupload:
+                # 用户明确选择重发 —— 跳过提醒，直接进可上传列表
+                uploadable.append((style_code, clip_sha256))
+            else:
+                warned.append(warning)
             continue
+
         uploadable.append((style_code, clip_sha256))
 
-    return uploadable, blocked
+    return UploadBatchPlan(
+        uploadable=tuple(uploadable),
+        warned=tuple(warned),
+        blocked=tuple(blocked),
+    )
 
 
 def build_records(

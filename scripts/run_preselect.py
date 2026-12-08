@@ -127,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"硬失败：{exc}", file=sys.stderr)
         return EXIT_FAILED
 
-    ledger = load_ledger(ledger_path)
+    ledger = load_ledger(ledger_path, ws.ledger / "deleted.jsonl")
 
     motion = _load_motion(raw_path, cfg)
 
