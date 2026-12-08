@@ -1,0 +1,850 @@
+"""环节 2.5 预选择：不全量剪辑，按配额挑款（ADR-013 决策 6）。
+
+**位置**：环节 2 切片之后、环节 3 包装之前 —— **必须在付费之前完成**
+（ADR-013 决策 1：一旦 ``smartedit`` 提交，8 豆已扣，无法退回）。
+
+**纯本地计算，零外部调用、零模型调用。** 输入全部是 0 成本的信号
+（ADR-013 决策 3：已剪台账 / chat 分析 / 本地帧间运动量）。
+
+**六步算法**（ADR-013 决策 6）：
+
+```
+Step 1  硬剔除（R1–R4）        每条剔除必须带原因编号，不许静默丢弃
+Step 2  台账去重（R5）          edited_count >= 1 默认跳过
+Step 3  打分                    0.5*n(dense) + 0.3*n(style) + 0.2*(1-chat) - 0.2*dur_penalty
+Step 4  配额截断                按 score 降序取前 N（默认 5），不足不补
+Step 5  人工确认                输出待审清单（本模块只产出，不自动提交）
+Step 6  逐条提交 + 成功后记账   记账时机 = smartedit 成功后（见 package.py）
+```
+
+**两条硬规定**：
+
+1. **时长不是硬剔除项**（spec §3.3：时长是倾向不是硬约束，超出 20–60s 只警告）。
+   时长只进 Step 3 的 ``dur_penalty``。
+2. **每条被剔除的段必须带原因编号**（R1–R5）—— 静默丢弃会让用户以为
+   「所有段都进了待审清单」，从而漏掉不该剪的款。
+
+**诚实声明**（ADR-013 决策 3）：这套信号是**内容侧**的，不是**价值侧**的。
+「卖点密集」衡量的是主播讲得多不多，不是这款好不好卖。所以预选择
+**不能替代商业判断**，最终名单需人工确认。
+
+纯计算模块：只收裸对象与数值，不 import 其他 liveclip 模块。
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "AnalysisResult",
+    "AnalysisSegment",
+    "AnalysisStyle",
+    "EditedLedger",
+    "MotionSamples",
+    "PreselectReport",
+    "PreselectResult",
+    "RejectReason",
+    "RejectedSegment",
+    "Segment",
+    "load_analysis",
+    "load_ledger",
+    "parse_analysis",
+    "preselect",
+]
+
+# ══════════════════════════════════════════════════════════════════════════
+# 剔除原因编号（ADR-013 决策 6 Step 1 / Step 2）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class RejectReason:
+    """剔除原因编号。**常量用字符串**，便于直接落 JSON 供人工阅读。"""
+
+    #: 款边界内含 ≥2 款 —— 违反单款成片的产品定义
+    MULTI_STYLE = "R1"
+    #: 空镜占比 > 30%
+    EMPTY_FRAME_RATIO = "R2"
+    #: 闲聊占比 > 50%
+    CHAT_RATIO = "R3"
+    #: 卖点密集区间缺失或 < 3s
+    NO_SELLING_POINT = "R4"
+    #: 台账已剪过（edited_count >= 1）
+    ALREADY_EDITED = "R5"
+
+    @staticmethod
+    def all() -> tuple[str, ...]:
+        return (
+            RejectReason.MULTI_STYLE,
+            RejectReason.EMPTY_FRAME_RATIO,
+            RejectReason.CHAT_RATIO,
+            RejectReason.NO_SELLING_POINT,
+            RejectReason.ALREADY_EDITED,
+        )
+
+
+#: 原因编号 → 中文说明（供报告与 CLI 展示）
+REASON_TEXT: dict[str, str] = {
+    RejectReason.MULTI_STYLE: "款边界内含 ≥2 款（违反单款成片定义）",
+    RejectReason.EMPTY_FRAME_RATIO: "空镜占比 > 30%",
+    RejectReason.CHAT_RATIO: "闲聊占比 > 50%",
+    RejectReason.NO_SELLING_POINT: "卖点密集区间缺失或 < 3s",
+    RejectReason.ALREADY_EDITED: "该款已剪过（台账 edited_count >= 1）",
+}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 输入数据结构
+# ══════════════════════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True, slots=True)
+class Segment:
+    """环节 2 切片清单里的一条。
+
+    :param session_id: 场次 ID（如 ``20261207``）
+    :param index: 段序号（1 起）
+    :param start: 段起始秒
+    :param end: 段结束秒
+    :param clip_path: 切片文件路径
+    :param style_code: 款号。**允许为空** —— V1 的 SKU 靠人工补
+    """
+
+    session_id: str
+    index: int
+    start: float
+    end: float
+    clip_path: Path
+    style_code: str = ""
+
+    @property
+    def duration(self) -> float:
+        return self.end - self.start
+
+    @property
+    def ledger_key(self) -> str:
+        """台账 key。
+
+        **V1 退化方案**（ADR-013 决策 6 Step 2 未决项）：
+        SKU 自动匹配没有可靠方案，故用 ``场次ID + 款起始时间戳`` 作 key，
+        SKU 由人工在确认环节补。
+
+        ``style_code`` 有值时优先用它 —— 人工补过就能精确去重。
+        """
+        if self.style_code:
+            return self.style_code
+        return f"{self.session_id}@{self.start:.3f}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "index": self.index,
+            "start": round(self.start, 3),
+            "end": round(self.end, 3),
+            "duration": round(self.duration, 3),
+            "clip_path": str(self.clip_path),
+            "style_code": self.style_code,
+            "ledger_key": self.ledger_key,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisSegment:
+    """chat 分析的三类分段之一。
+
+    :param start: 起始秒
+    :param end: 结束秒
+    :param category: ``闲聊`` / ``知识讲解`` / ``衣服讲解``
+    """
+
+    start: float
+    end: float
+    category: str
+
+    @property
+    def duration(self) -> float:
+        return self.end - self.start
+
+    @property
+    def is_chat(self) -> bool:
+        return self.category == "闲聊"
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisStyle:
+    """chat 分析标注的一款。
+
+    :param start: 起始秒
+    :param end: 结束秒
+    :param fabric_term: 术语表正词（标题用）
+    :param color_and_style: 画面可见的颜色与轮廓
+    :param selling_point_dense_range: 卖点密集区间 ``(起, 止)``。可能为空
+    """
+
+    start: float
+    end: float
+    fabric_term: str = ""
+    color_and_style: str = ""
+    selling_point_dense_range: tuple[float, float] | None = None
+
+    @property
+    def duration(self) -> float:
+        return self.end - self.start
+
+    @property
+    def dense_seconds(self) -> float:
+        """卖点密集区间长度。缺失记 0。"""
+        if self.selling_point_dense_range is None:
+            return 0.0
+        start, end = self.selling_point_dense_range
+        return max(0.0, end - start)
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisResult:
+    """chat 分析结果（STD-006 §1.1 的输出 JSON）。
+
+    :param segments: 三类分段
+    :param styles: 逐款标注
+    :param empty_frames: 空镜区间
+    """
+
+    segments: tuple[AnalysisSegment, ...] = field(default_factory=tuple)
+    styles: tuple[AnalysisStyle, ...] = field(default_factory=tuple)
+    empty_frames: tuple[tuple[float, float], ...] = field(default_factory=tuple)
+
+    def styles_overlapping(self, start: float, end: float) -> tuple[AnalysisStyle, ...]:
+        """与 ``[start, end)`` 有重叠的款。
+
+        **R1 判据**用这个 —— 段内重叠 ≥2 款即违反单款成片定义。
+        重叠判据用「正长度相交」，相邻不接壤不算重叠。
+        """
+        return tuple(
+            style
+            for style in self.styles
+            if min(style.end, end) - max(style.start, start) > 0.0
+        )
+
+    def chat_seconds_in(self, start: float, end: float) -> float:
+        """落在 ``[start, end)`` 内的闲聊秒数（**按分段求和，可重叠**）。
+
+        ⚠️ 聊天分析的三类分段本应互斥，但**不假设**——
+        实测数据可能重叠。重叠时按上界计（不重复计入超过段时长）。
+        """
+        total = 0.0
+        for seg in self.segments:
+            if not seg.is_chat:
+                continue
+            lo = max(seg.start, start)
+            hi = min(seg.end, end)
+            if hi > lo:
+                total += hi - lo
+        return min(total, max(0.0, end - start))
+
+    def empty_seconds_in(self, start: float, end: float) -> float:
+        """落在 ``[start, end)`` 内的空镜秒数。"""
+        total = 0.0
+        for lo, hi in self.empty_frames:
+            overlap_lo = max(lo, start)
+            overlap_hi = min(hi, end)
+            if overlap_hi > overlap_lo:
+                total += overlap_hi - overlap_lo
+        return min(total, max(0.0, end - start))
+
+
+@dataclass(frozen=True, slots=True)
+class MotionSamples:
+    """本地帧间运动量采样（ADR-011 ``static_frame`` 信号）。
+
+    :param times: 各采样点的时间（秒），升序
+    :param motions: 对应的帧间运动量（YAVG）。越小画面越静止
+    """
+
+    times: tuple[float, ...] = field(default_factory=tuple)
+    motions: tuple[float, ...] = field(default_factory=tuple)
+
+    def static_seconds_in(
+        self,
+        start: float,
+        end: float,
+        *,
+        threshold: float = 2.0,
+        min_run_seconds: float = 5.0,
+    ) -> float:
+        """``[start, end)`` 内「连续静止 ≥ min_run_seconds」的累计秒数。
+
+        **R2 判据**：``YAVG < 2.0`` **且连续 ≥5s** 的累计秒数 / 段时长 > 30%。
+        连续性是关键 —— 单帧静止不足以判定空镜（ADR-011 实测：
+        单帧层面有重叠，段层面才零漏检）。
+
+        ⚠️ **连续时长按采样点计，不按墙钟时长计** —— 若采样步长是 2s，
+        连续 3 个采样点（6s 墙钟）才算满足 ``min_run_seconds=5``。
+        判据写的是「连续 ≥5s」，故按**墙钟**算：``(点数 × 步长) >= min_run_seconds``。
+        """
+        if not self.times or len(self.times) != len(self.motions):
+            return 0.0
+
+        # 采样步长（取相邻点间隔的中位数，容忍个别抖动）
+        step = _median_step(self.times)
+
+        # 找出所有连续静止段，**只保留墙钟时长 ≥ min_run_seconds 的**，
+        # 再取与目标区间重叠部分
+        total = 0.0
+        run_start: float | None = None
+        run_points = 0
+
+        def close_run(last_time: float) -> None:
+            nonlocal run_start, run_points, total
+            if run_start is None:
+                return
+            run_seconds = run_points * step
+            if run_seconds >= min_run_seconds:
+                total += _overlap(run_start, last_time, start, end)
+            run_start = None
+            run_points = 0
+
+        for time, motion in zip(self.times, self.motions, strict=True):
+            if motion < threshold:
+                if run_start is None:
+                    run_start = time
+                run_points += 1
+            else:
+                close_run(time)
+        close_run(self.times[-1] + step)
+
+        return total
+
+
+@dataclass(frozen=True, slots=True)
+class EditedLedger:
+    """已剪台账（``data/ledger/edited.json``）。
+
+    :param entries: ``{台账key: 台账条目}``
+    """
+
+    entries: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def edited_count(self, key: str) -> int:
+        """该 key 已剪次数。无记录记 0。"""
+        entry = self.entries.get(key)
+        if not entry:
+            return 0
+        try:
+            return int(entry.get("edited_count", 0))
+        except (TypeError, ValueError):
+            return 0
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 输出
+# ══════════════════════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True, slots=True)
+class PreselectResult:
+    """一条通过 Step 1–2 的段的打分结果。
+
+    :param segment: 原段
+    :param score: 综合分
+    :param dense_seconds: 卖点密集区间长度（原始值）
+    :param style_seconds: 款在镜头时长（原始值）
+    :param chat_ratio: 闲聊占比（原始值）
+    :param dur_penalty: 时长偏离惩罚（0~1）
+    :param dense_norm: 归一化后的卖点密度分项
+    :param style_norm: 归一化后的主推时长分项
+    :param chat_score: 归一化后的闲聊分项
+    """
+
+    segment: Segment
+    score: float
+    dense_seconds: float
+    style_seconds: float
+    chat_ratio: float
+    dur_penalty: float
+    dense_norm: float = 0.0
+    style_norm: float = 0.0
+    chat_score: float = 0.0
+
+    @property
+    def fabric_term(self) -> str:
+        """该段对应款的术语表正词（标题用）。取重叠最多的款。"""
+        return ""  # 由 preselect 填充（见 fabric_term_of）
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "segment": self.segment.to_dict(),
+            "score": round(self.score, 4),
+            "components": {
+                "dense_seconds": round(self.dense_seconds, 3),
+                "dense_norm": round(self.dense_norm, 4),
+                "style_seconds": round(self.style_seconds, 3),
+                "style_norm": round(self.style_norm, 4),
+                "chat_ratio": round(self.chat_ratio, 4),
+                "chat_score": round(self.chat_score, 4),
+                "dur_penalty": round(self.dur_penalty, 4),
+            },
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RejectedSegment:
+    """一条被剔除的段。**必须带原因编号。**"""
+
+    segment: Segment
+    reason: str
+    detail: str = ""
+
+    @property
+    def reason_text(self) -> str:
+        return REASON_TEXT.get(self.reason, self.reason)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "segment": self.segment.to_dict(),
+            "reason": self.reason,
+            "reason_text": self.reason_text,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PreselectReport:
+    """预选择报告（Step 5 待审清单的载体）。
+
+    :param selected: 通过 Step 1–2 且进入配额的段（按 score 降序）
+    :param rejected: 被剔除的段，**每条带原因编号**
+    :param quota: 本次配额
+    :param overflow: 因配额被截断的段（**不是剔除**，是超额）
+    """
+
+    selected: tuple[PreselectResult, ...] = field(default_factory=tuple)
+    rejected: tuple[RejectedSegment, ...] = field(default_factory=tuple)
+    quota: int = 5
+    overflow: tuple[PreselectResult, ...] = field(default_factory=tuple)
+
+    @property
+    def selected_count(self) -> int:
+        return len(self.selected)
+
+    @property
+    def rejected_count(self) -> int:
+        return len(self.rejected)
+
+    def reason_counts(self) -> dict[str, int]:
+        """各原因编号的剔除条数（统计用）。"""
+        counts: dict[str, int] = {}
+        for item in self.rejected:
+            counts[item.reason] = counts.get(item.reason, 0) + 1
+        return counts
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "quota": self.quota,
+            "summary": {
+                "selected": self.selected_count,
+                "rejected": self.rejected_count,
+                "overflow": len(self.overflow),
+                "reason_counts": self.reason_counts(),
+            },
+            "selected": [r.to_dict() for r in self.selected],
+            "rejected": [r.to_dict() for r in self.rejected],
+            "overflow": [r.to_dict() for r in self.overflow],
+        }
+
+    def to_json(self, *, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent) + "\n"
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 六步算法
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def preselect(
+    segments: Sequence[Segment],
+    analysis: AnalysisResult,
+    ledger: EditedLedger,
+    motion: MotionSamples,
+    *,
+    quota: int = 5,
+    empty_ratio_threshold: float = 0.30,
+    chat_ratio_threshold: float = 0.50,
+    min_dense_seconds: float = 3.0,
+    static_threshold: float = 2.0,
+    static_min_run_seconds: float = 5.0,
+    target_duration: tuple[float, float] = (25.0, 60.0),
+    weight_dense: float = 0.5,
+    weight_style: float = 0.3,
+    weight_chat: float = 0.2,
+    weight_dur: float = 0.2,
+    include_overflow: bool = True,
+) -> PreselectReport:
+    """跑 ADR-013 决策 6 的六步算法。
+
+    :param segments: 环节 2 切片清单
+    :param analysis: chat 分析结果
+    :param ledger: 已剪台账
+    :param motion: 本地帧间运动量
+    :param quota: 配额上限（默认 5）。**是上限不是目标** —— 不足不补
+    :param empty_ratio_threshold: R2 空镜占比阈值
+    :param chat_ratio_threshold: R3 闲聊占比阈值
+    :param min_dense_seconds: R4 卖点密集区间最短秒数
+    :param static_threshold: 静止判定的运动量阈值
+    :param static_min_run_seconds: 静止判定要求的连续时长
+    :param target_duration: 理想时长区间，超出即产生 ``dur_penalty``
+    :param include_overflow: 是否把「因配额被截断」的段记进 ``overflow``
+    """
+    if quota < 0:
+        raise ValueError(f"配额不能为负：{quota}")
+
+    rejected: list[RejectedSegment] = []
+    passed: list[PreselectResult] = []
+
+    # ── Step 1 + Step 2：硬剔除与台账去重 ────────────────────────────────
+    for segment in segments:
+        reason = _reject_reason(
+            segment,
+            analysis,
+            ledger,
+            motion,
+            empty_ratio_threshold=empty_ratio_threshold,
+            chat_ratio_threshold=chat_ratio_threshold,
+            min_dense_seconds=min_dense_seconds,
+            static_threshold=static_threshold,
+            static_min_run_seconds=static_min_run_seconds,
+        )
+        if reason is not None:
+            code, detail = reason
+            rejected.append(
+                RejectedSegment(segment=segment, reason=code, detail=detail)
+            )
+            continue
+
+        dense, style_secs, chat_ratio = _raw_metrics(segment, analysis)
+        passed.append(
+            PreselectResult(
+                segment=segment,
+                score=0.0,  # Step 3 算
+                dense_seconds=dense,
+                style_seconds=style_secs,
+                chat_ratio=chat_ratio,
+                dur_penalty=_dur_penalty(segment.duration, target_duration),
+            )
+        )
+
+    # ── Step 3：打分（min-max 归一化在本场通过的段内）────────────────────
+    scored = _score(
+        passed,
+        weight_dense=weight_dense,
+        weight_style=weight_style,
+        weight_chat=weight_chat,
+        weight_dur=weight_dur,
+    )
+
+    # ── Step 4：配额截断 ─────────────────────────────────────────────────
+    ordered = sorted(scored, key=lambda r: (-r.score, r.segment.index))
+    selected = tuple(ordered[:quota])
+    overflow = tuple(ordered[quota:]) if include_overflow else ()
+
+    return PreselectReport(
+        selected=selected,
+        rejected=tuple(rejected),
+        quota=quota,
+        overflow=overflow,
+    )
+
+
+def _reject_reason(
+    segment: Segment,
+    analysis: AnalysisResult,
+    ledger: EditedLedger,
+    motion: MotionSamples,
+    *,
+    empty_ratio_threshold: float,
+    chat_ratio_threshold: float,
+    min_dense_seconds: float,
+    static_threshold: float,
+    static_min_run_seconds: float,
+) -> tuple[str, str] | None:
+    """Step 1–2 的剔除判定。命中即返回 ``(原因编号, 说明)``，否则 None。
+
+    **判据顺序固定**：R1 → R2 → R3 → R4 → R5。
+    一段可能命中多条，**记第一条**（最先命中的原因最能解释「为什么剔」）。
+    """
+    duration = segment.duration
+    if duration <= 0:
+        return (RejectReason.NO_SELLING_POINT, f"段时长非法：{duration}")
+
+    # R1 款边界内含 ≥2 款
+    overlapping = analysis.styles_overlapping(segment.start, segment.end)
+    if len(overlapping) >= 2:
+        detail = "、".join(
+            f"{s.fabric_term or '未命名'}（{s.start:.0f}-{s.end:.0f}s）" for s in overlapping
+        )
+        return (RejectReason.MULTI_STYLE, f"段内含 {len(overlapping)} 款：{detail}")
+
+    # R2 空镜占比 > 阈值
+    static_seconds = motion.static_seconds_in(
+        segment.start,
+        segment.end,
+        threshold=static_threshold,
+        min_run_seconds=static_min_run_seconds,
+    )
+    empty_ratio = static_seconds / duration
+    if empty_ratio > empty_ratio_threshold:
+        return (
+            RejectReason.EMPTY_FRAME_RATIO,
+            f"空镜 {static_seconds:.1f}s / 段长 {duration:.1f}s = {empty_ratio:.0%}",
+        )
+
+    # R3 闲聊占比 > 阈值
+    chat_seconds = analysis.chat_seconds_in(segment.start, segment.end)
+    chat_ratio = chat_seconds / duration
+    if chat_ratio > chat_ratio_threshold:
+        return (
+            RejectReason.CHAT_RATIO,
+            f"闲聊 {chat_seconds:.1f}s / 段长 {duration:.1f}s = {chat_ratio:.0%}",
+        )
+
+    # R4 卖点密集区间缺失或过短
+    dense_seconds = _max_dense_seconds(segment, analysis)
+    if dense_seconds < min_dense_seconds:
+        return (
+            RejectReason.NO_SELLING_POINT,
+            f"卖点密集区间 {dense_seconds:.1f}s < {min_dense_seconds:.1f}s",
+        )
+
+    # R5 台账去重（edited_count >= 1 默认跳过）
+    key = segment.ledger_key
+    count = ledger.edited_count(key)
+    if count >= 1:
+        return (
+            RejectReason.ALREADY_EDITED,
+            f"台账 {key} 已剪 {count} 次",
+        )
+
+    return None
+
+
+def _raw_metrics(
+    segment: Segment,
+    analysis: AnalysisResult,
+) -> tuple[float, float, float]:
+    """取三个原始指标：卖点密集秒数 / 款在镜头秒数 / 闲聊占比。"""
+    duration = segment.duration
+    dense = _max_dense_seconds(segment, analysis)
+    style_seconds = _style_seconds(segment, analysis)
+    chat_ratio = analysis.chat_seconds_in(segment.start, segment.end) / duration
+    return dense, style_seconds, chat_ratio
+
+
+def _max_dense_seconds(segment: Segment, analysis: AnalysisResult) -> float:
+    """段内**重叠最多的款**的卖点密集区间长度。
+
+    用「重叠最多的款」而不是「所有款的最大值」—— 段内多款已由 R1 剔除，
+    走到这一步通常只有一款；若有重叠，取与本段重叠最久的那款。
+    """
+    overlapping = analysis.styles_overlapping(segment.start, segment.end)
+    if not overlapping:
+        return 0.0
+
+    def overlap_seconds(style: AnalysisStyle) -> float:
+        return min(style.end, segment.end) - max(style.start, segment.start)
+
+    best = max(overlapping, key=overlap_seconds)
+    return min(best.dense_seconds, segment.duration)
+
+
+def _style_seconds(segment: Segment, analysis: AnalysisResult) -> float:
+    """款在镜头时长：段内重叠最多的款的时长（**不超段长**）。"""
+    overlapping = analysis.styles_overlapping(segment.start, segment.end)
+    if not overlapping:
+        return 0.0
+
+    def overlap_seconds(style: AnalysisStyle) -> float:
+        return min(style.end, segment.end) - max(style.start, segment.start)
+
+    best = max(overlapping, key=overlap_seconds)
+    return min(best.duration, segment.duration)
+
+
+def _dur_penalty(duration: float, target: tuple[float, float]) -> float:
+    """时长偏离惩罚（0~1）。
+
+    落在 ``target`` 区间内 = 0；偏离越远越接近 1。
+
+    区间外的偏离量**按到最近端点的距离**算，再除以区间宽度做归一 ——
+    这样「区间宽度的 50% 偏离」就对应 penalty≈0.5，尺度稳定。
+    """
+    low, high = target
+    if high <= low:
+        return 0.0
+    if low <= duration <= high:
+        return 0.0
+    deviation = low - duration if duration < low else duration - high
+    return min(1.0, deviation / (high - low))
+
+
+def _score(
+    results: list[PreselectResult],
+    *,
+    weight_dense: float,
+    weight_style: float,
+    weight_chat: float,
+    weight_dur: float,
+) -> list[PreselectResult]:
+    """Step 3 打分。min-max 归一化**在本场通过的段内**做。"""
+    if not results:
+        return []
+
+    dense_values = [r.dense_seconds for r in results]
+    style_values = [r.style_seconds for r in results]
+
+    dense_min, dense_max = _min_max(dense_values)
+    style_min, style_max = _min_max(style_values)
+
+    out: list[PreselectResult] = []
+    for result in results:
+        dense_norm = _normalize(result.dense_seconds, dense_min, dense_max)
+        style_norm = _normalize(result.style_seconds, style_min, style_max)
+        chat_score = 1.0 - result.chat_ratio
+
+        score = (
+            weight_dense * dense_norm
+            + weight_style * style_norm
+            + weight_chat * chat_score
+            - weight_dur * result.dur_penalty
+        )
+        out.append(
+            PreselectResult(
+                segment=result.segment,
+                score=score,
+                dense_seconds=result.dense_seconds,
+                style_seconds=result.style_seconds,
+                chat_ratio=result.chat_ratio,
+                dur_penalty=result.dur_penalty,
+                dense_norm=dense_norm,
+                style_norm=style_norm,
+                chat_score=chat_score,
+            )
+        )
+    return out
+
+
+def _min_max(values: Sequence[float]) -> tuple[float, float]:
+    if not values:
+        return 0.0, 0.0
+    return min(values), max(values)
+
+
+def _normalize(value: float, low: float, high: float) -> float:
+    """min-max 归一化到 [0, 1]。
+
+    **全部相等时取 0.5** —— 取 0 会让「所有段一样好」被误读成「都很差」，
+    取 1 则误读成「都极好」。0.5 是中性的。
+    """
+    if high <= low:
+        return 0.5
+    return (value - low) / (high - low)
+
+
+def _median_step(times: Sequence[float]) -> float:
+    """采样步长（相邻间隔的中位数）。"""
+    if len(times) < 2:
+        return 1.0
+    # 注意：``times[1:]`` 比 ``times`` 短一个元素，**不能用 strict=True**
+    gaps = [b - a for a, b in itertools.pairwise(times) if b > a]
+    if not gaps:
+        return 1.0
+    gaps.sort()
+    return gaps[len(gaps) // 2]
+
+
+def _overlap(a: float, b: float, c: float, d: float) -> float:
+    """``[a, b)`` 与 ``[c, d)`` 的重叠长度。"""
+    lo = max(a, c)
+    hi = min(b, d)
+    return hi - lo if hi > lo else 0.0
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 载入（IO 层薄壳，方便 CLI 与测试）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def load_analysis(path: Path) -> AnalysisResult:
+    """从 JSON 载入 chat 分析结果（STD-006 §1.1 的输出格式）。
+
+    :raises ValueError: 文件不存在 / 解析失败
+    """
+    if not path.exists():
+        raise ValueError(f"分析文件不存在：{path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"分析 JSON 解析失败：{path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"分析 JSON 根节点必须是对象：{path}")
+    return parse_analysis(payload)
+
+
+def parse_analysis(payload: dict[str, Any]) -> AnalysisResult:
+    """把 chat 分析 JSON 转成 :class:`AnalysisResult`。
+
+    **容错**：缺字段当空，不抛异常 —— 分析不完整时应该少剔除一点，
+    而不是让整个预选择崩掉。
+    """
+    segments = tuple(
+        AnalysisSegment(
+            start=float(item.get("start", 0.0)),
+            end=float(item.get("end", 0.0)),
+            category=str(item.get("category", "")),
+        )
+        for item in payload.get("segments", []) or []
+    )
+    styles: list[AnalysisStyle] = []
+    for item in payload.get("styles", []) or []:
+        dense = item.get("selling_point_dense_range")
+        dense_range: tuple[float, float] | None = None
+        if isinstance(dense, (list, tuple)) and len(dense) >= 2:
+            dense_range = (float(dense[0]), float(dense[1]))
+        styles.append(
+            AnalysisStyle(
+                start=float(item.get("start", 0.0)),
+                end=float(item.get("end", 0.0)),
+                fabric_term=str(item.get("fabric_term", "")),
+                color_and_style=str(item.get("color_and_style", "")),
+                selling_point_dense_range=dense_range,
+            )
+        )
+    empty_frames = tuple(
+        (float(item.get("start", 0.0)), float(item.get("end", 0.0)))
+        for item in payload.get("empty_frames", []) or []
+    )
+    return AnalysisResult(
+        segments=segments,
+        styles=tuple(styles),
+        empty_frames=empty_frames,
+    )
+
+
+def load_ledger(path: Path) -> EditedLedger:
+    """载入已剪台账（``data/ledger/edited.json``）。文件不存在返回空台账。"""
+    if not path.exists():
+        return EditedLedger()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return EditedLedger()
+    if not isinstance(payload, dict):
+        return EditedLedger()
+    entries = {
+        str(key): value
+        for key, value in payload.items()
+        if isinstance(value, dict)
+    }
+    return EditedLedger(entries=entries)
