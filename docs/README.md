@@ -45,6 +45,7 @@
 | [RES-002](research/002-tiktok-replay-mechanism.md) | TikTok 回放获取机制 | browser-use 取证；入口确定但形态不确定；cookie 导出会越来越堵；风控证据强度分布 |
 | [RES-003](research/003-kaipai-capability-limits.md) | 开拍能力边界与成本 | 三个硬限制（无截取 / 字幕不翻译 / 时长不保证）；⚠️ **40 豆口径已被 RES-004 修正**（`smartedit` 实测 8 豆）；直播场景已由 RES-004 补验 |
 | [RES-004](research/004-kaipai-edit-capability-measured.md) | 开拍剪辑能力实测 | `chat` 分析 **0 豆**给出秒级准确的三类分段 + 款边界（抽 15 帧验证通过）；`chat` 出片 40 豆但 354s→311s 不达标；`smartedit` 8 豆单款 + 中文字幕全对 + 包装完整；**英文字幕吞空格、专有名词烧进标题**两个缺陷 |
+| [RES-005](research/005-tiktok-upload-probe.md) | TikTok 上传可行性（环节 5） | **登录态已解**（官方扩展模式复用 Chrome Default profile，非自建 CDP）；入口是 TikTok Studio 创作者中心；平台限制 30GB/60min/1080p–4K/9:16，**远宽于我们的产出**；`button[aria-label="选择视频"]` 稳定。⚠️ **成片是 HEVC，平台推荐 mp4 —— 潜在拒收点**。❓ **表单字段 / 是否强制挂链接 / 发布二次确认 / 回读选择器 / 上传期风控全部未验证**（需选文件才能看到） |
 
 ## adr（决策记录）
 
