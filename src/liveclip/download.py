@@ -10,16 +10,20 @@
 **URL 时效**：实测生成 20+ 分钟后仍 200。403 视为 URL 失效 → 硬失败，
 由人重新从浏览器复制。不自动登录、不重试刷（spec §3.4）。
 
-**分层**：本模块属原语层，只收裸 ``Path``，不 import 其他 liveclip 模块。
-解码校验通过 ``verify`` 回调注入，避免原语层互相 import。
+**分层**：本模块属原语层，只收裸 ``Path``。解码校验通过 ``verify`` 回调注入，
+避免原语层互相 import。**例外**：``fetch_hls`` 直接 import ``liveclip.ffmpeg``
+—— ffmpeg 封装是红线（spec §4.2 第 5 条），不复用就等于自己 subprocess。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,11 +33,14 @@ __all__ = [
     "DEFAULT_BACKOFF_BASE",
     "DEFAULT_CHUNK_BYTES",
     "DEFAULT_CONNECT_TIMEOUT",
+    "DEFAULT_HLS_CONCURRENCY",
+    "DEFAULT_HLS_TIMEOUT",
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_READ_TIMEOUT",
     "DEFAULT_USER_AGENT",
     "DownloadError",
     "DownloadResult",
+    "fetch_hls",
     "fetch_replay",
 ]
 
@@ -45,6 +52,15 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BACKOFF_BASE = 2.0
 #: 建连超时（秒）
 DEFAULT_CONNECT_TIMEOUT = 15.0
+#: HLS 拉流超时（秒）—— **单片 HTTP 请求超时**，不是整个回放的时长上限。
+#:
+#: ⚠️ 1.0 早期版本这里曾放「整场超时」，后被实测推翻：TikTok 回放 HLS
+#: （3.4Mbps、4020s ≈ 1.7GB）在本机吞吐仅 ~0.4MB/s ⇒ 一把梭要 ~77 分钟，
+#: 超时被杀后 mp4 的 moov 封尾丢失，**已下载的 1.24GB 全部作废**。
+#: 现改为逐片下 ts + 断点续传，单片超时无需很大。
+DEFAULT_HLS_TIMEOUT = 60.0
+#: HLS 分片并发下载线程数。实测单片 1.7–2.4MB，6 并发几分钟下完 986 片。
+DEFAULT_HLS_CONCURRENCY = 6
 #: **读超时（秒）—— 这是"卡住"的判定线**：单片连续这么久收不到任何字节即判失败并重试。
 #: 浏览器没有这条线，所以会无限期挂着。
 DEFAULT_READ_TIMEOUT = 30.0
@@ -122,6 +138,35 @@ def _save_meta(
         "url_sha256": fingerprint,
         "total_bytes": total_bytes,
         "chunk_bytes": chunk_bytes,
+        "done": sorted(done),
+    }
+    meta_path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _load_parts_meta(meta_path: Path, fingerprint: str) -> set[int]:
+    """读取 HLS 分片完成位图；URL 指纹变了则丢弃（换 URL 不能续旧分片）。
+
+    语义照搬 ``_load_meta``：只存 sha256，不存 URL 原文（签名 URL 即凭据）。
+    """
+    if not meta_path.exists():
+        return set()
+    try:
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    if payload.get("url_sha256") != fingerprint:
+        return set()
+    done = payload.get("done")
+    if not isinstance(done, list):
+        return set()
+    return {int(i) for i in done if isinstance(i, int)}
+
+
+def _save_parts_meta(meta_path: Path, fingerprint: str, total: int, done: set[int]) -> None:
+    """写 HLS 分片完成位图（线程锁内调用）。"""
+    payload = {
+        "url_sha256": fingerprint,
+        "total": total,
         "done": sorted(done),
     }
     meta_path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -432,4 +477,264 @@ def fetch_replay(
         chunks_total=chunks_total,
         chunks_downloaded=chunks_downloaded,
         attempts=attempts_total,
+    )
+
+
+
+def _fetch_playlist(m3u8_url: str, *, user_agent: str, timeout: float) -> list[str]:
+    """GET 主清单，返回 ts 分片 URL 列表。
+
+    主清单是 VOD（``EXT-X-PLAYLIST-TYPE:VOD``），非 ``#`` 开头的非空行
+    就是分片 URL（RES-007 §5 实测 986 片）。
+
+    :raises DownloadError: URL 失效 / 请求失败 / 清单里没有分片
+    """
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(connect=30.0, read=timeout, write=30.0, pool=30.0),
+            follow_redirects=True,
+            headers={"User-Agent": user_agent},
+        ) as client:
+            resp = client.get(m3u8_url)
+    except (httpx.TimeoutException, httpx.TransportError) as exc:
+        raise DownloadError(f"拉取 m3u8 主清单失败：{exc}") from exc
+
+    _raise_if_expired(resp.status_code)
+    if resp.status_code >= 400:
+        raise DownloadError(f"拉取 m3u8 主清单返回 HTTP {resp.status_code}")
+
+    segments = [
+        line.strip()
+        for line in resp.text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if not segments:
+        raise DownloadError("m3u8 主清单里没有解析到分片 URL")
+    return segments
+
+
+def _download_segment(
+    client: httpx.Client,
+    url: str,
+    dest: Path,
+    *,
+    max_attempts: int,
+    backoff_base: float,
+) -> int:
+    """下载单个 ts 分片到 ``dest``，返回字节数。
+
+    可重试错误（超时 / 传输错误 / 5xx）重试 ``max_attempts`` 次；
+    4xx 直接上抛（不可重试）。
+    """
+    last_error: Exception | None = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = client.get(url)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_error = exc
+            if attempt < max_attempts:
+                time.sleep(backoff_base**attempt)
+                continue
+            break
+
+        if resp.status_code in (401, 403):
+            raise DownloadError(f"分片 URL 已失效（HTTP {resp.status_code}）")
+        if resp.status_code >= 500:
+            last_error = DownloadError(f"分片返回 HTTP {resp.status_code}")
+            if attempt < max_attempts:
+                time.sleep(backoff_base**attempt)
+                continue
+            break
+        if resp.status_code >= 400:
+            raise DownloadError(f"分片返回 HTTP {resp.status_code}")
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(resp.content)
+        return len(resp.content)
+
+    raise DownloadError(f"分片重试 {max_attempts} 次仍失败：{last_error}")
+
+
+def fetch_hls(
+    m3u8_url: str,
+    dest: Path,
+    *,
+    user_agent: str = DEFAULT_USER_AGENT,
+    verify: Callable[[Path], None] | None = None,
+    timeout: float = DEFAULT_HLS_TIMEOUT,
+    concurrency: int = DEFAULT_HLS_CONCURRENCY,
+) -> DownloadResult:
+    """下载 HLS 回放（``.m3u8``）合并落盘到 ``dest``，支持断点续传。
+
+    **为什么单独一套**：``fetch_replay`` 是 mp4 Range 分片续传，语义保持纯净
+    （04 有测试覆盖）；mp4 直链场景未来仍可能存在（RES-002）。
+    **不把 m3u8 判断塞进 ``fetch_replay`` 做入口分流** —— 那会污染它的语义和测试。
+
+    **为什么不用「ffmpeg -i m3u8 -c copy」一把梭**（已实测推翻）：
+    65min ≈ 986 片 ≈ 2GB，本机吞吐 ~0.44MB/s ⇒ 全程 ~77 分钟；
+    且 mp4 的 ``moov`` 封尾写在最后，中途被杀**已下载的 1.24GB 全部作废**。
+    ⇒ 改为「逐片下 ts + 断点续传 + concat demuxer 合并」。
+
+    **URL 时效**：主清单 ``l=`` 时间戳非短期有效（RES-007 T26 已关闭），
+    分片签名到 2027 年 ⇒ 断点重跑无需重抓 m3u8。
+
+    :param m3u8_url: HLS 主清单 URL（含 ``download=true``）
+    :param dest: 最终落盘路径，如 ``data/raw/<replay_id>.mp4``
+    :param user_agent: 请求 User-Agent（CDN 可能拒绝库默认 UA）
+    :param verify: 落盘前校验回调（如 ffmpeg 完整解码）。为 None 则只查文件存在。
+    :param timeout: 单片 HTTP 请求超时秒数
+    :param concurrency: 并发下载分片的线程数
+    :raises DownloadError: 主清单失效 / 分片下载失败 / 合并失败 / 校验失败
+    """
+    from liveclip.ffmpeg import FfmpegError, run_ffmpeg
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+
+    # 幂等：完整文件已存在且校验通过 → 跳过
+    if dest.exists():
+        if verify is not None:
+            try:
+                verify(dest)
+            except Exception as exc:
+                raise DownloadError(f"已存在的文件校验失败，请删除后重试：{exc}") from exc
+        size = dest.stat().st_size
+        return DownloadResult(
+            path=dest,
+            total_bytes=size,
+            downloaded_bytes=0,
+            skipped=True,
+            resumed=False,
+            chunks_total=0,
+            chunks_downloaded=0,
+            attempts=0,
+        )
+
+    segments = _fetch_playlist(m3u8_url, user_agent=user_agent, timeout=timeout)
+
+    # 断点续传状态：``.parts/`` 存分片，``.parts.json`` 存已完成位图
+    parts_dir = dest.parent / (dest.name + ".parts")
+    meta_path = dest.with_name(dest.name + ".parts.json")
+    fingerprint = _url_fingerprint(m3u8_url)
+    done = _load_parts_meta(meta_path, fingerprint)
+    resumed = bool(done)
+
+    missing = [i for i in range(len(segments)) if i not in done]
+    if resumed:
+        print(
+            f"断点续传：跳过已下 {len(done)}/{len(segments)} 片，"
+            f"本次需下 {len(missing)} 片"
+        )
+
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+    downloaded_bytes = 0
+
+    def worker(index: int) -> int:
+        """下载一个分片，返回字节数。"""
+        url = segments[index]
+        target = parts_dir / f"seg_{index:05d}.ts"
+        tmp = target.with_suffix(".ts.part")
+        try:
+            with httpx.Client(
+                timeout=httpx.Timeout(connect=30.0, read=timeout, write=60.0, pool=60.0),
+                follow_redirects=True,
+                headers={"User-Agent": user_agent},
+            ) as client:
+                size = _download_segment(
+                    client,
+                    url,
+                    tmp,
+                    max_attempts=DEFAULT_MAX_ATTEMPTS,
+                    backoff_base=DEFAULT_BACKOFF_BASE,
+                )
+            tmp.replace(target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        with lock:
+            done.add(index)
+            _save_parts_meta(meta_path, fingerprint, len(segments), done)
+        return size
+
+    if missing:
+        print(f"开始下载 {len(missing)} 个分片（并发 {concurrency}）…")
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = {pool.submit(worker, index): index for index in missing}
+            for completed, future in enumerate(as_completed(futures), start=1):
+                index = futures[future]
+                try:
+                    size = future.result()
+                except Exception as exc:
+                    for pending in futures:
+                        pending.cancel()
+                    raise DownloadError(f"分片 {index} 下载失败：{exc}") from exc
+                downloaded_bytes += size
+                if completed % 50 == 0 or completed == len(missing):
+                    print(f"  已下 {completed}/{len(missing)} 片（累计 {len(done)}/{len(segments)}）")
+
+    # 合并：ffmpeg concat demuxer（复用 run_ffmpeg，不自己 subprocess）
+    # ⚠️ concat.txt 里必须写**绝对路径**：concat demuxer 会把相对路径当成
+    # 相对 concat.txt 所在目录来解析，写相对路径会被拼成
+    # ``data/raw/xxx.parts/data/raw/xxx.parts/seg_00000.ts``（实测报错）。
+    parts_dir_abs = parts_dir.resolve()
+    concat_path = parts_dir / "concat.txt"
+    concat_path.write_text(
+        "\n".join(
+            f"file '{parts_dir_abs / f'seg_{i:05d}.ts'}'" for i in range(len(segments))
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    try:
+        run_ffmpeg(
+            [
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_path),
+                "-c",
+                "copy",
+                "-y",
+                "-f",
+                "mp4",
+                str(part),
+            ],
+            timeout=timeout,
+        )
+    except FfmpegError as exc:
+        raise DownloadError(f"HLS 分片合并失败：{exc}") from exc
+
+    if not part.exists() or part.stat().st_size == 0:
+        raise DownloadError("HLS 合并结束但产物为空")
+
+    if verify is not None:
+        try:
+            verify(part)
+        except Exception as exc:
+            # ⚠️ 保留 .parts/ 与 .parts.json —— 这是断点续传的基础
+            part.unlink(missing_ok=True)
+            raise DownloadError(
+                f"下载文件校验失败（.parts/ 已保留供续传）：{exc}"
+            ) from exc
+
+    size = part.stat().st_size
+    part.replace(dest)
+    # 清理分片与状态（只在成功后清）
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    meta_path.unlink(missing_ok=True)
+
+    return DownloadResult(
+        path=dest,
+        total_bytes=size,
+        downloaded_bytes=downloaded_bytes,
+        skipped=False,
+        resumed=resumed,
+        chunks_total=len(segments),
+        chunks_downloaded=len(missing),
+        attempts=0,
     )

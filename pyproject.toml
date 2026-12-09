@@ -25,6 +25,10 @@ dependencies = [
     #   去掉 → 只能用浏览器下载：单连接、无读超时，卡住只能人工盯，812MB 文件卡一次就废掉整场等待；
     #   且无法做 403 后从已下载字节偏移续传。
     "httpx>=0.27.0",
+    # websocket-client：环节 0「抓直播列表」的 CDP 通道（ADR-018 决策 2）。
+    #   去掉 → 无法连 localhost:9222 做 Runtime.evaluate / Network 抓包，
+    #   回放 m3u8 URL 只能人工从浏览器复制（RES-007 §3 判定右键被拦截，扩展模式无抓包能力）。
+    "websocket-client>=1.8.0",
 ]
 
 [dependency-groups]
