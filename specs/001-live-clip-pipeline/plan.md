@@ -50,7 +50,7 @@
 
 ```
 TikTok Seller Center
-        │  ① 下载（Playwright 提 URL → httpx 分片）
+        │  ① 下载（CDP 抓 m3u8 → HLS 逐片下 ts）
         ▼
    raw/<replay_id>.mp4
         │  ② 抽帧 + 场景切分
@@ -84,7 +84,7 @@ TikTok Seller Center
 | ① 下载 | 平台回放 ID | `raw/<id>.mp4` | ADR-004 |
 | ② 抽帧切分 | `raw/<id>.mp4` | `frames/` + `segments/<id>/*.json`（无 sku） | §6.2 |
 | ③ 切片 | `segments/*.json` | `clips/<id>/<sku>/` 或 `_pending/` | §6.3 |
-| ③.5 预选择 | 切片 + chat 分析 + 台账 | `segments/<id>/preselect.json`（待审清单） | §6.3.5、ADR-013 |
+| ③.5 预选择 | 切片 + chat 分析（1.0 开拍 `kaipai chat` 0 豆；2.0 本地 ASR + 本地 LLM，[ADR-019](../../docs/adr/019-chat-analysis-channel-and-failure-semantics.md)）+ 台账 | `segments/<id>/preselect.json`（待审清单） | §6.3.5、ADR-013、ADR-019 |
 | ③.6 文案生成 | 入选款 + `analysis_seg*.json` | `segments/<id>/copy.json`（title/description/hashtags + basis） | §6.3.7、ADR-016 |
 | ④.5 包装 | 切片 + 标题 | `clips/<id>/_packaged/` | §6.3.6、ADR-012 |
 | ④ 图库同步 | 飞书 bitable | `cache/feishu_img/<sku>.jpg` + 索引 | ADR-007 决策 4 |
@@ -178,7 +178,7 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 | ffmpeg | `imageio-ffmpeg` 二进制 | — | 单平台二进制，不依赖系统 ffmpeg；跨平台由它负责 | STD-001 |
 | 媒体探测 | `av`（PyAV） | — | 比解析 ffmpeg stderr 稳 | — |
 | 浏览器自动化 | Playwright | — | 唯一同时满足复用登录态 / 确定性 / 零 LLM / 可无人值守 | ADR-004 |
-| 下载 | httpx（分片续传）/ ffmpeg（HLS） | — | 浏览器下大文件慢且不可控 | ADR-004 决策 5 |
+| 下载 | httpx（mp4 分片续传 / HLS 逐片下 ts + 断点续传） | — | 浏览器下大文件慢且不可控；ffmpeg 一把梭已因中断作废被推翻 | ADR-018 决策 2 / ADR-004 决策 5 |
 | 图像处理 | numpy + Pillow | — | 帧质量打分与拼图，零新依赖 | ADR-009 |
 | 款匹配 | **MiniMax-M4**（多模态） | — | embedding 在飞书图库不可用；LLM n×m 实测 4/4 | ADR-007 |
 | 文案生成 | **MiniMax（文本，复用同一客户端）** | — | 不新增依赖；营销感靠人设 prompt + 依据校验 | ADR-016 |
@@ -293,11 +293,11 @@ segment 产出 ──► 待确认（_pending/）
 
 ### 6.1 下载（序 1）
 
-Playwright 只做「导航 + 提取视频 URL」，httpx/ffmpeg 负责实际下载。专用持久化 Chrome profile（`~/.liveclip/chrome-profile/`），首次手工登录一次长期复用；**绝不复用日常 profile**。
+输入源双形态（[ADR-018](../../docs/adr/018-pipeline-orchestration.md) 决策 7）：**A 本地文件**走 `ingest_local.py` 软链登记（`--local` + `--session` 均显式），跳过下载；**B 直播回放**走 `list_replays.py`（CDP 抓列表 + 抓 m3u8，`--date` 单选）→ `download_replay.py`。
 
-大文件可靠性靠分片 + 独立重试：8MB/片，`.part.json` 记已完成片位图。可重试错误（超时/连接重置/5xx）指数退避 `max_attempts=3`；**403/401 不盲目重试**，回 Playwright 重新提取 URL 后**从已下载字节偏移续传**；404/签名错误硬失败；验证码/风控立即停止自动化。
+回放是 **HLS VOD（.m3u8 + .ts）**，下载用 `fetch_hls`：解析主清单 → 逐片下 ts（并发 6 + 断点续传，`.parts.json` 位图）→ ffmpeg concat 合并。mp4 直链场景（未来可能）保留 `fetch_replay`（Range 分片续传，语义独立）。
 
-**⚠️ 实施前置**：ADR-004 的 12 项手工验证，其中第 5 项（`Accept-Ranges`）与第 6 项（URL 时效）决定分片续传能否成立。
+Chrome 由人手动启动 + 登录（`--remote-debugging-port=9222`，专用 profile），脚本只连 9222、不碰登录（README「运行前置」）。可重试错误指数退避；403/401 不盲目重试；验证码/风控立即停止自动化。
 
 ### 6.2 款边界识别（序 2）
 

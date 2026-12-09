@@ -44,7 +44,9 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 - **CDP 层**：脚本连 `localhost:9222`（Chrome 带 `--remote-debugging-port` + 复制 profile 启动），用 `Runtime.evaluate` 读列表页场次ID，用 `Network` domain 抓大屏页的回放 m3u8 URL。
 - **本地工具层**：`scripts/list_replays.py` 落 `data/live_list.json`（每行 `{replay_id, m3u8_url, title, started_at}`），供 `download_replay.py` 批量消费。
 
-**⚠️ 回放是 HLS 流（.m3u8 + .ts），不是 mp4 直链**：主清单带 `download=true` 可无 header 直下，986 分片 × ≈4s ≈ 65 分钟，无加密，分片签名 `x-expires` 到 2027 年。⇒ `download_replay.py` 需从「Range 断点续传 mp4」改为「ffmpeg 拉 m3u8 合并」或「解析 m3u8 逐片下 ts 再合并」。
+**⚠️ 回放是 HLS 流（.m3u8 + .ts），不是 mp4 直链**：主清单带 `download=true` 可无 header 直下，986 分片 × ≈4s ≈ 65 分钟，无加密，分片签名 `x-expires=1828189115`（2027-12）长期有效、裸 GET 200。
+
+**下载实现定案（2026-12-09 20:04 更新，取代上面「两案择一」）**：**解析 m3u8 逐片下 ts + 断点续传**。原「ffmpeg 一把梭」被推翻 —— 实测 65min ≈ 2GB 全程 ~77 分钟（本机吞吐 ~0.44MB/s），首跑即中断作废 1.24GB（`moov` 封尾在最后，`-c copy` 产物被杀即全废）。逐片下 ts 已验证可行：断点重跑按已完成片 index 跳过，无需每次重抓 m3u8（主清单 `l=` 实测 76 分钟仍 200，T26 关闭）；逐片还能并发下拉高吞吐。
 
 **登录态复用**：不导出 cookie（RES-002 §4 已判定此路越来越堵），Chrome 用 `--user-data-dir=~/chrome-automation`（ditto 复制 profile）启动，CDP 直连复用登录态。
 
@@ -79,21 +81,76 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 
 `burn.py` 产物音画不同步 0.5s（滤镜链缺 `loop`，封面没烧进去，已被 probe 校验 bug 掩盖）。1.0 上传用**原片 + 单独指定封面**（用户已拍板），烧帧修复进 2.0。理由：烧帧是质量项（封面进视频流），非链路必要环节，符合「1.0 保本只看链路通」。
 
+### 决策 7：下载入口双形态（本地文件跳过 / 直播回放按日期单选）
+
+环节 1 的输入源两种，二选一（用户 2026-12-09 定）。下载仍是「第一个 step」，形态 A 用「本地文件登记」替代「下载」这一步。
+
+| 形态 | 入口 | 行为 |
+|---|---|---|
+| **A 本地文件（跳过下载）** | `ingest_local.py --local <路径/文件名> --session <id>` | 把本地 mp4 软链（默认，省盘）或拷贝到 `raw/<id>.mp4`，幂等；之后 `run_batch --resume-from segment` 继续。**路径+文件名、session 均显式给出，不猜文件名** |
+| **B 直播回放（按日期单选）** | `list_replays.py --date <日期>` | 抓列表按 `started_at` 日期过滤；**1 场直选，多场列编号交用户单选**；选定后抓 m3u8 + 打印下载命令（**下载走 `download_replay.py`，与抓列表解耦**——下载是几十分钟长任务），下载完再进 `run_batch` |
+
+- **多回放单选**（用户 2026-12-09 定）：1.0 流程单场串行；多场批量 = 循环跑多场，与错峰定时一起归 2.0。
+- 两种入口都落到 `raw/<id>.mp4`，从切片（segment）起后续环节无感。
+
+### 决策 8：串流程链路补全三个分析环节 + session key 语义统一（2026-12-09 更新）
+
+`run_batch.py` 首版（03 实现）从 `cut` 直接跳到 `preselect`，漏了「chat_analysis → merge → resegment」三个中间环节，导致 preselect 撞「缺 `dense.json`」。这是决策 1 的链路图与 ADR-013 决策 7（按段分析 → 合并 → 按 dense 重切）之间的方案断层。
+
+**补的三个环节**（都是 0 豆，成本边界不变）：
+1. `run_chat_analysis.py` —— 逐段跑开拍 chat 内容分析（0 豆），产出 `analysis_segNN.json`（相对秒）。
+2. `merge_chat_analysis.py` —— 合并各段 + 时间轴平移，产出 `analysis.json`（全场绝对秒）。
+3. `resegment_by_styles.py` —— 按 `selling_point_dense_range` 从 raw 重切，产出 `dense.json` + `clips/<id>/_dense/*/`。
+
+**session key 语义统一**：全链路唯一 key = `raw/<id>.mp4` 的文件名 stem `id`，贯穿 `segments/<id>/`、`clips/<id>/`、`ledger` 所有落点。
+- **直播回放路线**：`id` = 平台回放 ID（19 位 room_id），`download_replay.py --replay-id <id>` 落盘 `raw/<id>.mp4`。
+- **本地文件路线**：`id` = 用户显式给的 `--session`（如 `YYYYMMDD`），`ingest_local.py --session <id>` 落盘 `raw/<id>.mp4`。
+
+**⚠️ run_batch 参数陷阱**：`--session` 必须等于 `raw/` 文件名 stem。下载路线下 `--session` 与 `--replay` 是**同一个值**（19 位 room_id）；若两者不一致，segment/cut 用目录推断出的 `_replay_id`（= 文件名 stem）会与 preselect 读的 `--session` 目录错位，直接断层。
+
+---
+
+### 决策 9：session 身份显式传递（方案 A）+ 归档纪律（方案 C）；目录重构（方案 B）留 2.0（2026-12-10 更新）
+
+**问题**（03 发现）：`run_step.py` 没有 `--session` 参数，`segment`/`cut` 的 `replay_id` 靠「目录唯一候选」推断（ADR-006 设计），一旦 `data/raw/` 或 `data/segments/` 同时存在两场就硬失败，而 `run_batch` 明明知道 `--session` 却传不下去。
+
+| 方案 | 做法 | 定性 |
+|---|---|---|
+| A 显式传参 | `run_step.py` 加 `--session`，`segment`/`cut` 的 `run()` 接受可选 `replay_id`，有则用、无则回退推断 | 身份显式化，向后兼容 |
+| B 每场独立 root | `data/sessions/<id>/raw`、`segments/`… 内聚 | 数据内聚化，目录大改 |
+| C 归档旧场 | 每场跑完挪 `raw/segments/clips` 到 `archive/<id>/` | 操作纪律 |
+
+**决策：1.0 用 A（+ C 归档纪律）；B 留 2.0。**（用户 2026-12-10 拍板）
+
+理由：
+1. A 与 B 是**正交改进**、非对立：A 解决「身份传递」（隐式→显式），B 解决「数据布局」（平铺→内聚），可先后做。
+2. B 的收益（多场并行不干扰、归档/删除原子性）在 1.0 单场串行下**用不上**（多场批量已归 2.0，见决策 4）。
+3. B 改动量大：路径布局渗透 **20 文件 28 处引用**，且 `Workspace` 无 session 字段、需加维度改构造 —— 今晚做不完且高风险。
+4. B 属「为 2.0 提前重构」，违反「不过度前置」。
+5. A 是机制不是纪律：显式传参治「run_batch 知道 session 却传不下去」的真 bug，向后兼容不破 04 测试。
+
+**2.0 做 B 的额外收益**：`Workspace` 的 `tenant_id`（V1 恒 `default`，ADR-003 预留）可顺势升为多场前缀，一次做对。
+
 ---
 
 ## 串流程链路（1.0 定稿）
 
 ```
-0. 抓直播列表（CDP 脚本）→ data/live_list.json
-1. 批量下载（读清单，HLS m3u8 拉取）→ raw/<id>.mp4
-2. 切片 + 分析 → segments/<id>/
-2.5 预选 → preselect.json
+【入口二选一】
+A. 本地文件：ingest_local.py --local <路径/文件名> --session <id> → raw/<id>.mp4
+B. 直播回放：list_replays.py --date <日期>（1 场直选 / 多场单选）→ download_replay.py --replay-id <id> → raw/<id>.mp4
+        ↓ 两种入口都落到 raw/<id>.mp4，后续无感（id = 文件名 stem，贯穿全程）
+segment        → segments/<id>/plan.json
+cut            → clips/<id>/_pending/<起>-<止>/clip_NN.mp4
+chat_analysis  → segments/<id>/analysis_segNN.json   （开拍 chat 0 豆）
+merge          → segments/<id>/analysis.json          （时间轴平移，本地 0 豆）
+resegment      → segments/<id>/dense.json + clips/<id>/_dense/*/clip_NN.mp4  （本地 0 豆）
+preselect      → segments/<id>/preselect.json
    └─【人工关口】确认名单
-2.6 文案（LLM）→ copy.json
-3. 出片（8 豆/条）→ _packaged/
-3.x 封面（15 豆/条，run_cover.py）→ cover.jpg
-4. 上传准备（错峰定时分配）→ 上传清单
-5. 上传（AI 驱动浏览器 + 人点发布）→ 账本
+copy           → copy.json
+package        → _packaged/
+cover          → cover.jpg
+upload_prepare → 上传清单
    └─【人工关口】点发布（每视频一次）
 ```
 
@@ -106,6 +163,6 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 ## 代价与已知风险
 
 - **回放 URL 已确认是 HLS 流**（RES-007 §5 实测）：m3u8 + ts 分片，非 mp4。`download_replay.py` 必须改下载路线（ffmpeg 拉流合并 / 解析 m3u8 逐片下），否则拉不到货。
-- **m3u8 主清单 `l=` 时间戳疑似短期有效**（T26）：分片签名到 2027 年，但主清单 URL 可能隔天失效 ⇒ 下载器宜「每次现抓 m3u8 URL」，不做长缓存。
+- ~~m3u8 主清单 `l=` 时间戳疑似短期有效（T26）~~ **已关闭**：实测 76 分钟仍 200，非短期。但为稳妥，断点重跑若主清单 403（跨天失效），仍需重新抓 URL —— 该职责归 `list_replays.py`，`fetch_hls` 只认「给定 m3u8 能否下」。
 - **错峰时长**：N 条 = N 天（每天 1 个）。若一场直播要发 5 条，就是 5 天。用户须接受这个速度；不接受则 `max_per_day` 上调。
 - **封面 15 豆 × N**：批量时成本线性涨，1.0 调试阶段用户已明确「豆消耗不用 care」。
