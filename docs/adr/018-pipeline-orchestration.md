@@ -35,17 +35,18 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 - 人工关口（预选确认、上传点发布）在脚本里是**显式断点 + 提示**，不是自动跳过。
 - 顺序不进 `config.toml`，硬编码在脚本里（或一个只读清单），要改顺序改脚本本身。
 
-### 决策 2：直播列表 = AI 会话驱动浏览器抓取，先取证后固化
+### 决策 2：直播列表 = CDP 脚本全自动抓取（取证已完成，2026-12-09 更新）
 
 回放 URL 的签名在 URL 查询参数里（RES-002 §3，裸请求 200 不需 cookie），但**列表页本身**在 Seller Center（JS 渲染 + 登录态）。纯 httpx 爬列表要 cookie + 签名 + TLS 指纹，RES-002 §4 已判定「纯 httpx + 导出 cookie ≠ 能拿到接口响应」。
 
-**路线**：同 ADR-015 上传的「AI 会话 + 本地工具」两层——
-- **AI 会话层**：用 browser-use 驱动**已登录的浏览器**，导航到 Seller Center 直播列表，抓取每场的回放 URL（含 replay-id）。
-- **本地工具层**：新增 `scripts/list_replays.py`，把 AI 抓到的结果落成 `data/live_list.json`（每行 `{replay_id, url, title, started_at}`），供 `download_replay.py` 批量消费。
+**取证结论（RES-007 §5，2026-12-09 18:27 现场验证）**：扩展模式缺 JS 执行 + 网络抓包，「拿回放 URL」做不成；**CDP 方案全链路验证通过**。因此固化方式定为 **CDP 脚本**（不是原定的「AI 会话驱动浏览器」）：
 
-**必须先取证**：RES-002 的回放入口全是 2022 二手教程，当前 Seller Center 路径 / 列表 DOM / 回放 URL 形态**查无实据**。第一步是现场取证（AI 驱动浏览器登录 → 定位列表页 → 确认回放 URL 怎么拿），取证结论落 `docs/research/007-replay-list-probe.md`，再决定「脚本化到哪一步」。
+- **CDP 层**：脚本连 `localhost:9222`（Chrome 带 `--remote-debugging-port` + 复制 profile 启动），用 `Runtime.evaluate` 读列表页场次ID，用 `Network` domain 抓大屏页的回放 m3u8 URL。
+- **本地工具层**：`scripts/list_replays.py` 落 `data/live_list.json`（每行 `{replay_id, m3u8_url, title, started_at}`），供 `download_replay.py` 批量消费。
 
-**登录态复用**：不导出 cookie（RES-002 §4 已判定此路越来越堵），直接驱动用户已登录的浏览器（WorkBuddy 扩展模式 / browser-use）。
+**⚠️ 回放是 HLS 流（.m3u8 + .ts），不是 mp4 直链**：主清单带 `download=true` 可无 header 直下，986 分片 × ≈4s ≈ 65 分钟，无加密，分片签名 `x-expires` 到 2027 年。⇒ `download_replay.py` 需从「Range 断点续传 mp4」改为「ffmpeg 拉 m3u8 合并」或「解析 m3u8 逐片下 ts 再合并」。
+
+**登录态复用**：不导出 cookie（RES-002 §4 已判定此路越来越堵），Chrome 用 `--user-data-dir=~/chrome-automation`（ditto 复制 profile）启动，CDP 直连复用登录态。
 
 ### 决策 3：封面 1.0 脚本化（封装开拍 chat 出图）
 
@@ -69,7 +70,7 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 
 | 关口 | 1.0 | 2.0 |
 |---|---|---|
-| 直播列表抓取 | AI 驱动浏览器（人只需已登录） | 同 1.0（或官方 API，T23） |
+| 直播列表抓取 | CDP 脚本全自动（人只需已登录） | 同 1.0（或官方 API，T23） |
 | 预选名单确认 | **人工确认**（ADR-013 决策 5） | 发布后人工审计 / 约不介入 |
 | 上传选文件 | **人工**（AI 点不动文件选择器，Chrome 限制已实测） | 探索 CDP set file input 绕过 |
 | 上传点发布 | **人工**（放行权在人，ADR-015 决策 3） | AI 质检通过即放行（放行条件由人预定义） |
@@ -83,8 +84,8 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 ## 串流程链路（1.0 定稿）
 
 ```
-0. 抓直播列表（AI 驱动浏览器，先取证）→ data/live_list.json
-1. 批量下载（读清单）→ raw/<id>.mp4
+0. 抓直播列表（CDP 脚本）→ data/live_list.json
+1. 批量下载（读清单，HLS m3u8 拉取）→ raw/<id>.mp4
 2. 切片 + 分析 → segments/<id>/
 2.5 预选 → preselect.json
    └─【人工关口】确认名单
@@ -104,6 +105,7 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 
 ## 代价与已知风险
 
-- **抓列表取证可能卡壳**：Seller Center 当前 DOM 未验证，若回放 URL 已改 HLS/blob（RES-002 §3 提示有此可能），下载路线要回头重审 ADR-004。
+- **回放 URL 已确认是 HLS 流**（RES-007 §5 实测）：m3u8 + ts 分片，非 mp4。`download_replay.py` 必须改下载路线（ffmpeg 拉流合并 / 解析 m3u8 逐片下），否则拉不到货。
+- **m3u8 主清单 `l=` 时间戳疑似短期有效**（T26）：分片签名到 2027 年，但主清单 URL 可能隔天失效 ⇒ 下载器宜「每次现抓 m3u8 URL」，不做长缓存。
 - **错峰时长**：N 条 = N 天（每天 1 个）。若一场直播要发 5 条，就是 5 天。用户须接受这个速度；不接受则 `max_per_day` 上调。
 - **封面 15 豆 × N**：批量时成本线性涨，1.0 调试阶段用户已明确「豆消耗不用 care」。

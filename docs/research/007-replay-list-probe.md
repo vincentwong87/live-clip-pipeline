@@ -3,7 +3,7 @@
 **性质**：调研事实（证据，不做决策）
 **日期**：2026-12-09
 **决策去向**：[ADR-018 决策 2](../adr/018-pipeline-orchestration.md)（直播列表 AI 驱动浏览器抓取）
-**状态**：✅ 已现场复核（浏览器实驱 + 截图 + 三次右键实测）
+**状态**：✅ 已现场复核 + **CDP 全链路验证通过**（2026-12-09 18:27，回放 URL 提取闭环）
 
 ---
 
@@ -38,22 +38,58 @@
 
 **工具能力边界（本轮实测得出）**：当前 `mcp__browser` 扩展模式只有「截图 / DOM 快照 / 坐标点击 / tab 导航」，**没有 JS 执行（eval）和网络抓包（Network）工具**。⇒ 无法在扩展模式下读 `<video>.src`，也无法从网络请求里抠 mp4 直链。
 
-**结论**：「自动抓回放 URL」在扩展模式下**做不成**，出路有二：
-
-| 出路 | 做法 | 代价 |
-|---|---|---|
-| A. 人工 F12 | 播放回放 → F12 Network → 找 mp4 请求 → 复制完整 URL（用户已会，12-07 就这么抓的） | 每场人工 1 次，1.0 可接受 |
-| B. CDP | Chrome 加 `--remote-debugging-port=9222` 启动 → `Runtime.evaluate` 读 `video.src` 或 `Network` domain 抓请求 | 需重启 Chrome 带参数；social-auto-upload 项目已用此方案 |
+**结论**：「自动抓回放 URL」在扩展模式下**做不成**（缺 JS 执行 + 网络抓包），出路有二。**B 方案（CDP）已现场验证通过**（§5）。
 
 ## 4. 对「自动抓列表」实现的影响（已修正）
 
-**可自动化的**（扩展模式够用）：列表抓取 —— 导航列表页 → DOM 读每行「场次ID」+「直播大屏」链接 → 拼 `live/overview?room_id=<ID>&region=SG`。或走「导出」按钮（T25 待验证格式）。
+**可自动化的**（CDP 全自动）：列表抓取 + 回放 URL 提取，全链路 CDP 脚本可完成（§5 已验证）。
 
-**卡住的**：回放 URL 提取。1.0 建议**降级为人工 F12（出路 A）**，或 2.0 上 CDP（出路 B）。**这不阻塞「自动抓列表」主体** —— 列表遍历 + 拼大屏 URL 是纯 DOM 活，只有最后「拿回放 URL」一环需人工或 CDP。
+**对 download_replay.py 的影响（重要，交 03）**：回放从「mp4 直链」变为「**HLS 流（.m3u8 + .ts 分片）**」——见 §5。下载器需从「Range 断点续传 mp4」改为「ffmpeg 拉 m3u8 合并」或「解析 m3u8 逐个下 ts 再合并」。
+
+---
+
+## 5. CDP 方案现场验证（2026-12-09 18:27，全链路闭环）
+
+**启动方式（已验证可行）**：Chrome 158 强制要求 `--remote-debugging-port` 配 `--user-data-dir`（默认 profile 被拒，`DevTools remote debugging requires a non-default data directory`）。用**复制 profile** 到 `~/chrome-automation`（`ditto` 复制，登录态一个字节不丢），启动：
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 \
+  --user-data-dir="$HOME/chrome-automation" \
+  --restore-last-session
+```
+
+**CDP WebSocket 连接**：需 `suppress_origin=True`（否则 403，Chrome 136+ 的 Origin 校验）。
+
+**验证结果（逐项）**：
+
+| 验证项 | 结果 |
+|---|---|
+| CDP 端口 9222 通 | ✅ `curl /json/version` 返回 `webSocketDebuggerUrl` |
+| CDP 执行 JS（`Runtime.evaluate`） | ✅ `suppress_origin` 后正常 |
+| seller 登录态（副本 profile） | ✅ 账号 `xiangyunshasilkatelier`，列表页有数据 |
+| 列表读取 | ✅ 场次ID = room_id（`7716544547778398996`），每行「直播大屏」按钮 |
+| 大屏页导航 | ✅ `/workbench/live/overview?room_id=<ID>&region=SG` |
+| 回放视频 src | `blob:`（MSE 流式，非直链） |
+| **Network 抓包拿真实 URL** | ✅ `Network.requestWillBeSent` 抓到 m3u8 |
+
+**回放是 HLS VOD 流，不是 mp4**：
+
+| 事实 | 值 |
+|---|---|
+| 主清单 URL | `v16m-default.akamaized.net/.../dash/hls-...m3u8?...&download=true`（带 `download=true` + `ft=` token + `l=` 时间戳） |
+| 主清单可下载性 | ✅ 无 header 直下，HTTP 200，344KB |
+| 分片格式 | `.ts`（MPEG-TS），986 个 × ≈4s ≈ **65 分钟**（对应 1h7min 直播） |
+| 加密 | ❌ 无（`EXT-X-KEY` 计数 0） |
+| 音视频 | 单条合流（无 `STREAM-INF` 分离），`EXT-X-ENDLIST` = VOD |
+| 分片签名 | `x-expires=1828189115`（≈2027 年，近 1 年有效）+ `x-signature` |
+| 分片可下载性 | ✅ 单分片 HTTP 200，1.7–2.4MB |
+
+**下载方案（交 03 实现）**：`ffmpeg -i <m3u8> -c copy output.mp4`（ffmpeg 自动拉全部分片并合并）最简；或解析 m3u8 逐片下 `.ts` 再合并（可断点续传）。
 
 ---
 
 ## 未决
 
 - **T25**：列表页「导出」按钮的导出格式（是否含场次ID/标题/时间，能否替代 DOM 抓取）。
-- **回放 URL 提取方案**（人工 F12 vs CDP）—— 归 ADR-018，等用户定 1.0 取舍。
+- **T26**：m3u8 主清单 URL 的 `l=`（时间戳）字段是否为「过期时间」——分片 `x-expires` 到 2027 年，但主清单 `l=20261209182659` 疑似短期有效，需验证「同一场次隔天重放是否还能拿到新 URL」。
