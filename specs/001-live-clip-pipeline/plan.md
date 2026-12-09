@@ -85,6 +85,7 @@ TikTok Seller Center
 | ② 抽帧切分 | `raw/<id>.mp4` | `frames/` + `segments/<id>/*.json`（无 sku） | §6.2 |
 | ③ 切片 | `segments/*.json` | `clips/<id>/<sku>/` 或 `_pending/` | §6.3 |
 | ③.5 预选择 | 切片 + chat 分析 + 台账 | `segments/<id>/preselect.json`（待审清单） | §6.3.5、ADR-013 |
+| ③.6 文案生成 | 入选款 + `analysis_seg*.json` | `segments/<id>/copy.json`（title/description/hashtags + basis） | §6.3.7、ADR-016 |
 | ④.5 包装 | 切片 + 标题 | `clips/<id>/_packaged/` | §6.3.6、ADR-012 |
 | ④ 图库同步 | 飞书 bitable | `cache/feishu_img/<sku>.jpg` + 索引 | ADR-007 决策 4 |
 | ⑤ LLM 匹配 | 帧 + 候选图 | 回写 `segments/*.json` 的 sku 字段 | ADR-007、ADR-009 |
@@ -180,6 +181,7 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 | 下载 | httpx（分片续传）/ ffmpeg（HLS） | — | 浏览器下大文件慢且不可控 | ADR-004 决策 5 |
 | 图像处理 | numpy + Pillow | — | 帧质量打分与拼图，零新依赖 | ADR-009 |
 | 款匹配 | **MiniMax-M4**（多模态） | — | embedding 在飞书图库不可用；LLM n×m 实测 4/4 | ADR-007 |
+| 文案生成 | **MiniMax（文本，复用同一客户端）** | — | 不新增依赖；营销感靠人设 prompt + 依据校验 | ADR-016 |
 | 配置 | `tomllib`（标准库） | — | 产物只有 5 个，不引 pydantic | STD-002 |
 | 静态检查 | ruff + mypy strict | — | — | STD-002 |
 | 测试 | pytest + lavfi 现场合成素材 | — | CI 不下载任何东西 | STD-002 |
@@ -205,6 +207,7 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 ├── segments/<replay_id>/<seg>.json         # 切分计划 + 款号归属 + L1 原值
 ├── segments/<replay_id>/analysis.json      # chat 分析结果（0 豆，三类分段 + 款边界）
 ├── segments/<replay_id>/preselect.json     # 环节 2.5 待审清单（selected[] + rejected[]）
+├── segments/<replay_id>/copy.json          # 环节 2.6 文案（按 style_index + basis + risk_flags）
 ├── clips/<replay_id>/<sku>/                # 已确认款的原片片段
 ├── clips/<replay_id>/_pending/<起>-<止>/    # 待确认（只有候选、无确定款）
 ├── clips/<replay_id>/_packaged/            # 环节 3.5 成片（开拍原片 + 待发布产物）
@@ -386,6 +389,30 @@ CLI：`uv run python scripts/run_preselect.py --root data --session <id> [--fill
 
 CLI：`uv run python scripts/run_package.py --root data --session <id> [--submit]`
 
+### 6.3.7 文案生成（序 3.6，ADR-016）
+
+**位置：预选择之后、包装之前。** 先选后写 —— 只为入选款生成，调用数减半；且晚于包装就要回改已落盘的 meta。
+
+```
+入选清单（preselect.json）
+   ↓  该款 styles[] + 区间内 segments[].summary（带起止秒，是事实句）
+LLM（MiniMax 既有客户端 + 营销写手人设 prompt）
+   ↓  本地校验：basis 非空且落在该款区间 / title 长度 / hashtags 2–5 个 / JSON schema
+segments/<id>/copy.json → package.py 写 meta 时按款号取
+```
+
+**三条硬约束**：
+
+1. **每条主张必须带 `basis`（segment 起止秒）** —— 无依据即判该款文案失败、留空 + 警告，不编造（spec §4.1）。
+2. **送 LLM 的 payload 不含款号 / 价格** —— 只用 `style_index` 索引，生成后本地回绑（spec §4.1 数据边界）。
+3. **合规命中只标注不删** —— 词表命中写 `risk_flags`，交人决定，不静默改写。
+
+**已知风险**：`analysis_seg04.json` 141–192s「寓意鲤鱼跃龙门」看起来像卖点，模型很可能拿去写 —— prompt 显式禁止 + 本地词表兜底，两道。
+
+**语言**：`copy.language` 进 config，默认 `en`（待定，Q33）。
+
+CLI：`uv run python scripts/run_copy.py --root data --session <id> [--dry-run]`
+
 ### 6.4 款图库同步（序 4）
 
 **本地优先缓存**：先查 `cache/feishu_img/`，仅缺失的款才调飞书拉取。飞书读取**只读**，不写回、不上传。图库同步是独立步骤，失败不影响匹配用已有缓存跑。
@@ -449,6 +476,7 @@ CLI：`scripts/run_upload_prepare.py`（步骤 1–3，纯本地）+ `scripts/re
 | 2 | 抽帧 + 场景切分 | 1 | ✅ |
 | 3 | 切片落盘 | 2 | ✅ **主流程终点** |
 | **3.5** | **预选择（配额挑款）** | 2 + chat 分析 | ✅ **必须在付费之前** |
+| **3.6** | **文案生成（title/description/hashtags）** | 3.5 + analysis | ✅ 必须先于包装（meta 要写文案） |
 | **4.5** | **包装（smartedit + 标题覆盖）** | 3.5 | ❌ 8 豆/条 |
 | 4 | 款图库同步 | — | ❌ |
 | 5 | LLM 匹配 | 3 + 4 | ❌ |
