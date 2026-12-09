@@ -163,13 +163,20 @@ def _load_parts_meta(meta_path: Path, fingerprint: str) -> set[int]:
 
 
 def _save_parts_meta(meta_path: Path, fingerprint: str, total: int, done: set[int]) -> None:
-    """写 HLS 分片完成位图（线程锁内调用）。"""
+    """写 HLS 分片完成位图（线程锁内调用）。
+
+    **原子写**：先写 ``.tmp`` 再 ``Path.replace``（底层 ``os.replace``，原子替换）。
+    直接 ``write_text`` 覆盖写**非原子** —— 下载进程被 kill 的瞬间，
+    ``.parts.json`` 可能截断，已实测观察到 done 数回退（402→392）。
+    """
     payload = {
         "url_sha256": fingerprint,
         "total": total,
         "done": sorted(done),
     }
-    meta_path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp = meta_path.with_name(meta_path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(meta_path)
 
 
 class _ProbeUnavailable(Exception):

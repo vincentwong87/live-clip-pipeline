@@ -28,10 +28,14 @@ from typing import Any
 
 from websocket import create_connection
 
+from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+
 __all__ = ["main"]
 
 #: CDP 调试端口（Chrome 以 ``--remote-debugging-port=9222`` 启动）
 CDP_PORT = 9222
+#: ``--date`` 格式：8 位数字 ``YYYYMMDD``
+DATE_RE = re.compile(r"^\d{8}$")
 #: 直播历史记录页
 LIST_URL = "https://shop.tiktok.com/streamer/compass/live-details/view"
 #: 直播大屏页（回放播放器在这里）
@@ -198,6 +202,62 @@ def _sniff_m3u8(ws_url: str, *, wait: float = 20.0) -> tuple[str, list[str]]:
     return "", media_urls
 
 
+def _date_span(rows: list[dict[str, str]]) -> str:
+    """列出 ``rows`` 覆盖的日期（去重排序），用于「该日期无回放」的提示。"""
+    days = sorted(
+        {row.get("started_at", "")[:10] for row in rows if row.get("started_at", "")}
+    )
+    return "、".join(days) if days else "(无时间信息)"
+
+
+def _filter_by_date(
+    rows: list[dict[str, str]], date: str
+) -> list[dict[str, str]]:
+    """按 ``YYYYMMDD`` 过滤行。
+
+    比对口径：``started_at[:10].replace("-", "") == date``。
+    ``started_at`` 为空（页面没给时间）的行不匹配任何日期。
+    """
+    return [
+        row
+        for row in rows
+        if row.get("started_at", "")[:10].replace("-", "") == date
+    ]
+
+
+def _select_one(rows: list[dict[str, str]]) -> dict[str, str] | None:
+    """从候选行里单选一场（ADR-018 决策 7 形态 B）。
+
+    - 1 场 → 直接选它
+    - 多场 → 打印 1-based 编号列表，读 stdin；非法输入（非数字/越界）重新提示
+
+    :return: 选中的行；stdin 关闭（EOF）时返回 None
+    """
+    if len(rows) == 1:
+        return rows[0]
+
+    print(f"\n该日期有 {len(rows)} 场，请单选（输入编号）：")
+    for index, row in enumerate(rows, start=1):
+        print(
+            f"  {index}) {row['replay_id']}  {row['started_at']}  {row['title']}"
+        )
+
+    while True:
+        try:
+            raw = input("编号：").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n已取消选择。")
+            return None
+        if not raw.isdigit():
+            print("  输入无效：请输入数字编号。")
+            continue
+        choice = int(raw)
+        if not (1 <= choice <= len(rows)):
+            print(f"  编号越界：请输入 1–{len(rows)}。")
+            continue
+        return rows[choice - 1]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="CDP 抓直播回放列表 → data/live_list.json",
@@ -215,7 +275,20 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         help="每场抓 m3u8 的等待秒数（默认 20）",
     )
+    parser.add_argument(
+        "--date",
+        default=None,
+        type=str,
+        help="按日期单选（格式 YYYYMMDD，如 20261207）。省略 = 抓全部场次",
+    )
     args = parser.parse_args(argv)
+
+    if args.date is not None and not DATE_RE.match(args.date):
+        print(
+            f"参数错误：--date 格式应为 YYYYMMDD（如 20261207），收到 {args.date!r}。",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
 
     try:
         _get_tabs()
@@ -228,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
             "--restore-last-session",
             file=sys.stderr,
         )
-        return 1
+        return EXIT_FAILED
 
     host = _find_host_tab()
     if host is None:
@@ -237,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
             "请在 Chrome 里登录 Seller Center 并打开任意 TikTok Shop 页（脚本不负责登录）。",
             file=sys.stderr,
         )
-        return 1
+        return EXIT_FAILED
 
     ws_url = host["webSocketDebuggerUrl"]
     print(f"宿主 tab：{host.get('title', '')} -> {host.get('url', '')}")
@@ -254,13 +327,32 @@ def main(argv: list[str] | None = None) -> int:
     rows = _extract_rows(ws_url)
     if not rows:
         print("硬失败：列表页没读到任何行（页面可能没登录或结构变了）。", file=sys.stderr)
-        return 1
+        return EXIT_FAILED
     print(f"读到 {len(rows)} 场：")
     for row in rows:
         print(f"  - {row['replay_id']}  {row['started_at']}  {row['title']}")
 
+    # ── --date：先过滤再单选，**只对选中的场抓 m3u8** ────────────────
+    # （每场抓 m3u8 要 20s，对不选的场白抓是纯浪费）
+    targets = rows
+    if args.date is not None:
+        targets = _filter_by_date(rows, args.date)
+        if not targets:
+            print(
+                f"该日期无回放：{args.date}（列表页当前 {len(rows)} 场，日期范围 "
+                f"{_date_span(rows)}）。",
+                file=sys.stderr,
+            )
+            return EXIT_FAILED
+        print(f"\n日期 {args.date} 命中 {len(targets)} 场。")
+        picked = _select_one(targets)
+        if picked is None:
+            return EXIT_USAGE
+        targets = [picked]
+        print(f"已选定：{picked['replay_id']}  {picked['started_at']}  {picked['title']}")
+
     records: list[dict[str, str]] = []
-    for row in rows:
+    for row in targets:
         replay_id = row["replay_id"]
         print(f"\n[{replay_id}] 打开大屏页抓 m3u8 …")
         ws = _connect(ws_url)
@@ -291,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not records:
         print("\n硬失败：一场都没抓到 m3u8。", file=sys.stderr)
-        return 1
+        return EXIT_FAILED
 
     out_path = args.out or (args.root / "live_list.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -299,7 +391,16 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print(f"\n已写入 {out_path}（{len(records)} 条）")
-    return 0
+
+    # 下载是几十分钟的长任务，**不内置**（ADR-018 决策 7 形态 B）：
+    # 抓列表与下载解耦，各自可独立重跑。
+    for record in records:
+        print(
+            "下载命令：\n"
+            f"  uv run python scripts/download_replay.py "
+            f"--replay-id {record['replay_id']} --url \"{record['m3u8_url']}\""
+        )
+    return EXIT_OK
 
 
 if __name__ == "__main__":
