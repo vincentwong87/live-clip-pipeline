@@ -9,6 +9,9 @@
     run_step.py download
       → run_step.py segment
       → run_step.py cut
+      → run_chat_analysis.py
+      → merge_chat_analysis.py
+      → resegment_by_styles.py
       → run_preselect.py
       → 【人工关口：预选确认】—— 停下提示
       → run_copy.py
@@ -27,6 +30,9 @@
 
     # 人工确认后从某一步继续
     uv run python scripts/run_batch.py --root data --session 20261207 --resume-from copy
+
+    # package 真出片（8 豆/条，不可退）；cover 默认即真跑（15 豆/条）
+    uv run python scripts/run_batch.py --root data --session 20261207 --submit
 
 退出码（STD-002 §2，**全局统一**）：
 - 0 = 全流程跑完（或**停在人工关口**——那是有效的停，不是失败）
@@ -54,6 +60,9 @@ GATE_PUBLISH = "上传点发布"
 STEP_DOWNLOAD = "download"
 STEP_SEGMENT = "segment"
 STEP_CUT = "cut"
+STEP_CHAT_ANALYSIS = "chat_analysis"
+STEP_MERGE = "merge"
+STEP_RESEGMENT = "resegment"
 STEP_PRESELECT = "preselect"
 STEP_COPY = "copy"
 STEP_PACKAGE = "package"
@@ -78,6 +87,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="只打印要执行的命令序列，**不真跑**",
+    )
+    parser.add_argument(
+        "--submit",
+        action="store_true",
+        help="package 真出片（8 豆/条，不可退）",
     )
     return parser
 
@@ -136,6 +150,7 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str], str, li
     config = str(args.config)
     session = args.session
     segments = args.root / "segments" / session
+    clips = args.root / "clips" / session
     packaged = args.root / "clips" / session / "_packaged"
 
     download_argv = ["scripts/run_step.py", "download", "--root", root, "--config", config]
@@ -156,6 +171,20 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str], str, li
     if args.account:
         upload_argv += ["--account", args.account]
 
+    # package 默认 dry-run（不产 _packaged/ 真成片）⇒ upload_prepare 会卡 needs。
+    # --submit 只透传给 package；cover 默认即真跑扣豆，不另加参数。
+    package_argv = [
+        "scripts/run_package.py",
+        "--root",
+        root,
+        "--config",
+        config,
+        "--session",
+        session,
+    ]
+    if args.submit:
+        package_argv.append("--submit")
+
     return [
         (STEP_DOWNLOAD, download_argv, "", []),
         (
@@ -171,6 +200,42 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str], str, li
             [segments / "plan.json"],
         ),
         (
+            STEP_CHAT_ANALYSIS,
+            [
+                "scripts/run_chat_analysis.py",
+                "--root",
+                root,
+                "--session",
+                session,
+            ],
+            "",
+            [clips / "_pending"],
+        ),
+        (
+            STEP_MERGE,
+            [
+                "scripts/merge_chat_analysis.py",
+                "--root",
+                root,
+                "--session",
+                session,
+            ],
+            "",
+            [segments / "analysis_seg01.json"],
+        ),
+        (
+            STEP_RESEGMENT,
+            [
+                "scripts/resegment_by_styles.py",
+                "--root",
+                root,
+                "--session",
+                session,
+            ],
+            "",
+            [segments / "analysis.json"],
+        ),
+        (
             STEP_PRESELECT,
             [
                 "scripts/run_preselect.py",
@@ -181,18 +246,18 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str], str, li
                 "--session",
                 session,
             ],
-            "",
+            GATE_PRESELECT,
             [segments / "dense.json"],
         ),
         (
             STEP_COPY,
             ["scripts/run_copy.py", "--root", root, "--config", config, "--session", session],
-            GATE_PRESELECT,
+            "",
             [segments / "preselect.json"],
         ),
         (
             STEP_PACKAGE,
-            ["scripts/run_package.py", "--root", root, "--config", config, "--session", session],
+            package_argv,
             "",
             [segments / "copy.json"],
         ),
