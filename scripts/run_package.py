@@ -29,6 +29,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from liveclip.config import ConfigError, PackageConfig, load_step_config
 from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
@@ -81,11 +82,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="成片后抽这几个时间点的帧（秒，逗号分隔），供核对覆盖矩形",
     )
     parser.add_argument(
-        "--frames",
-        default="",
-        help="成片后抽这几个时间点的帧（秒，逗号分隔），供核对覆盖矩形",
-    )
-    parser.add_argument(
         "--template-material-id",
         default=None,
         help="锁定模板。**默认不锁 = 随机**（用户 2026-12-08 定）",
@@ -107,6 +103,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="KEY=SKU",
         help="人工补台账的 sku 字段（如 20261207@0.000=769-25069），不跑包装",
+    )
+    parser.add_argument(
+        "--copy",
+        default=None,
+        type=Path,
+        help="文案索引 JSON（默认 data/segments/<session>/copy.json）—— "
+        "接进成片元数据（ADR-016 决策 2）",
     )
     parser.add_argument(
         "--list-ledger",
@@ -193,10 +196,25 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = ws.clips / args.session / "_packaged"
 
+    # ── 环节 2.6 文案接线（ADR-016 决策 2）──────────────────────────
+    # ⚠️ **文案必须在这里接进 package_many** —— 否则成片 meta 的
+    # ``title`` 为空 ⇒ 环节 5 的 ``title 为空即停线`` 判据必然触发。
+    # 取不到就留空（**不编造**）—— 由环节 4 记警告。
+    copy_index: dict[str, Any] = {}
+    copy_path = args.copy or (ws.segments / args.session / "copy.json")
+    if copy_path.exists():
+        from liveclip.copy import load_copy_index
+
+        copy_index = load_copy_index(copy_path)
+        print(f"文案来源 {copy_path}（{len(copy_index)} 条索引）")
+
     print(f"模式：{'DRY-RUN（不提交、不扣费）' if dry_run else '⚠️ 真提交（8 豆/条，不可退）'}")
     print(f"待处理 {len(items)} 条 ｜ 输出目录 {out_dir}")
     if dry_run:
         print("（加 --submit 才会真提交）")
+
+    for item in items:
+        item["copy_index"] = copy_index
 
     results = package_many(
         items,
