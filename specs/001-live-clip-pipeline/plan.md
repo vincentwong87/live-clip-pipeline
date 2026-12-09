@@ -127,6 +127,8 @@ STEPS: dict[str, StepFn] = {  # src/liveclip/steps/__init__.py
 
 新增一个步骤 = 2 处必改（新建 step 文件 + 注册表加一行）+ 2 处新增（config 段 + 测试）。
 
+**环节 5 不进 `STEPS`** —— 上传是交互式动作（人在环），不适合 shell `&&` 编排。形态见 [ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 1。
+
 ### 3.3 模块边界
 
 | 模块 | 只做 | 明确不做 |
@@ -135,7 +137,10 @@ STEPS: dict[str, StepFn] = {  # src/liveclip/steps/__init__.py
 | `download.py` | `fetch_replay(url, dest) -> Path` | 不点写操作按钮；不自动登录 |
 | `match.py` | 输出款号归属 + 候选 + 置信度 | **不做硬阈值自动采纳** |
 | `scan.py` / `cut.py` | ffmpeg 抽帧 / 精确切 | 不含业务判据（阈值全进 config） |
-| `uploader.py`（Step 2） | 浏览器上传 + 回读验证 | **不自动重试写操作** |
+| `burn.py` | 封面烧首帧（复用 `ffmpeg.py`） | 不生成封面、不改 `_raw/` 原片（[ADR-014](../../docs/adr/014-cover-burn-first-frame.md)） |
+| `upload.py` | 幂等身份 / 批次规划 / 状态迁移 / 回读比对 | **不含浏览器动作**；不自动重试写操作 |
+
+**浏览器动作不在代码里** —— 由 AI 会话走官方扩展 MCP 执行，五个人机交接点见 [ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 2。
 
 ### 3.4 关键接口签名
 
@@ -202,7 +207,11 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 ├── segments/<replay_id>/preselect.json     # 环节 2.5 待审清单（selected[] + rejected[]）
 ├── clips/<replay_id>/<sku>/                # 已确认款的原片片段
 ├── clips/<replay_id>/_pending/<起>-<止>/    # 待确认（只有候选、无确定款）
-├── clips/<replay_id>/_packaged/            # 环节 3.5 成片（smartedit + 标题覆盖）
+├── clips/<replay_id>/_packaged/            # 环节 3.5 成片（开拍原片 + 待发布产物）
+│   ├── _raw/                               # 开拍原片 —— **不覆盖**，幂等身份来源
+│   ├── <key>.mp4                           # 待发布产物（含封面首帧）
+│   ├── <key>.cover.jpg                     # 本次封面图（留档）
+│   └── <key>.json                          # 同名元数据（MediaMeta）
 ├── unmatched/<replay_id>/                  # 匹配不上任何款的缺口
 ├── deferred/<replay_id>/                   # Step 2：低分款（ADR-002，不删）
 ├── ledger/                                 # append-only 账本
@@ -221,7 +230,7 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 |---|---|---|---|
 | `ledger/sku_clips.jsonl` | JSONL | append-only | `(sku, clip_sha256)` |
 | `ledger/review.jsonl` | JSONL | append-only | `(sku, clip_sha256)` |
-| `ledger/upload.jsonl` | JSONL | append-only | `(clip_sha256, account)` |
+| `ledger/upload.jsonl` | JSONL | append-only | `(source_sha256, account)` |
 | `ledger/edited.json` | JSON | **按 key 增量更新**（不是整体重写） | `场次ID + 款起始时间戳` |
 | `reports/<run_id>.json` | JSON | 覆盖 | `run_id` |
 | `segments/<id>/<seg>.json` | JSON | 覆盖 | `(replay_id, seg)` |
@@ -250,7 +259,9 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 | 按款切分 | 回放 ID + **款** | 覆盖（此环节无人工产物） |
 | 压缩成片 | 回放 ID + **款** + **cfgver** | cfgver 变 → 出新版本目录，**不覆盖旧版** |
 | 审核结论 | 成片文件 hash | **append-only，已存在的结论不得改写** |
-| 上传 | 成片文件 hash + 账号 | 已上传过 → **强提醒 + 用户选择**（P-7） |
+| 上传 | **开拍原片** hash + 账号（[ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 5） | 已上传过 → **强提醒 + 用户选择**（P-7）；`SUBMITTED_UNVERIFIED` 同样参与拦截 |
+
+**⚠️ 账本格式现状**：`upload.py` 写单文件 JSON 并整体重写（D-1 偏差），须收敛到 JSONL。账本目前为空（`data/ledger/` 只有 `edited.json`），改键与改状态**无数据迁移成本**。
 
 **跨场重复款**（spec §3.7）—— 两条判据，都读 `ledger/*.jsonl`：
 
@@ -391,9 +402,33 @@ Prompt 关键设计：特征优先级 **面料图案 > 颜色组合 > 款式廓�
 
 ### 6.6 上传账本（序 6）
 
-append-only，幂等键见 §5.2。**独立于匹配成败**，建议与序 5 并行做。
+append-only JSONL，幂等键 = `(source_sha256, account)`（**开拍原片 hash**，不是待发布文件 —— [ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 5）。独立于匹配成败。
 
-**⚠️ 幂等语义待改造（P-7）**：命中账本应"强提醒 + 用户选择（跳过 / 仍然上传）"而非硬拒绝 —— 账本只记录"我们发过"，不知道平台侧是否已手工删除。
+**四态**：`PENDING` / `SUCCEEDED` / `SUBMITTED_UNVERIFIED` / `FAILED`。
+
+⚠️ **`SUBMITTED_UNVERIFIED` 必须参与重复拦截** —— 回读失败的条目若记 `FAILED`，重跑会重发已发布的视频（spec §3.6 最危险状态）。
+
+⚠️ **P-7 已落地**（强提醒 + 用户选择）；**D-1 待收敛**（JSONL vs 整体重写）。
+
+### 6.7 环节 5 上传（序 7，半自动）
+
+**形态：本地工具 + AI 会话，不写浏览器自动化代码**（[ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 1）。不建 `uploader.py`。
+
+| 步 | 谁 | 做什么 |
+|---|---|---|
+| 1 | 代码 | 批次规划 → 有 `warned` 即停 |
+| 2 | 代码 | 读 `<key>.json` 生成填表载荷；`title` 空即停 |
+| 3 | 代码 | 烧封面首帧 → `<key>.mp4`（[ADR-014](../../docs/adr/014-cover-burn-first-frame.md)） |
+| 4 | **人** | 点「选择视频」并选文件；AI 核平台侧时长与本地一致 |
+| 5 | AI | 填表 + 回读字段值；字段映射来自 config |
+| 6 | **人** | **点发布**（放行权在人，决策 3） |
+| 7 | AI | 回读「作品」列表 → 判据见决策 6 |
+| 8 | 代码 | 落账（append-only，一条一记） |
+
+**停线**：登录态失效 / 平台拒收 / 回读找不到 / 标题不符 / 人选错片 / 账号级弹窗 —— 全停剩余，零自动重试（spec §3.4）。
+**回读失败不记 `FAILED`**，记 `SUBMITTED_UNVERIFIED`。
+
+CLI：`scripts/run_upload_prepare.py`（步骤 1–3，纯本地）+ `scripts/record_upload.py`（已有，步骤 8）。
 
 ---
 
@@ -418,6 +453,7 @@ append-only，幂等键见 §5.2。**独立于匹配成败**，建议与序 5 �
 | 4 | 款图库同步 | — | ❌ |
 | 5 | LLM 匹配 | 3 + 4 | ❌ |
 | 6 | 上传账本 | 3 | ❌ |
+| **7** | **上传器（半自动）** | 3.5 + 4.5 + 6 + 表单探查 | ❌ **不阻塞主流程；真发布须单独授权** |
 
 **⚠️ 序 3.5 与 4.5 是 ADR-013 / ADR-012 插入的**（2026-12-08）：
 
