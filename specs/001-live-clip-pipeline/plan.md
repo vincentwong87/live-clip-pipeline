@@ -407,9 +407,9 @@ segments/<id>/copy.json → package.py 写 meta 时按款号取
 2. **送 LLM 的 payload 不含款号 / 价格** —— 只用 `style_index` 索引，生成后本地回绑（spec §4.1 数据边界）。
 3. **合规命中只标注不删** —— 词表命中写 `risk_flags`，交人决定，不静默改写。
 
-**已知风险**：`analysis_seg04.json` 141–192s「寓意鲤鱼跃龙门」看起来像卖点，模型很可能拿去写 —— prompt 显式禁止 + 本地词表兜底，两道。
+**寓意可写**：纹样寓意（「鲤鱼跃龙门」→ 上进/考试/毕业）是新中式的卖点，**允许写**，但须带 `basis` 引主播原话；**不得**延伸为改运 / 招财 / 辟邪，也不得用宗教王室词（用户 2026-12-09 松绑）。
 
-**语言**：`copy.language` 进 config，默认 `en`（待定，Q33）。
+**语言**：**跟随口播（VO）**。`copy.language` 默认 `auto`，判定链 = 台账 `lang` → `analysis` 的 `_source` → config 显式值；判不出即停该款（ADR-016 决策 3b）。
 
 CLI：`uv run python scripts/run_copy.py --root data --session <id> [--dry-run]`
 
