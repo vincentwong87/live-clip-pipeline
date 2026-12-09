@@ -14,6 +14,7 @@
 - **session 身份显式传递定案**（[ADR-018](docs/adr/018-pipeline-orchestration.md) 决策 9，用户 2026-12-10 拍板）：`run_step.py` 无 `--session`、segment/cut 靠「目录唯一候选」推断 replay_id，两场共存即硬失败。1.0 用**方案 A（显式传参）+ C（归档纪律）**；**方案 B（每场独立 root）留 2.0**（README P-18）—— B 收益在单场串行下用不上 + 改动量 20 文件 28 处路径
 - **chat_analysis 通道与失败语义定案**（[ADR-019](docs/adr/019-chat-analysis-channel-and-failure-semantics.md)，2026-12-10）：① 单段失败语义**分层**——技术验证（1.0，粗切段全量）失败「丢弃继续」，真实运行（2.0，预筛后款级片段）失败「重试」（README P-20）；1.0 立即修现状 bug（超时未捕获崩整批、退出码非 0 中断整批）；② 内容理解 2.0 演进到**本地 ASR + 本地 LLM**（口播为主、视觉卖点按需保留开拍）。实测耗时与时长弱相关（seg03 179s→638s）否定「续切省时间」，续切价值 = 配合预筛（P-17 已扩）
 - **技术验证收尾 + 并发待验证**（2026-12-10 用户拍板）：chat_analysis 技术验证暴露问题已够多，剩余 7 段**不跑**直接 `--resume-from merge` 进 preselect（merge 容忍缺段）；后续**尝试 2-3 并发**加速（README T28，待验证开拍并发是真并行还是排队）；P-17 修正「并发 vs 预筛」从二选一改为「分属不同阶段」
+- **目录重构 + data 生命周期定案**（[ADR-020](docs/adr/020-directory-structure-and-data-lifecycle.md)，2026-12-10）：9 个纯工具模块移入 `src/liveclip/core/`（业务层拍平、steps/ 编排层三层分工）；data 四类生命周期（ledger **入库**为红线例外 / 交付保留 / 中间默认归档可 `--purge` / 缓存可删）；新增 `scripts/archive_session.py`；`run_step.py` **保留**为 download/segment/cut 简单步骤薄壳；`archive/poc/`（37 文件）整体删；`scripts/probe_replay_url.py` 移入 `archive/`
 
 ## 2026-12-09
 

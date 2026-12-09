@@ -38,8 +38,8 @@ import json
 import sys
 from pathlib import Path
 
+from liveclip.core.workspace import Workspace
 from liveclip.cut import CutError, cut_clip
-from liveclip.workspace import Workspace
 
 
 def main(argv: list[str] | None = None) -> int:

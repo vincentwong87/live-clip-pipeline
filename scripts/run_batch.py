@@ -50,7 +50,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 
 #: 人工关口名
 GATE_PRESELECT = "预选确认"

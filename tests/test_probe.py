@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from liveclip.ffmpeg import ffmpeg_binary, ffmpeg_version
-from liveclip.probe import ProbeError, probe
+from liveclip.core.ffmpeg import ffmpeg_binary, ffmpeg_version
+from liveclip.core.probe import ProbeError, probe
 
 
 def test_ffmpeg_binary_exists() -> None:

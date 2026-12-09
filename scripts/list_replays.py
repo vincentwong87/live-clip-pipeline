@@ -28,7 +28,7 @@ from typing import Any
 
 from websocket import create_connection
 
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 
 __all__ = ["main"]
 

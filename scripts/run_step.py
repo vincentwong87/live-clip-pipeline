@@ -31,12 +31,12 @@ import argparse
 import sys
 from pathlib import Path
 
-from liveclip.config import ConfigError, load_step_config
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE, HardFailure
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
+from liveclip.core.config import ConfigError, load_step_config
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE, HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 from liveclip.steps import STEPS, step_config_class
-from liveclip.workspace import Workspace
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -123,7 +123,7 @@ def _dispatch(
 ) -> StepOutcome:
     """调用对应步骤。download 步骤需要额外的 replay/url 参数。"""
     if args.step == "download":
-        from liveclip.config import DownloadConfig
+        from liveclip.core.config import DownloadConfig
         from liveclip.steps import download
 
         assert isinstance(cfg, DownloadConfig)  # 类型收窄，非运行时校验

@@ -31,8 +31,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from liveclip.hashing import file_sha256
-from liveclip.meta import MediaMeta, media_meta_path, read_media_meta
+from liveclip.core.hashing import file_sha256
+from liveclip.core.meta import MediaMeta, media_meta_path, read_media_meta
 
 __all__ = [
     "ABSOLUTE_WORD_PATTERNS",

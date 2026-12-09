@@ -40,11 +40,6 @@ class Workspace:
         return self.root / "raw"
 
     @property
-    def frames(self) -> Path:
-        """抽帧目录。"""
-        return self.root / "frames"
-
-    @property
     def segments(self) -> Path:
         """切分计划目录（每场回放一个子目录）。"""
         return self.root / "segments"
@@ -58,11 +53,6 @@ class Workspace:
     def unmatched(self) -> Path:
         """缺口目录 —— 空档期与匹配不上的片段。"""
         return self.root / "unmatched"
-
-    @property
-    def deferred(self) -> Path:
-        """低分款目录（Step 2 闸门用，Step 1 不写）。"""
-        return self.root / "deferred"
 
     @property
     def ledger(self) -> Path:

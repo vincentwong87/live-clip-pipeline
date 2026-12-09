@@ -26,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-from liveclip.workspace import Workspace
+from liveclip.core.workspace import Workspace
 
 # 术语表 —— STD-006 §1.2 展开规则，逐字照抄（13 行）
 GLOSSARY_BLOCK = """四经绞罗（英文 Si Jing Jiao Luo gauze weave）—— ASR 常误识为：似锦角罗、四阴角罗、丝巾角落、市井角楼、市井角罗

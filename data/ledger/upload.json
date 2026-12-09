@@ -1,0 +1,14 @@
+{
+  "records": [
+    {
+      "style_code": "101-ZLC26523",
+      "source_sha256": "6526c8dec748b6404897e6caffb7fd28cc8123837c3f0c7e40f7193d66c23b51",
+      "account": "main",
+      "status": "submitted_unverified",
+      "platform_video_id": "",
+      "published_sha256": "6526c8dec748b6404897e6caffb7fd28cc8123837c3f0c7e40f7193d66c23b51",
+      "message": "已提交预约发布 2026-12-09 19:30 (GMT+8)，作品列表回读确认首条即本条",
+      "updated_at": "2026-12-09T09:13:26+00:00"
+    }
+  ]
+}

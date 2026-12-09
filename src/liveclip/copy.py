@@ -36,11 +36,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from liveclip.config import CopyConfig
-from liveclip.errors import HardFailure
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
-from liveclip.workspace import Workspace
+from liveclip.core.config import CopyConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 
 __all__ = [
     "BasisRef",

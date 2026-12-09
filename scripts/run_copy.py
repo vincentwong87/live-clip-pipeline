@@ -28,11 +28,11 @@ import argparse
 import sys
 from pathlib import Path
 
-from liveclip.config import ConfigError, CopyConfig, load_step_config
 from liveclip.copy import CopyError, run_copy
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.report import ReportWriter
-from liveclip.workspace import Workspace
+from liveclip.core.config import ConfigError, CopyConfig, load_step_config
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 
 
 def build_parser() -> argparse.ArgumentParser:

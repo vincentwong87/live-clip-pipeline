@@ -12,7 +12,7 @@ from typing import Protocol
 
 import pytest
 
-from liveclip.ffmpeg import ffmpeg_binary
+from liveclip.core.ffmpeg import ffmpeg_binary
 
 
 class MakeVideo(Protocol):

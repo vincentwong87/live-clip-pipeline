@@ -24,12 +24,12 @@ from pathlib import Path
 import pytest
 
 from conftest import MakeVideo
-from liveclip.config import CutConfig, SegmentConfig
-from liveclip.errors import HardFailure
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
+from liveclip.core.config import CutConfig, SegmentConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 from liveclip.steps import STEPS, cut, segment
-from liveclip.workspace import Workspace
 
 
 def _make_workspace(tmp_path: Path, video: Path, replay_id: str = "r1") -> Workspace:

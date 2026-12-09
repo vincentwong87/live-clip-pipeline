@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from liveclip.audit import ReviewDecision, ReviewLog
-from liveclip.hashing import file_sha256
+from liveclip.core.hashing import file_sha256
 
 
 def build_parser() -> argparse.ArgumentParser:

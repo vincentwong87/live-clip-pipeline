@@ -26,13 +26,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from liveclip.config import SegmentConfig
-from liveclip.errors import HardFailure
+from liveclip.core.config import SegmentConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 from liveclip.gap import Gap, GapDetectionError, detect_gaps, segments_from_gaps
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
 from liveclip.segment import SegmentError, SegmentPlanBuilder, StyleSegment, save_plan
-from liveclip.workspace import Workspace
 
 __all__ = ["run"]
 
@@ -177,7 +177,7 @@ def _replay_id(ws: Workspace) -> str:
 
 def _duration_of(source: Path) -> float:
     """取回放时长（秒）。"""
-    from liveclip.probe import ProbeError, probe
+    from liveclip.core.probe import ProbeError, probe
 
     try:
         return probe(source).duration_seconds

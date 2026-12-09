@@ -33,7 +33,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from liveclip.config import (
+from liveclip.core.config import (
     CutConfig,
     DownloadConfig,
     GalleryConfig,
@@ -41,9 +41,9 @@ from liveclip.config import (
     MatchConfig,
     SegmentConfig,
 )
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
-from liveclip.workspace import Workspace
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 
 __all__ = ["STEPS", "StepFn", "step_config_class"]
 

@@ -1,0 +1,68 @@
+# ADR-020 — 目录分层与 data 生命周期
+
+**状态**：accepted
+**日期**：2026-12-10
+**关联**：[ADR-003](003-tenant-reservation.md)（路径派生挂载点）；[ADR-006](006-step-abstraction.md)（步骤抽象）；[ADR-018](018-pipeline-orchestration.md)（编排）；[STD-004](../standards/004-step-contract-semantics.md)（步骤契约语义）
+**影响范围**：`src/liveclip/` 目录结构、`data/` 生命周期、`scripts/` 归类
+
+---
+
+## 背景
+
+随 1.0 功能落地，`src/liveclip/` 里「纯工具」与「业务逻辑」混在同一层：`config.py` / `workspace.py` 这类基础件和 `copy.py` / `preselect.py` 这类业务模块拍平堆放，读目录时无法一眼分清哪层是地基、哪层是业务。同时 `data/` 的「哪些该留、哪些该清」没有明文约定，靠人脑记。
+
+## 决策
+
+### 1. `src/liveclip/` 轻量分层：core/ 工具层 + 业务层拍平 + steps/ 编排层
+
+只拎出 9 个「纯计算 + 本地文件 IO、无业务编排」的基础模块进 `src/liveclip/core/`：
+
+`config` `errors` `outcome` `hashing` `ffmpeg` `probe` `workspace` `report` `meta`
+
+- **core/**：工具层 —— 被所有业务模块依赖的地基，自身不含业务流程。
+- **业务层保持拍平不动**：`audit` `burn` `copy` `cover` `cut` `download` `feishu` `frames` `gap` `l1` `ledger` `match` `package` `preselect` `segment` `upload` —— 不做二次分层（V1 单场串行，再拆没有收益）。
+- **steps/**：编排层 —— 实现 `run(ws, cfg, report) -> StepOutcome` 契约（ADR-006）。
+
+**否决的替代方案**：按环节（download/segment/cut…）再建一层子包 —— 业务模块之间互有依赖（如 `preselect` 依赖 `ledger`/`segment`），按环节分只会造出循环依赖或重复归类；core/ 已足够表达「地基 vs 业务」的区分。
+
+### 2. data 四类生命周期
+
+`data/` 是唯一数据根（由 `Workspace` 派生）。四类生命周期：
+
+| 类别 | 目录 | 处置 |
+|---|---|---|
+| **持久** | `data/ledger/` | **入 git**（幂等闸门，红线例外，见决策 3） |
+| **交付** | `data/clips/<id>/_packaged/`、`data/reports/` | 本地保留，不入 git |
+| **中间** | `data/raw/`、`data/segments/`、`data/clips/<id>/_dense` / `_pending` / `_cover`、`data/unmatched/` | 默认归档，可 `--purge` 删（见决策 4） |
+| **缓存** | `data/cache/` | 可再生，随时可删 |
+
+### 3. ledger 入库 —— 对「数据不备份」红线的**唯一例外**
+
+`.gitignore` 原「`data/` 整体不备份」改为 `data/*` + `!data/ledger/`：账本是幂等闸门，丢了它查重与审计就失去校准数据，代价远高于其体量（K 级 JSON）。其余 data 目录（含归档与缓存）维持不备份。
+
+### 4. 归档默认 move，不删；`--purge` 才删
+
+新增 `scripts/archive_session.py`：把一场直播的中间态挪进 `data/archive/<id>/`，保留 `_packaged` + `ledger` + `reports`。默认 **move**（可回查、可反悔），`--purge` 才是直接删（不可逆）。依据：磁盘不紧张时，删掉中间态的唯一收益是省空间，但代价是「万一要回看原片/帧」不可逆 —— 不对称，默认归档更稳。
+
+### 5. run_step.py **保留**为简单步骤薄壳执行器（不废弃）
+
+> **这是对原方案（曾提议废弃 run_step）的修正。**
+
+`run_batch.py` 用 subprocess 调 `run_step.py` 跑 download / segment / cut（ADR-018 决策 1 的链路前三步）。它承担的是「download/segment/cut 三个简单步骤的参数解析 + 退出码映射」，复杂步骤另有独立 `run_*.py`。**现定位：download/segment/cut 简单步骤薄壳，复杂步骤用独立 run_\*.py**。废弃它 = run_batch 的前三步要重写一遍薄壳逻辑，零收益。
+
+### 6. archive/poc/ 整体删
+
+37 个 PoC 残留文件，结论早已进 `docs/adr/` 与 `docs/research/`（007/009 等）。原 `.gitignore` 里对 `archive/poc/models/` 等的排除规则随目录一并失效，可留可清。删除前把 3 处 ADR 对 `archive/poc/` 文件路径的引用改为「结论见本 ADR 正文」，实测数字不动。
+
+## 代价
+
+| 代价 | 说明 | 缓解 |
+|---|---|---|
+| **core/ 分层引入一次全库 import 改动** | 9 个模块的 `from liveclip.X` → `from liveclip.core.X` | 一次性 grep 全改，测试回归兜底 |
+| **归档目录随时间膨胀** | `data/archive/` 只进不出 | `--purge` 是显式出口；真需要清时人工删整目录 |
+| **`.gitignore` 的 `data/*` 例外写法** | 若将来有其它 data 子目录要入库需再加例外 | 明示「红线例外只有 ledger」；新例外须再走 ADR |
+
+## 最可能错的地方
+
+- **core/ 越界**：把业务模块（如 `frames.py` 有抽帧业务语义）也塞进 core/ —— core/ 判据是「无业务编排的纯工具」，业务层保持拍平。
+- **归档时误动 `_packaged`**：`archive_session.py` 的中间态清单是白名单式硬编码（raw/_dense/_pending/_cover/unmatched），不扫目录、不碰 `_packaged`，避免「顺手归档交付物」。

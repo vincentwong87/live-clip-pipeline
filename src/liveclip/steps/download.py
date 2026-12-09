@@ -16,11 +16,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from liveclip.config import DownloadConfig
-from liveclip.errors import HardFailure
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
-from liveclip.workspace import Workspace
+from liveclip.core.config import DownloadConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 
 __all__ = ["URL_ENV", "run"]
 
@@ -48,8 +48,8 @@ def run(
     if not url:
         raise HardFailure(f"未提供回放 URL：请用 --url 或设置环境变量 {URL_ENV}")
 
+    from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
     from liveclip.download import DownloadError, fetch_hls, fetch_replay
-    from liveclip.ffmpeg import FfmpegError, run_ffmpeg
 
     dest = ws.raw / f"{replay_id}.mp4"
 

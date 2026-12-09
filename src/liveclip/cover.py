@@ -37,9 +37,9 @@ import subprocess
 from pathlib import Path
 
 from liveclip.copy import scan_risk
-from liveclip.ffmpeg import run_ffmpeg
+from liveclip.core.ffmpeg import run_ffmpeg
+from liveclip.core.probe import ProbeError, probe
 from liveclip.frames import measure_frame_quality, select_frames
-from liveclip.probe import ProbeError, probe
 
 __all__ = [
     "CoverError",

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from liveclip.meta import MediaMeta, media_meta_path, read_media_meta, write_media_meta
+from liveclip.core.meta import MediaMeta, media_meta_path, read_media_meta, write_media_meta
 
 
 def test_meta_path_is_same_name(tmp_path: Path) -> None:

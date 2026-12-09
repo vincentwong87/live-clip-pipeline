@@ -17,12 +17,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from liveclip.config import MatchConfig
-from liveclip.errors import HardFailure
+from liveclip.core.config import MatchConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 from liveclip.match import Confirmed
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
-from liveclip.workspace import Workspace
 
 __all__ = ["run"]
 
@@ -180,7 +180,7 @@ def _pick_frames(
     frames_dir = ws.frames_cache / replay_id
     frames_dir.mkdir(parents=True, exist_ok=True)
 
-    from liveclip.ffmpeg import FfmpegError, run_ffmpeg
+    from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
 
     out: list[Path] = []
     for order, quality in enumerate(picked, start=1):

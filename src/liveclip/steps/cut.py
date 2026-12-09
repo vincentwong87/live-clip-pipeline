@@ -20,12 +20,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from liveclip.config import CutConfig
-from liveclip.errors import HardFailure
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
+from liveclip.core.config import CutConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 from liveclip.segment import SegmentError, load_plan
-from liveclip.workspace import Workspace
 
 __all__ = ["run"]
 

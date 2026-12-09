@@ -31,10 +31,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from liveclip.config import ConfigError, PackageConfig, load_step_config
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.config import ConfigError, PackageConfig, load_step_config
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.workspace import Workspace
 from liveclip.package import TitleOverlay, extract_frames, package_many
-from liveclip.workspace import Workspace
 
 
 def build_parser() -> argparse.ArgumentParser:

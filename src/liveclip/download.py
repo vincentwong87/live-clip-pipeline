@@ -594,7 +594,7 @@ def fetch_hls(
     :param concurrency: 并发下载分片的线程数
     :raises DownloadError: 主清单失效 / 分片下载失败 / 合并失败 / 校验失败
     """
-    from liveclip.ffmpeg import FfmpegError, run_ffmpeg
+    from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")

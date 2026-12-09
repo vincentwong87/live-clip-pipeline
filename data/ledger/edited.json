@@ -1,0 +1,106 @@
+{
+  "20261207@1153.000": {
+    "edited_count": 1,
+    "last_edited_at": "2026-12-08",
+    "source_session": "20261207",
+    "clip_paths": [
+      "data/clips/20261207/_packaged/20261207@1153.000.mp4"
+    ],
+    "sku": "101-25C23"
+  },
+  "20261207@676.000": {
+    "selected_count": 1,
+    "edited_count": 1,
+    "last_selected_at": "2026-12-09",
+    "source_session": "20261207",
+    "last_edited_at": "2026-12-09",
+    "clip_paths": [
+      "data/clips/20261207/_packaged/20261207@676.000.mp4"
+    ],
+    "raw_clip_path": "/Users/vincent/WorkBuddy/spaces/2026_12_05_23-41-35/data/clips/20261207/_packaged/_raw/01_6b190c62677841628enTJcCFWW4345.mp4",
+    "sku": "101-ZLC26523"
+  },
+  "20261207@2795.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "20261207"
+  },
+  "20261207@3560.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "20261207"
+  },
+  "20261207@3029.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "20261207"
+  },
+  "20261207@1374.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "20261207"
+  },
+  "7716544547778398996@1161.000": {
+    "edited_count": 2,
+    "last_edited_at": "2026-12-09",
+    "source_session": "",
+    "clip_paths": [
+      "data/clips/7716544547778398996/_packaged/7716544547778398996@1161.000.mp4",
+      "data/clips/7716544547778398996/_packaged/7716544547778398996@1161.000.mp4"
+    ],
+    "raw_clip_path": "data/clips/7716544547778398996/_packaged/_raw/01_6b199344766135163bGhMSjC7f62.mp4",
+    "sku": ""
+  },
+  "7716544547778398996@499.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "7716544547778398996"
+  },
+  "7716544547778398996@1450.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "7716544547778398996"
+  },
+  "7716544547778398996@1004.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "7716544547778398996"
+  },
+  "7716544547778398996@3107.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "7716544547778398996"
+  },
+  "7716544547778398996@2105.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "7716544547778398996"
+  },
+  "7716544547778398996@2849.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "7716544547778398996"
+  },
+  "7716544547778398996@2598.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "7716544547778398996"
+  },
+  "7716544547778398996@3385.000": {
+    "selected_count": 1,
+    "edited_count": 0,
+    "last_selected_at": "2026-12-09",
+    "source_session": "7716544547778398996"
+  }
+}

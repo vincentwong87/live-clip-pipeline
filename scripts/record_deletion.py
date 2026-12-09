@@ -36,7 +36,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from liveclip.hashing import file_sha256
+from liveclip.core.hashing import file_sha256
 from liveclip.ledger import DeletionRecord, append_jsonl
 
 

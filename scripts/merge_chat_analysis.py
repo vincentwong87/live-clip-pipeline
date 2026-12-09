@@ -19,7 +19,7 @@ import json
 import sys
 from pathlib import Path
 
-from liveclip.workspace import Workspace
+from liveclip.core.workspace import Workspace
 
 
 def main(argv: list[str] | None = None) -> int:

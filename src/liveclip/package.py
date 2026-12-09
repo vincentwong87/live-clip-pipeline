@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from liveclip.meta import MediaMeta, write_media_meta
+from liveclip.core.meta import MediaMeta, write_media_meta
 
 __all__ = [
     "KaipaiError",
@@ -843,7 +843,7 @@ def _probe_duration(video: Path) -> float:
     探测失败返回 0.0（调用方记警告，不阻断）。
     """
     try:
-        from liveclip.probe import ProbeError, probe
+        from liveclip.core.probe import ProbeError, probe
 
         return probe(video).duration_seconds
     except (ProbeError, OSError, ImportError):

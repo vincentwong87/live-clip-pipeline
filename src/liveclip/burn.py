@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from liveclip.ffmpeg import FfmpegError, run_ffmpeg
+from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
 
 __all__ = [
     "BurnError",
@@ -208,7 +208,7 @@ def verify_burn(
 
     :raises BurnError: 探测失败
     """
-    from liveclip.probe import ProbeError, probe
+    from liveclip.core.probe import ProbeError, probe
 
     try:
         before = probe(raw)

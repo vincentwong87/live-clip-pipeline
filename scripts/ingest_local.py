@@ -23,7 +23,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 
 __all__ = ["main"]
 

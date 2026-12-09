@@ -440,7 +440,7 @@ def test_apply_title_overlay_produces_playable_file(make_video, tmp_path: Path) 
     apply_title_overlay(source, dest, "四经绞罗", "黑色上衣橙边")
 
     assert dest.exists()
-    from liveclip.probe import probe
+    from liveclip.core.probe import probe
 
     info = probe(dest)
     assert info.duration_seconds == pytest.approx(2.0, abs=0.5)
@@ -454,7 +454,7 @@ def test_apply_title_overlay_keeps_audio(make_video, tmp_path: Path) -> None:
 
     apply_title_overlay(source, dest, "标题")
 
-    from liveclip.probe import probe
+    from liveclip.core.probe import probe
 
     assert probe(dest).has_audio
 

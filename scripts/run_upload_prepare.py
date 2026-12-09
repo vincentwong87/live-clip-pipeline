@@ -37,13 +37,13 @@ from pathlib import Path
 from typing import Any
 
 from liveclip.burn import BurnError, burn_cover
-from liveclip.config import ConfigError, UploadConfig, load_step_config
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.hashing import file_sha256
+from liveclip.core.config import ConfigError, UploadConfig, load_step_config
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.hashing import file_sha256
+from liveclip.core.meta import MediaMeta, read_media_meta
+from liveclip.core.workspace import Workspace
 from liveclip.ledger import read_jsonl
-from liveclip.meta import MediaMeta, read_media_meta
 from liveclip.upload import UploadLedger, assign_schedule_slots, plan_upload_batch
-from liveclip.workspace import Workspace
 
 
 @dataclass(slots=True)

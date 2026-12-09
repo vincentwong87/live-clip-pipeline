@@ -24,8 +24,8 @@ import json
 import sys
 from pathlib import Path
 
-from liveclip.ffmpeg import ffmpeg_version
-from liveclip.probe import ProbeError, probe
+from liveclip.core.ffmpeg import ffmpeg_version
+from liveclip.core.probe import ProbeError, probe
 
 
 def build_parser() -> argparse.ArgumentParser:

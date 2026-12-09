@@ -29,8 +29,9 @@ import argparse
 import sys
 from pathlib import Path
 
-from liveclip.config import ConfigError, PreselectConfig, load_step_config
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.config import ConfigError, PreselectConfig, load_step_config
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.workspace import Workspace
 from liveclip.gap import GapDetectionError, measure_motion
 from liveclip.preselect import (
     PreselectReport,
@@ -40,7 +41,6 @@ from liveclip.preselect import (
     load_ledger,
     preselect,
 )
-from liveclip.workspace import Workspace
 
 
 def build_parser() -> argparse.ArgumentParser:

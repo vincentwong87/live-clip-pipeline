@@ -31,6 +31,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.workspace import Workspace
 from liveclip.cover import (
     CoverError,
     build_cover_prompt,
@@ -38,8 +40,6 @@ from liveclip.cover import (
     generate_cover,
     pick_frame,
 )
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.workspace import Workspace
 
 
 def build_parser() -> argparse.ArgumentParser:
