@@ -234,7 +234,11 @@ class DeletionRecord:
     同一条成片被删多次（删了又发又删）是合法历史，每次都记。
 
     :param style_code: 款号。**允许为空**（款号未补时）
-    :param clip_sha256: 被删成片的 hash —— 与上传账本对账的键
+    :param clip_sha256: 被删**成片**的 hash（待发布文件）
+    :param source_sha256: 被删内容对应的**开拍原片** hash。
+        ⚠️ **上传幂等键用的是它**（ADR-015 决策 5：键 = ``(source_sha256, account)``）
+        ⇒ 烧帧后成片 hash 与原片 hash 不同，**只记成片 hash 会让删除回填
+        解除不了上传拦截**。两个都记，上传侧两个都收。
     :param account: 账号（**V1 只跑大账号**，字段已预留）
     :param deleted_at: 删除时间（ISO 8601）
     :param reason: 删除原因（人给，AI 不自定）
@@ -245,18 +249,25 @@ class DeletionRecord:
     clip_sha256: str
     account: str
     deleted_at: str
+    source_sha256: str = ""
     reason: str = ""
     platform_video_id: str = ""
 
     @property
     def key(self) -> tuple[str, str]:
-        """对账键：``(clip_sha256, account)`` —— 与上传账本同口径。"""
-        return (self.clip_sha256, self.account)
+        """对账键：``(原片 hash, 账号)`` —— 与上传账本同口径。
+
+        ⚠️ **优先用原片 hash** —— 上传幂等键就是它。
+        没有原片 hash 时退回成片 hash（早期记录）。
+        """
+        digest = self.source_sha256 or self.clip_sha256
+        return (digest, self.account)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "style_code": self.style_code,
             "clip_sha256": self.clip_sha256,
+            "source_sha256": self.source_sha256,
             "account": self.account,
             "deleted_at": self.deleted_at,
             "reason": self.reason,
@@ -270,6 +281,7 @@ class DeletionRecord:
             clip_sha256=str(row.get("clip_sha256", "")),
             account=str(row.get("account", "")),
             deleted_at=str(row.get("deleted_at", "")),
+            source_sha256=str(row.get("source_sha256", "")),
             reason=str(row.get("reason", "")),
             platform_video_id=str(row.get("platform_video_id", "")),
         )

@@ -5,13 +5,17 @@
 
 三个不可让步的性质：
 
-1. **幂等键 = 成片文件 hash + 账号**。已上传过 → **强提醒 + 用户选择**
-   （**D-2**，2026-12-09 改）：不再抛异常硬拒绝，而是返回可判定的结果 +
-   提醒文案，由调用方决定。**默认行为仍是不上传** —— 只是从「抛异常」
-   变成「停下等人决策」。
+1. **幂等键 = 开拍原片 hash + 账号**（ADR-015 决策 5）。已上传过 →
+   **强提醒 + 用户选择**（**D-2**，2026-12-09 改）：不再抛异常硬拒绝，
+   而是返回可判定的结果 + 提醒文案，由调用方决定。**默认行为仍是不上传** ——
+   只是从「抛异常」变成「停下等人决策」。
 2. **逐条记录**：哪条、什么时间、结果、平台返回的视频 ID。
    只记批次成败是不够的（spec §3.6：部分成功是最危险的状态）。
 3. **失败即停剩余条目**：由人决定是否续传，不自动跳过失败条继续发。
+
+⚠️ **款号不是幂等键的一部分** —— 款号是元数据。同一文件挂错款号不该被判成两条
+（ADR-015 决策 5）。待发布文件的 hash 记在 ``published_sha256``，**只记不判**
+（封面会迭代，用产物 hash 判重会导致重复发布）。
 """
 
 from __future__ import annotations
@@ -40,6 +44,12 @@ class UploadStatus(StrEnum):
     PENDING = "pending"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    #: **已点发布，回读未确认**（ADR-015 决策 6）。
+    #:
+    #: ⚠️ **必须参与重复拦截** —— 回读失败若记 ``FAILED``/``PENDING``，
+    #: 重跑会**重发已发出的视频**（spec §3.6「部分成功是最危险的状态」）。
+    #: 提醒文案与 ``SUCCEEDED`` 不同：**可能已发布，先去后台确认，不要直接重发**。
+    SUBMITTED_UNVERIFIED = "submitted_unverified"
 
 
 class UploadBlocked(RuntimeError):
@@ -56,8 +66,8 @@ class UploadBlocked(RuntimeError):
 class UploadWarning:
     """一条**强提醒**（不阻断整个批次，但要人决策）。
 
-    :param style_code: 款号
-    :param clip_sha256: 成片 hash
+    :param style_code: 款号（**仅供人看**，不参与判重）
+    :param source_sha256: 开拍原片 hash —— 幂等键的一半
     :param account: 账号
     :param message: 提醒文案（**含要人做的选择**）
     :param existing: 触发提醒的旧记录（已上传过的那条），无则 None
@@ -68,7 +78,7 @@ class UploadWarning:
     """
 
     style_code: str
-    clip_sha256: str
+    source_sha256: str
     account: str
     message: str
     existing: UploadRecord | None = None
@@ -77,12 +87,15 @@ class UploadWarning:
     def to_dict(self) -> dict[str, object]:
         return {
             "style_code": self.style_code,
-            "clip_sha256": self.clip_sha256,
+            "source_sha256": self.source_sha256,
             "account": self.account,
             "message": self.message,
             "requires_confirmation": self.requires_confirmation,
             "existing_video_id": (
                 self.existing.platform_video_id if self.existing else ""
+            ),
+            "existing_status": (
+                self.existing.status.value if self.existing else ""
             ),
         }
 
@@ -91,35 +104,46 @@ class UploadWarning:
 class UploadRecord:
     """一条上传记录。
 
-    :param style_code: 款号
-    :param clip_sha256: 成片 hash —— 幂等键的一半
+    :param style_code: 款号。**普通字段，不是幂等键的一部分**
+        （ADR-015 决策 5：同一文件挂错款号不该被判成两条）
+    :param source_sha256: **开拍原片** hash —— 幂等键的一半。
+
+        ⚠️ **不是待发布文件的 hash** —— 封面会持续迭代，用产物 hash 判重
+        会导致「换一次封面 ⇒ 判没发过 ⇒ 重复发布」（不可逆）。
+        产物 hash 记在 ``published_sha256``，只作追溯，不参与判重。
     :param account: 账号 —— 幂等键的另一半
     :param status: 结果状态
     :param platform_video_id: 平台返回的视频 ID，成功时应有值
+    :param published_sha256: 待发布文件 hash（只记不判）
     :param message: 描述
     :param updated_at: 时间戳（ISO 8601）
     """
 
     style_code: str
-    clip_sha256: str
+    source_sha256: str
     account: str
     status: UploadStatus
     platform_video_id: str = ""
+    published_sha256: str = ""
     message: str = ""
     updated_at: str = ""
 
     @property
     def key(self) -> tuple[str, str]:
-        """幂等键：(款号, hash+账号)。"""
-        return (self.style_code, f"{self.clip_sha256}:{self.account}")
+        """幂等键：``(source_sha256, account)``（ADR-015 决策 5）。
+
+        ⚠️ **款号不在键里** —— 款号是元数据。
+        """
+        return (self.source_sha256, self.account)
 
     def to_dict(self) -> dict[str, object]:
         return {
             "style_code": self.style_code,
-            "clip_sha256": self.clip_sha256,
+            "source_sha256": self.source_sha256,
             "account": self.account,
             "status": self.status.value,
             "platform_video_id": self.platform_video_id,
+            "published_sha256": self.published_sha256,
             "message": self.message,
             "updated_at": self.updated_at,
         }
@@ -128,10 +152,11 @@ class UploadRecord:
     def from_dict(cls, payload: dict[str, Any]) -> UploadRecord:
         return cls(
             style_code=str(payload["style_code"]),
-            clip_sha256=str(payload["clip_sha256"]),
+            source_sha256=str(payload["source_sha256"]),
             account=str(payload["account"]),
             status=UploadStatus(str(payload["status"])),
             platform_video_id=str(payload.get("platform_video_id", "")),
+            published_sha256=str(payload.get("published_sha256", "")),
             message=str(payload.get("message", "")),
             updated_at=str(payload.get("updated_at", "")),
         )
@@ -146,8 +171,12 @@ class UploadLedger:
 
     records: tuple[UploadRecord, ...] = field(default_factory=tuple)
 
-    def find(self, style_code: str, clip_sha256: str, account: str) -> UploadRecord | None:
-        key = (style_code, f"{clip_sha256}:{account}")
+    def find(self, source_sha256: str, account: str) -> UploadRecord | None:
+        """按幂等键找记录：``(source_sha256, account)``。
+
+        ⚠️ **款号不参与查找**（ADR-015 决策 5）。
+        """
+        key = (source_sha256, account)
         for r in self.records:
             if r.key == key:
                 return r
@@ -155,29 +184,32 @@ class UploadLedger:
 
     def already_uploaded(
         self,
-        style_code: str,
-        clip_sha256: str,
+        source_sha256: str,
         account: str,
         *,
         deleted_hashes: frozenset[str] = frozenset(),
     ) -> bool:
         """是否已成功上传过（幂等检查）。
 
-        ⚠️ **「发过但已删」≠「发过」**（**D-3**）—— 若该成片 hash 在平台侧
+        ⚠️ **「发过但已删」≠「发过」**（**D-3**）—— 若该原片 hash 在平台侧
         删除账本里（``ledger/deleted.jsonl``），**不算已上传过**：
         用户在后台删了就是想重发，硬拦会卡死（spec §2.7 D-3 / §3.5）。
 
-        :param deleted_hashes: 平台侧已删除的成片 hash 集合
+        ⚠️ **``SUBMITTED_UNVERIFIED`` 也算「已上传过」**（ADR-015 决策 6）——
+        回读未确认 ≠ 没发过。它由 :meth:`upload_warning` 单独给文案。
+
+        :param deleted_hashes: 平台侧已删除的原片 hash 集合
         """
-        if clip_sha256 and clip_sha256 in deleted_hashes:
+        if source_sha256 and source_sha256 in deleted_hashes:
             return False
-        record = self.find(style_code, clip_sha256, account)
-        return record is not None and record.status is UploadStatus.SUCCEEDED
+        record = self.find(source_sha256, account)
+        if record is None:
+            return False
+        return record.status in (UploadStatus.SUCCEEDED, UploadStatus.SUBMITTED_UNVERIFIED)
 
     def upload_warning(
         self,
-        style_code: str,
-        clip_sha256: str,
+        source_sha256: str,
         account: str,
         *,
         deleted_hashes: frozenset[str] = frozenset(),
@@ -188,26 +220,45 @@ class UploadLedger:
         不硬拒绝」。账本只记「我们发过」，**不知道平台侧是否已手工删除**
         （删除回填落地后这个不确定性才收窄，见 D-3）。
 
+        ⚠️ **两类状态文案不同**（ADR-015 决策 6）：
+
+        | 状态 | 文案要点 |
+        |---|---|
+        | ``SUCCEEDED`` | 已上传过（有平台视频 ID） |
+        | ``SUBMITTED_UNVERIFIED`` | **可能已发布，先去后台确认，不要直接重发** |
+
         :return: ``None`` = 没上传过，可正常上传；
             否则返回带提醒文案的 :class:`UploadWarning`（**默认仍不上传**）。
         """
         if not self.already_uploaded(
-            style_code, clip_sha256, account, deleted_hashes=deleted_hashes
+            source_sha256, account, deleted_hashes=deleted_hashes
         ):
             return None
 
-        record = self.find(style_code, clip_sha256, account)
+        record = self.find(source_sha256, account)
         video_id = record.platform_video_id if record else ""
-        return UploadWarning(
-            style_code=style_code,
-            clip_sha256=clip_sha256,
-            account=account,
-            message=(
-                f"款 {style_code} (hash {clip_sha256[:12]}…, 账号 {account}) "
+
+        if record is not None and record.status is UploadStatus.SUBMITTED_UNVERIFIED:
+            message = (
+                f"原片 hash {source_sha256[:12]}…（账号 {account}）"
+                "**可能已发布**（已点发布但回读未确认）。"
+                "⚠️ **先去后台确认，不要直接重发** —— "
+                "确认平台侧没有这条再决定重发；确认不了就停下等人。"
+                "**默认不上传**。"
+            )
+        else:
+            message = (
+                f"原片 hash {source_sha256[:12]}…（账号 {account}）"
                 f"已上传过{f'（平台视频 ID {video_id}）' if video_id else ''}。"
                 "⚠️ 请选择：「仍然上传」/「跳过」/「先在平台后台确认是否已删」。"
                 "**默认不上传**。"
-            ),
+            )
+
+        return UploadWarning(
+            style_code=record.style_code if record else "",
+            source_sha256=source_sha256,
+            account=account,
+            message=message,
             existing=record,
             requires_confirmation=True,
         )
@@ -220,6 +271,17 @@ class UploadLedger:
 
     def pending(self) -> tuple[UploadRecord, ...]:
         return tuple(r for r in self.records if r.status is UploadStatus.PENDING)
+
+    def submitted_unverified(self) -> tuple[UploadRecord, ...]:
+        """**已点发布、回读未确认**的条目（ADR-015 决策 6）。
+
+        ⚠️ 这一类**最危险** —— 它可能是「已发布但没读到」，也可能是「真的没发成」。
+        两种情况的补救方式相反（前者要先去后台查，后者才能重发），
+        所以**不能自动重试**，只能停下等人确认。
+        """
+        return tuple(
+            r for r in self.records if r.status is UploadStatus.SUBMITTED_UNVERIFIED
+        )
 
     def with_record(self, record: UploadRecord) -> UploadLedger:
         """返回追加了一条记录的新账本（同键则替换）。"""
@@ -298,50 +360,53 @@ def plan_upload_batch(
     """规划本批要上传的条目。
 
     :param ledger: 当前账本
-    :param items: ``(款号, 成片 hash)`` 列表
+    :param items: ``(款号, 开拍原片 hash)`` 列表
     :param account: 目标账号
     :param allow_reupload: **用户明确选择重发**的显式开关。
         True ⇒ 已上传过的条目直接进 ``uploadable``（**跳过强提醒**）。
         **默认 False —— 默认行为仍是不上传**（spec §3.5「已上传过 → 强提醒 +
         用户选择」，P-7）。
-    :param deleted_hashes: 平台侧已删除的成片 hash 集合（**D-3**）——
+    :param deleted_hashes: 平台侧已删除的原片 hash 集合（**D-3**）——
         「发过但已删」**不算已上传过**，不触发强提醒。
     :return: :class:`UploadBatchPlan`（uploadable / warned / blocked 三态分开）
 
     ⚠️ **warned 不阻断、也不跳过** —— 批次应当停下等人决策，
     但它**不是**违规（不像 ``blocked``）。
+
+    ⚠️ **批次内查重按原片 hash，不按款号**（ADR-015 决策 5：款号是元数据，
+    不是键）。同一原片在一批里出现两次才是真重复。
     """
     uploadable: list[tuple[str, str]] = []
     warned: list[UploadWarning] = []
     blocked: list[UploadRecord] = []
     seen: set[str] = set()
 
-    for style_code, clip_sha256 in items:
-        if style_code in seen:
+    for style_code, source_sha256 in items:
+        if source_sha256 in seen:
             blocked.append(
                 UploadRecord(
                     style_code=style_code,
-                    clip_sha256=clip_sha256,
+                    source_sha256=source_sha256,
                     account=account,
                     status=UploadStatus.FAILED,
-                    message="同一批次内款号重复",
+                    message="同一批次内原片重复",
                 )
             )
             continue
-        seen.add(style_code)
+        seen.add(source_sha256)
 
         warning = ledger.upload_warning(
-            style_code, clip_sha256, account, deleted_hashes=deleted_hashes
+            source_sha256, account, deleted_hashes=deleted_hashes
         )
         if warning is not None:
             if allow_reupload:
                 # 用户明确选择重发 —— 跳过提醒，直接进可上传列表
-                uploadable.append((style_code, clip_sha256))
+                uploadable.append((style_code, source_sha256))
             else:
                 warned.append(warning)
             continue
 
-        uploadable.append((style_code, clip_sha256))
+        uploadable.append((style_code, source_sha256))
 
     return UploadBatchPlan(
         uploadable=tuple(uploadable),
@@ -359,11 +424,11 @@ def build_records(
     :param results: ``(款号, hash, 是否成功, 平台视频 ID, 描述)`` 五元组
     """
     records: list[UploadRecord] = []
-    for style_code, clip_sha256, ok, video_id, message in results:
+    for style_code, source_sha256, ok, video_id, message in results:
         records.append(
             UploadRecord(
                 style_code=style_code,
-                clip_sha256=clip_sha256,
+                source_sha256=source_sha256,
                 account=account,
                 status=UploadStatus.SUCCEEDED if ok else UploadStatus.FAILED,
                 platform_video_id=video_id,

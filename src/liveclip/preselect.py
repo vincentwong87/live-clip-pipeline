@@ -1088,9 +1088,13 @@ def _load_deletions(
     from liveclip.ledger import read_jsonl
 
     for row in read_jsonl(path):
-        digest = str(row.get("clip_sha256", "") or "")
-        if digest:
-            hashes.add(digest)
+        # ⚠️ **两个 hash 都收** —— 删除账可能记的是**成片** hash，
+        # 而上传幂等键用的是**原片** hash（ADR-015 决策 5）。
+        # 烧帧后两者不同 ⇒ 只认一个会让「发过但已删」解除不了拦截。
+        for field_name in ("source_sha256", "clip_sha256"):
+            digest = str(row.get(field_name, "") or "")
+            if digest:
+                hashes.add(digest)
         sku = str(row.get("style_code", "") or "")
         if sku:
             sku_counts[sku] = sku_counts.get(sku, 0) + 1

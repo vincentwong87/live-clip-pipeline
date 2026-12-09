@@ -23,6 +23,7 @@ from liveclip.package import TitleOverlay
 
 __all__ = [
     "ConfigError",
+    "CopyConfig",
     "CutConfig",
     "DownloadConfig",
     "GalleryConfig",
@@ -33,6 +34,7 @@ __all__ = [
     "PreselectConfig",
     "ScanConfig",
     "SegmentConfig",
+    "UploadConfig",
     "load_config",
     "load_step_config",
 ]
@@ -179,6 +181,51 @@ class PackageConfig:
     wait_timeout: float = 600.0
     dry_run: bool = True
     overlay: TitleOverlay = field(default_factory=TitleOverlay)
+
+
+@dataclass(frozen=True, slots=True)
+class CopyConfig:
+    """环节 2.6：文案生成（ADR-016）。
+
+    :param language: 语言判定。``auto`` = 走判定链（smartedit lang →
+        analysis._source → 转写文本 → 本项）；**显式值**则直接用。
+        ⚠️ **没有兜底语言** —— 四级全落空即停该款（ADR-016 决策 3b）
+    :param title_max_chars: 标题字符上限。**待 T20 实测平台上限后校准**
+    :param hashtag_min: 话题标签数量下限
+    :param hashtag_max: 话题标签数量上限
+    :param hashtag_extra_languages: 额外语言的话题标签。**默认空** ——
+        如需英文 tag 提高搜索覆盖，届时填，不默认开
+    :param model: 模型 ID。复用既有 MiniMax 客户端，**不新增依赖**
+    :param max_retry: 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
+    """
+
+    language: str = "auto"
+    title_max_chars: int = 40
+    hashtag_min: int = 2
+    hashtag_max: int = 5
+    hashtag_extra_languages: tuple[str, ...] = ()
+    model: str = "MiniMax-M4"
+    max_retry: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class UploadConfig:
+    """环节 5：上传准备（ADR-015）。
+
+    :param account: 目标账号（**幂等键的一半**）
+    :param cover_seconds: 封面卡时长（秒）。**替换**原片前 N 秒，
+        不是追加（ADR-014）
+    :param cover_image_suffix: 封面图文件名后缀约定
+    :param allow_reupload: **用户明确选择重发**的显式开关。
+        默认 False —— 默认行为仍是不上传（spec §3.5）
+    :param duration_tolerance: 时长校验容差（秒）
+    """
+
+    account: str = ""
+    cover_seconds: float = 0.5
+    cover_image_suffix: str = ".cover.jpg"
+    allow_reupload: bool = False
+    duration_tolerance: float = 0.01
 
 
 @dataclass(frozen=True, slots=True)

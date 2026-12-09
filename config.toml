@@ -108,6 +108,36 @@ weight_dur = 0.2
 # 降权不排除（排除是 R5 的活）；配合台账的 selected_count 生效
 weight_repeat = 0.3
 
+[steps.copy]
+# 环节 2.6 文案生成（ADR-016）。**0 豆级** —— 只调 MiniMax 文本
+# 判定链四级：smartedit lang → analysis._source 转写标记 → **转写文本本身**
+#            （summary 含中文 ⇒ zh，否则 en）→ 本项显式值
+# ⚠️ **没有兜底语言** —— 四级全落空即停该款并报「VO 语言无法确定」（ADR-016 决策 3b）
+language = "auto"
+# 标题字符上限。⚠️ **待 T20 实测平台上限后校准**
+title_max_chars = 40
+hashtag_min = 2
+hashtag_max = 5
+# 额外语言的话题标签。**默认空** —— 如需英文 tag 提高搜索覆盖，届时填
+hashtag_extra_languages = []
+# 复用既有 MiniMax 客户端，**不新增依赖**（ADR-016 决策 3）
+model = "MiniMax-M4"
+# 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
+max_retry = 1
+
+[steps.upload]
+# 环节 5 上传准备（ADR-015）。**纯本地，零浏览器**
+# 目标账号。**幂等键的一半** —— 判重键 = (source_sha256, account)
+account = ""
+# 封面卡时长（秒）。**替换**原片前 N 秒，不是追加（ADR-014）
+cover_seconds = 0.5
+# 封面图文件名约定：`_packaged/<key><suffix>`
+cover_image_suffix = ".cover.jpg"
+# **用户明确选择重发**的显式开关。默认关 = 默认行为仍是不上传（spec §3.5）
+allow_reupload = false
+# 时长校验容差（秒）—— 烧帧产物与原片时长差超过此值即判失败
+duration_tolerance = 0.01
+
 [steps.package]
 # 环节 3 包装（ADR-012）。**8 豆/条，提交即扣、不可退**
 enable_quick_cut = 1

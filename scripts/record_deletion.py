@@ -57,7 +57,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--clip-sha256",
         default=None,
-        help="直接给 hash（不给 --clip 时用这个）",
+        help="直接给**成片** hash（不给 --clip 时用这个）",
+    )
+    parser.add_argument(
+        "--source-clip",
+        type=Path,
+        default=None,
+        help="**开拍原片**路径（据此算 source_sha256）—— "
+        "上传幂等键用的是它（ADR-015 决策 5），烧帧后与成片 hash 不同",
     )
     parser.add_argument("--style-code", default="", help="款号（可为空）")
     parser.add_argument("--account", default="", help="账号（V1 只跑大账号）")
@@ -88,11 +95,23 @@ def main(argv: list[str] | None = None) -> int:
         print("[error] 必须提供 --clip 或 --clip-sha256", file=sys.stderr)
         return 2
 
+    source_digest = ""
+    if args.source_clip:
+        if not args.source_clip.exists():
+            print(f"[error] 开拍原片不存在: {args.source_clip}", file=sys.stderr)
+            return 2
+        try:
+            source_digest = file_sha256(args.source_clip)
+        except OSError as exc:
+            print(f"[error] 计算原片 hash 失败: {exc}", file=sys.stderr)
+            return 2
+
     record = DeletionRecord(
         style_code=args.style_code,
         clip_sha256=digest,
         account=args.account,
         deleted_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        source_sha256=source_digest,
         reason=args.reason,
         platform_video_id=args.platform_video_id,
     )
@@ -104,6 +123,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(f"[ok] 已记录平台侧删除：款 {args.style_code or '(空)'}  hash={digest[:12]}…")
+    if source_digest:
+        print(f"     原片 hash: {source_digest[:12]}…（上传幂等键用这个）")
+    if source_digest:
+        print(f"     原片 hash: {source_digest[:12]}…（上传幂等键用这个）")
     if args.reason:
         print(f"     原因: {args.reason}")
     print(f"     已追加到 {args.ledger}（append-only）")

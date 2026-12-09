@@ -575,6 +575,9 @@ def package_clip(
     title: str,
     subtitle: str = "",
     sku: str = "",
+    platform_title: str = "",
+    description: str = "",
+    hashtags: Sequence[str] = (),
     apply_overlay: bool = False,
     overlay: TitleOverlay | None = None,
     enable_quick_cut: int = 1,
@@ -591,10 +594,15 @@ def package_clip(
     :param clip: 原切片
     :param out_dir: 成片输出目录
     :param ledger_key: 台账 key（``场次ID + 款起始时间戳``，V1 退化方案）
-    :param title: 主标题（术语表正词）
-    :param subtitle: 副标题
+    :param title: **画面标题**（烧进视频的，术语表正词）
+    :param subtitle: 画面副标题
     :param sku: 款号。写进台账的 ``sku`` 字段 ——
         **R5 跨场去重靠它**（ADR-013 决策 2.5：人工补的款号让 R5 真能用）
+    :param platform_title: **平台标题**（写进元数据的 ``title`` 字段）。
+        ⚠️ **与 ``title``（画面标题）是两回事**（spec §3.3）——
+        画面标题是模板与 ASR 的产物，平台标题来自环节 2.6 的文案。
+        **不给就留空**（不拿画面标题冒充平台标题）
+    :param hashtags: **平台话题标签**（环节 2.6 产出）。与画面字幕无关
     :param apply_overlay: 是否做本地标题覆盖。**默认 False —— 不动画面。**
 
         ⚠️ **用户 2026-12-08 定：「不要对画面处理」**（无论是加标题还是别的）。
@@ -674,14 +682,17 @@ def package_clip(
         shutil.copyfile(raw, final)
 
     # ── ③.5 写同名元数据（环节 4 的机械校验输入）────────────────────────
-    # ⚠️ **文案留空**（title / description / hashtags）—— 本轮**没有文案来源**
-    # （Q20 未决，文案是下一轮上传的前置）。不编造。
-    # ⚠️ **款号取台账 sku** —— 为空就写空串（匹配未落地是已知状态）。
+    # ⚠️ **文案取自环节 2.6**（ADR-016 决策 2）：``segments/<id>/copy.json``
+    # 按款号 / 款式序号索引。**取不到 ⇒ 留空 + 警告，不编造**
+    # （spec §3.3 环节 4：文案为空是警告不是硬失败）。
     meta_path = write_meta_sidecar(
         final,
         clip,
         sku=sku,
         replay_id=_replay_id_from_key(ledger_key),
+        title=platform_title,
+        description=description,
+        hashtags=hashtags,
         template_version=compute_template_version(
             enable_quick_cut=enable_quick_cut,
             lang=lang,
@@ -698,6 +709,11 @@ def package_clip(
                 "edited_count": 1,
                 "last_edited_at": _today(),
                 "clip_paths": [str(final)],
+                # ⚠️ **开拍原片路径**（ADR-015 决策 5）。
+                # 上传幂等身份 = 原片 hash ⇒ 必须能从台账 key 找回原片。
+                # `_raw/` 里的文件名是开拍 artifact ID，**与台账 key 无关**，
+                # 所以映射关系必须**在包装时就记下来**，不能靠事后猜。
+                "raw_clip_path": str(raw),
                 "source_session": _session_of(clip),
                 "sku": sku,
             },
@@ -875,6 +891,37 @@ def write_meta_sidecar(
     return write_media_meta(clip_path, meta)
 
 
+def load_copy_for_style(
+    copy_index: dict[str, Any],
+    *,
+    sku: str = "",
+    style_index: int = 0,
+) -> tuple[str, str, tuple[str, ...]]:
+    """从文案索引里取一条文案 → ``(title, description, hashtags)``。
+
+    **取不到就返回空值**（ADR-016 决策 2：「取不到 ⇒ title 留空 + 警告，
+    **不编造**」）。调用方拿到空 title 即知该款没有文案。
+
+    ⚠️ 查两个键：**款号**优先（更可靠 —— 款号是人工确认过的），
+    款式序号兜底（款号未落地时）。
+
+    :param copy_index: :func:`liveclip.copy.load_copy_index` 的返回值
+    """
+    item = None
+    if sku:
+        item = copy_index.get(sku)
+    if item is None and style_index:
+        item = copy_index.get(str(style_index))
+    if item is None:
+        return "", "", ()
+
+    return (
+        str(getattr(item, "title", "") or ""),
+        str(getattr(item, "description", "") or ""),
+        tuple(str(t) for t in getattr(item, "hashtags", ()) or ()),
+    )
+
+
 def package_many(
     items: Sequence[dict[str, Any]],
     out_dir: Path,
@@ -900,13 +947,35 @@ def package_many(
     results: list[PackageResult] = []
     for item in items:
         try:
+            sku = str(item.get("style_code", "") or "")
+            # ── 取文案（环节 2.6，ADR-016 决策 2）────────────────────────
+            # 取不到 ⇒ 留空（**不编造**）—— 由环节 4 记警告。
+            platform_title = str(item.get("platform_title", "") or "")
+            description = str(item.get("description", "") or "")
+            hashtags = tuple(str(h) for h in (item.get("hashtags", []) or []))
+            copy_index = item.get("copy_index")
+            if isinstance(copy_index, dict) and copy_index:
+                # ⚠️ **平台标题 ≠ 画面标题**（spec §3.3）：``title`` 是**烧进画面**的
+                # 标题（模板与 ASR 的产物），平台标题字段来自环节 2.6 的文案。
+                copy_title, copy_desc, copy_tags = load_copy_for_style(
+                    copy_index,
+                    sku=sku,
+                    style_index=int(item.get("style_index", 0) or 0),
+                )
+                platform_title = platform_title or copy_title
+                description = description or copy_desc
+                hashtags = hashtags or copy_tags
+
             result = package_clip(
                 Path(str(item["clip"])),
                 out_dir,
                 ledger_key=str(item["ledger_key"]),
                 title=str(item.get("title", "")),
                 subtitle=str(item.get("subtitle", "")),
-                sku=str(item.get("style_code", "") or ""),
+                sku=sku,
+                platform_title=platform_title,
+                description=description,
+                hashtags=hashtags,
                 apply_overlay=bool(item.get("apply_overlay", False)),
                 overlay=overlay,
                 enable_quick_cut=enable_quick_cut,
@@ -968,6 +1037,10 @@ def _make_ledger_writer(ledger_path: Path) -> Any:
             "last_edited_at": record.get("last_edited_at", ""),
             "source_session": record.get("source_session", ""),
             "clip_paths": clip_paths,
+            # ⚠️ **raw_clip_path**（ADR-015 决策 5）：开拍原片路径。
+            # 上传幂等身份 = 原片 hash ⇒ 必须能从台账 key 找回原片。
+            # 已有值不覆盖（首次包装记的就是对的）。
+            "raw_clip_path": record.get("raw_clip_path") or existing.get("raw_clip_path", ""),
             # ⚠️ **sku**（ADR-013 决策 2.5）：台账 key 是「场次ID + 款起始时间戳」，
             # 跨场同款去不掉 —— 人工补上的款号记在这里，**靠它比对识别重复款**。
             # 已有值不覆盖（人工补的优先）。

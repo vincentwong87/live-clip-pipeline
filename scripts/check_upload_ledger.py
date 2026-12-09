@@ -13,7 +13,7 @@
 
 `--batch` 文件格式::
 
-    {"account": "my_account", "items": [["A001", "<sha256>"], ["A002", "<sha256>"]]}
+    {"account": "my_account", "items": [["A001", "<source_sha256>"], ["A002", "<source_sha256>"]]}
 
 退出码：
 - 0 = 无阻断项、无待决策项
@@ -68,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"账本条目: {len(ledger.records)}")
     print(f"  已成功: {len(ledger.succeeded())}")
+    print(f"  已提交未验证: {len(ledger.submitted_unverified())}")
     print(f"  已失败: {len(ledger.failed())}")
     print(f"  待处理: {len(ledger.pending())}")
 
@@ -75,7 +76,12 @@ def main(argv: list[str] | None = None) -> int:
         print("\n已发出的条目（spec §3.6：部分成功时必须能准确回答「哪几条已发出」）:")
         for record in ledger.succeeded():
             vid = record.platform_video_id or "(无平台视频 ID)"
-            print(f"  {record.style_code}  hash={record.clip_sha256[:12]}…  video_id={vid}")
+            print(f"  {record.style_code}  hash={record.source_sha256[:12]}…  video_id={vid}")
+
+    if ledger.submitted_unverified():
+        print("\n⚠️ **可能已发布，回读未确认**（先去后台确认，不要直接重发）:")
+        for record in ledger.submitted_unverified():
+            print(f"  {record.style_code}  hash={record.source_sha256[:12]}…  {record.message}")
 
     if args.batch is None:
         return 0
@@ -95,6 +101,8 @@ def main(argv: list[str] | None = None) -> int:
         for row in read_jsonl(args.deleted)
         if row.get("clip_sha256")
     ) if args.deleted else frozenset()
+    # ⚠️ 删除账本记的是**成片** hash，幂等键用的是**原片** hash ——
+    # 本期两者同源（烧帧前产物 = 原片拷贝），但语义不同，改名时保留原字段名。
 
     plan = plan_upload_batch(
         ledger,
