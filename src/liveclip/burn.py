@@ -107,7 +107,12 @@ def build_cover_burn_args(
         (
             f"[1:v]scale={width}:{height}:flags=lanczos,fps={fps},format=yuv420p[cv];"
             f"[cv]trim=duration={seconds},setpts=PTS-STARTPTS[cover];"
-            f"[0:v]trim=start={seconds},setpts=PTS-STARTPTS[rest];"
+            # ⚠️ **原片也必须 scale** —— concat 要求两侧尺寸一致。
+            # 实测 smartedit 成片是 1080×**2160**（不是 1920），
+            # 不 scale 会报 `Input link in0:v0 parameters (size 1080x2160)
+            # do not match the corresponding output link (1080x1920)`。
+            f"[0:v]scale={width}:{height}:flags=lanczos,fps={fps},format=yuv420p[restv];"
+            f"[restv]trim=start={seconds},setpts=PTS-STARTPTS[rest];"
             "[cover][rest]concat=n=2:v=1:a=0[v]"
         ),
         "-map",
