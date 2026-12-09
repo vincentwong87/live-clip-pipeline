@@ -309,36 +309,6 @@ def _samples_to_motion(samples: object) -> object:
     )
 
 
-def _load_motion(raw_path: Path, cfg: PreselectConfig) -> object:
-    """测本地帧间运动量（0 成本，ADR-011 的 static_frame 信号）。
-
-    **测不出来不算致命** —— 退化是没有空镜过滤，R2 永不命中。
-    """
-    if not raw_path.exists():
-        print(f"⚠️ 缺少回放 {raw_path}，跳过空镜过滤（R2 不生效）", file=sys.stderr)
-        from liveclip.preselect import MotionSamples
-
-        return MotionSamples()
-    try:
-        samples = measure_motion(raw_path, fps=1.0)
-    except GapDetectionError as exc:
-        print(f"⚠️ 运动量测量失败，跳过空镜过滤（R2 不生效）：{exc}", file=sys.stderr)
-        from liveclip.preselect import MotionSamples
-
-        return MotionSamples()
-    return _samples_to_motion(samples)
-
-
-def _samples_to_motion(samples: object) -> object:
-    """把 gap 的采样转成 preselect 的 :class:`MotionSamples`。"""
-    from liveclip.preselect import MotionSamples
-
-    return MotionSamples(
-        times=tuple(s.time for s in samples),  # type: ignore[union-attr]
-        motions=tuple(s.motion for s in samples),  # type: ignore[union-attr]
-    )
-
-
 def _print_report(report: PreselectReport) -> None:
     """打印待审清单（ADR-013 Step 5）。"""
     print(f"配额 {report.quota} ｜ 通过 {report.selected_count} ｜ 剔除 {report.rejected_count}")

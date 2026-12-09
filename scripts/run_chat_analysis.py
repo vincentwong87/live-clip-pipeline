@@ -172,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
 
     total = 0
     failed = 0
+    failures: list[str] = []
     for index, seg in enumerate(segments, start=1):
         if wanted is not None and index not in wanted:
             continue
@@ -193,31 +194,43 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"▶  段{index:02d} [{start:.0f}-{end:.0f}] {duration:.0f}s  clip={clip.name}")
         began = time.monotonic()
-        proc = subprocess.run(
-            [
-                "kaipai", "chat",
-                "--video-file", str(clip),
-                "-p", prompt,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=args.timeout,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    "kaipai", "chat",
+                    "--video-file", str(clip),
+                    "-p", prompt,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=args.timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = time.monotonic() - began
+            total += 1
+            failed += 1
+            failures.append(f"段{index:02d} 超时（>{args.timeout:.0f}s）")
+            print(f"   ⏱ 段{index:02d} 超时（{elapsed:.1f}s > {args.timeout:.0f}s），废弃继续", file=sys.stderr)
+            continue
         elapsed = time.monotonic() - began
         total += 1
 
         if proc.returncode != 0:
+            failed += 1
+            failures.append(f"段{index:02d} 退出码 {proc.returncode}")
             print(f"   ❌ 退出码 {proc.returncode}（{elapsed:.1f}s）", file=sys.stderr)
             print(f"   stderr: {proc.stderr[-600:]}", file=sys.stderr)
             print("   ⚠️ 可能已创建会话 —— 先 `kaipai history` 查，不要直接重发", file=sys.stderr)
-            return 1
+            # **不中断整批** —— 单段失败不该让后面的段也跑不成
+            continue
 
         try:
             text = extract_text(proc.stdout)
             payload = extract_json(text)
         except (ValueError, json.JSONDecodeError) as exc:
             failed += 1
+            failures.append(f"段{index:02d} 解析失败（{exc}）")
             print(f"   ❌ 解析失败：{exc}", file=sys.stderr)
             print(f"   原始文本已存 /tmp/chat_seg{index:02d}_raw.txt（供人工补救）", file=sys.stderr)
             Path(f"/tmp/chat_seg{index:02d}_raw.txt").write_text(
@@ -245,7 +258,20 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     print(f"\n完成 {total} 段" + (f"，失败 {failed} 段" if failed else ""))
-    return 1 if failed else 0
+    if failures:
+        print("失败段：")
+        for item in failures:
+            print(f"  - {item}")
+        print(
+            "可用 `--segments <编号>` 单段补跑"
+            "（如 --segments 5,6）。**不自动重试**（ADR-019 决策 1）。"
+        )
+    # **只要还有段成功就返回 0** —— run_batch 看到非 0 会停掉后续步骤，
+    # 「丢弃继续」就白改了。全段失败才返回 1。
+    # ⚠️ ``total == 0`` = 没有需要跑的段（全部已存在，幂等命中）⇒ 也算成功。
+    if total == 0:
+        return 0
+    return 0 if (total - failed) > 0 else 1
 
 
 def _find_clip(clips_dir: Path, index: int, start: float, end: float) -> Path | None:

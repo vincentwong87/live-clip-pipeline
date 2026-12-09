@@ -416,8 +416,15 @@ def _load_items(preselect_path: Path) -> list[dict[str, object]] | None:
             {
                 "clip": clip_path,
                 "ledger_key": str(seg.get("ledger_key", "")),
-                "title": str(item.get("fabric_term", "") or ""),
-                "subtitle": str(item.get("color_and_style", "") or ""),
+                # ⚠️ 款属性都在 ``segment`` 里（不是 selected 顶层）——
+                # 取错层级会让 title/subtitle 全空。
+                "title": str(seg.get("fabric_term", "") or ""),
+                "subtitle": str(seg.get("color_and_style", "") or ""),
+                # ⚠️ **必须带 style_index** —— ``package_many`` 用它查文案索引
+                # （``copy_index[str(style_index)]``）；漏了 ⇒ 文案查不到 ⇒
+                # 成片 meta 的 title/description/hashtags 全空。
+                "style_index": int(seg.get("index", 0) or 0),
+                "style_code": str(seg.get("style_code", "") or ""),
             }
         )
     return out
