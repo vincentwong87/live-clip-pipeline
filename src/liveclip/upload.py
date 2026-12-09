@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ __all__ = [
     "UploadRecord",
     "UploadStatus",
     "UploadWarning",
+    "assign_schedule_slots",
     "plan_upload_batch",
 ]
 
@@ -347,6 +349,92 @@ class UploadBatchPlan:
             "warned": [w.to_dict() for w in self.warned],
             "blocked": [r.to_dict() for r in self.blocked],
         }
+
+
+def assign_schedule_slots(
+    count: int,
+    slots: Sequence[str],
+    max_per_day: int,
+    *,
+    now: datetime | None = None,
+) -> list[str]:
+    """给 N 条视频分配发布时间（ADR-018 决策 4：错峰定时）。
+
+    规则（**全部来自 ADR-018 决策 4**，改值请改 ``config.toml``）：
+
+    - **频率**：每天最多 ``max_per_day`` 个（用户：「一天一个」）
+    - **时间槽**：``slots`` 里的时刻**交替**使用（用户：「或者中午，或者晚上」）
+    - **起点**：从「今天」的**下一个可用槽位**开始，依次往后排
+
+    ⚠️ **起点不排到过去**：若今天已没有未过去的槽位，起点顺延到明天。
+    「下一个可用槽位」= 严格晚于 ``now`` 的那个槽位。
+
+    :param count: 要分配几条
+    :param slots: 时刻列表，如 ``("12:00", "20:00")``（``HH:MM``）
+    :param max_per_day: 每天最多几条
+    :param now: 参照时间（默认当前本地时间）。**测试可注入**
+    :return: 长度为 ``count`` 的 ISO 8601 时间串列表（带本地时区偏移）
+    :raises ValueError: ``slots`` 为空 / 格式非法 / ``max_per_day`` 超过槽位数
+
+    ⚠️ **返回的是「计划发布时间」，不是「已发布」** —— 实际发布由人在平台上
+    点确认（ADR-015 决策 3：放行权在人）。
+    """
+    if count <= 0:
+        return []
+    if not slots:
+        raise ValueError("schedule_slots 不能为空 —— 没有槽位就没法排期")
+    if max_per_day <= 0:
+        raise ValueError("max_per_day 必须 ≥ 1")
+
+    parsed: list[tuple[int, int]] = []
+    for raw in slots:
+        text = str(raw).strip()
+        parts = text.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"槽位格式必须是 HH:MM，得到 {raw!r}")
+        try:
+            hour, minute = int(parts[0]), int(parts[1])
+        except ValueError as exc:
+            raise ValueError(f"槽位格式必须是 HH:MM，得到 {raw!r}") from exc
+        if not (0 <= hour < 24 and 0 <= minute < 60):
+            raise ValueError(f"槽位时间非法：{raw!r}")
+        parsed.append((hour, minute))
+    parsed.sort()
+
+    if max_per_day > len(parsed):
+        raise ValueError(
+            f"max_per_day={max_per_day} 超过槽位数 {len(parsed)} —— "
+            "同一天会撞车"
+        )
+
+    reference = now or datetime.now().astimezone()
+    today = reference.date()
+
+    # 起点：今天第一个严格晚于 now 的槽位；没有就顺延到明天第一个槽位
+    start_slot = len(parsed)
+    for index, (hour, minute) in enumerate(parsed):
+        candidate = datetime(
+            today.year, today.month, today.day, hour, minute, tzinfo=reference.tzinfo
+        )
+        if candidate > reference:
+            start_slot = index
+            break
+    if start_slot == len(parsed):
+        start_day = today + timedelta(days=1)
+        start_slot = 0
+    else:
+        start_day = today
+
+    out: list[str] = []
+    for index in range(count):
+        day = start_day + timedelta(days=index // max_per_day)
+        slot = parsed[(start_slot + index) % len(parsed)]
+        out.append(
+            datetime(
+                day.year, day.month, day.day, slot[0], slot[1], tzinfo=reference.tzinfo
+            ).isoformat()
+        )
+    return out
 
 
 def plan_upload_batch(

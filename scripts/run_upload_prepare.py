@@ -42,7 +42,7 @@ from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.hashing import file_sha256
 from liveclip.ledger import read_jsonl
 from liveclip.meta import MediaMeta, read_media_meta
-from liveclip.upload import UploadLedger, plan_upload_batch
+from liveclip.upload import UploadLedger, assign_schedule_slots, plan_upload_batch
 from liveclip.workspace import Workspace
 
 
@@ -58,6 +58,8 @@ class PrepareItem:
     :param stop_reason: 停线原因（空 = 不停线）
     :param published_path: 待发布文件路径
     :param burn: 烧帧校验结果
+    :param scheduled_at: **计划发布时间**（ISO 8601）—— 错峰定时分配
+        （ADR-018 决策 4）。**只是计划**，实际发布由人在平台点确认。
     """
 
     key: str
@@ -68,6 +70,7 @@ class PrepareItem:
     stop_reason: str = ""
     published_path: str = ""
     burn: dict[str, Any] = field(default_factory=dict)
+    scheduled_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +82,7 @@ class PrepareItem:
             "stop_reason": self.stop_reason,
             "published_path": self.published_path,
             "burn": self.burn,
+            "scheduled_at": self.scheduled_at,
         }
 
 
@@ -110,6 +114,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-reupload",
         action="store_true",
         help="**用户明确选择重发**的显式开关（默认关 = 默认不上传）",
+    )
+    parser.add_argument(
+        "--now",
+        default=None,
+        help=(
+            "错峰定时的参照时间（ISO 8601，如 2026-12-09T09:00:00+08:00）—— "
+            "默认当前时间。**测试/复核用**，日常不用给"
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -236,6 +248,26 @@ def main(argv: list[str] | None = None) -> int:
         item.published_path = str(out)
         item.published_sha256 = file_sha256(out)
 
+    # ── 步骤 3.5：错峰定时分配（ADR-018 决策 4）─────────────────────────
+    # ⚠️ **只给就绪条目排期** —— 停线条目没有可发布的东西。
+    # ⚠️ **这是「计划发布时间」，不是「已发布」** —— 实际发布由人在平台点确认
+    #（ADR-015 决策 3：放行权在人）。
+    ready = [item for item in items if not item.stop_reason]
+    if ready:
+        try:
+            reference = _parse_now(args.now)
+            slots = assign_schedule_slots(
+                len(ready),
+                cfg.schedule_slots,
+                cfg.max_per_day,
+                now=reference,
+            )
+        except ValueError as exc:
+            print(f"参数错误：错峰定时分配失败 —— {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        for item, when in zip(ready, slots, strict=True):
+            item.scheduled_at = when
+
     # ── 输出报告 ───────────────────────────────────────────────────────
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     report_path = ws.reports / f"upload-prepare-{stamp}.json"
@@ -260,6 +292,16 @@ def main(argv: list[str] | None = None) -> int:
 
     _print_summary(payload, plan, report_path)
     return EXIT_OK if payload["summary"]["stopped"] == 0 else EXIT_FAILED
+
+
+def _parse_now(raw: str | None) -> datetime | None:
+    """解析 ``--now``（ISO 8601）。**不给就返回 None** ⇒ 用当前时间。"""
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"--now 格式非法（要 ISO 8601，如 2026-12-09T09:00:00+08:00）：{raw}") from exc
 
 
 def _collect_items(packaged_dir: Path, cfg: UploadConfig) -> list[PrepareItem]:
@@ -357,6 +399,8 @@ def _print_summary(payload: dict[str, Any], plan: object, report_path: Path) -> 
             print(f"       标题：{payload_obj['title']}")
             print(f"       话题：{'、'.join(payload_obj['hashtags']) or '(无)'}")
             print(f"       原片 hash：{item['source_sha256'][:16]}…")
+            if item.get("scheduled_at"):
+                print(f"       计划发布：{item['scheduled_at']}")
             if item["published_sha256"]:
                 print(f"       待发布 hash：{item['published_sha256'][:16]}…")
             if item["burn"]:

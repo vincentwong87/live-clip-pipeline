@@ -137,6 +137,10 @@ cover_image_suffix = ".cover.jpg"
 allow_reupload = false
 # 时长校验容差（秒）—— 烧帧产物与原片时长差超过此值即判失败
 duration_tolerance = 0.01
+# **错峰定时的时间槽**（ADR-018 决策 4）。依次交替使用，改值不改代码
+schedule_slots = ["12:00", "20:00"]
+# 每天最多排几条（ADR-018 决策 4：「一天一个」）
+max_per_day = 1
 
 [steps.package]
 # 环节 3 包装（ADR-012）。**8 豆/条，提交即扣、不可退**

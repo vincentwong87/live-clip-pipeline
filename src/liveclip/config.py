@@ -219,6 +219,9 @@ class UploadConfig:
     :param allow_reupload: **用户明确选择重发**的显式开关。
         默认 False —— 默认行为仍是不上传（spec §3.5）
     :param duration_tolerance: 时长校验容差（秒）
+    :param schedule_slots: **错峰定时的时间槽**（``HH:MM``），依次交替使用
+        （ADR-018 决策 4）
+    :param max_per_day: 每天最多排几条（ADR-018 决策 4：「一天一个」）
     """
 
     account: str = ""
@@ -226,6 +229,8 @@ class UploadConfig:
     cover_image_suffix: str = ".cover.jpg"
     allow_reupload: bool = False
     duration_tolerance: float = 0.01
+    schedule_slots: tuple[str, ...] = ("12:00", "20:00")
+    max_per_day: int = 1
 
 
 @dataclass(frozen=True, slots=True)
