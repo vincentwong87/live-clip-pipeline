@@ -103,6 +103,8 @@ https://www.tiktok.com/tiktokstudio/upload?from=creator_center&tab=video
 
 ## 3.1 ⚠️ 选文件无法自动化 —— 上传器实现方案因此分叉
 
+> **🔴 本节结论已于 2026-12-10 被推翻**：CDP `DOM.setFileInputFiles` 可绕过 user activation 校验，全自动选文件已实现并实测通过。详见 [RES-009](009-file-input-cdp-injection.md)。本节保留作为「合成点击过不了校验」的证据。
+
 **实测过程**（2026-12-09，官方扩展模式；**00:25 二次实测修正了首次判断**）：
 
 1. `dom_cua_click` 点击 `button[aria-label="选择视频"]` ⇒ **点击命中**
