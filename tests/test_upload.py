@@ -23,7 +23,7 @@ from liveclip.upload import (
 def _record(code: str, digest: str, status: UploadStatus, video_id: str = "") -> UploadRecord:
     return UploadRecord(
         style_code=code,
-        clip_sha256=digest,
+        source_sha256=digest,
         account="acct",
         status=status,
         platform_video_id=video_id,
@@ -33,7 +33,7 @@ def _record(code: str, digest: str, status: UploadStatus, video_id: str = "") ->
 def test_already_uploaded_is_detected() -> None:
     """已上传过 → 判定为 True（幂等检查本身仍成立）。"""
     ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED, "v1"),))
-    assert ledger.already_uploaded("A001", "d" * 64, "acct")
+    assert ledger.already_uploaded("d" * 64, "acct")
 
 
 def test_upload_warning_replaces_hard_rejection() -> None:
@@ -42,7 +42,7 @@ def test_upload_warning_replaces_hard_rejection() -> None:
     默认行为仍是不上传 —— 提醒带 ``requires_confirmation=True``。
     """
     ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED, "v1"),))
-    warning = ledger.upload_warning("A001", "d" * 64, "acct")
+    warning = ledger.upload_warning("d" * 64, "acct")
     assert warning is not None
     assert warning.style_code == "A001"
     assert "已上传过" in warning.message
@@ -54,25 +54,25 @@ def test_upload_warning_replaces_hard_rejection() -> None:
 def test_upload_warning_is_none_when_not_uploaded() -> None:
     """没上传过 → 无提醒，可正常上传。"""
     ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED),))
-    assert ledger.upload_warning("A002", "e" * 64, "acct") is None
+    assert ledger.upload_warning("e" * 64, "acct") is None
 
 
 def test_already_uploaded_is_false_after_platform_deletion() -> None:
     """⚠️ **D-3**：「发过但已删」**不算已上传过** —— 用户在后台删了就是想重发。"""
     ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED, "v1"),))
     deleted = frozenset({"d" * 64})
-    assert not ledger.already_uploaded("A001", "d" * 64, "acct", deleted_hashes=deleted)
-    assert ledger.upload_warning("A001", "d" * 64, "acct", deleted_hashes=deleted) is None
+    assert not ledger.already_uploaded("d" * 64, "acct", deleted_hashes=deleted)
+    assert ledger.upload_warning("d" * 64, "acct", deleted_hashes=deleted) is None
 
 
 def test_different_account_is_not_blocked() -> None:
     ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.SUCCEEDED),))
-    assert not ledger.already_uploaded("A001", "d" * 64, "other_acct")
+    assert not ledger.already_uploaded("d" * 64, "other_acct")
 
 
 def test_failed_record_does_not_block() -> None:
     ledger = UploadLedger(records=(_record("A001", "d" * 64, UploadStatus.FAILED),))
-    assert not ledger.already_uploaded("A001", "d" * 64, "acct")
+    assert not ledger.already_uploaded("d" * 64, "acct")
 
 
 def test_plan_upload_batch_warns_instead_of_blocking() -> None:
@@ -111,7 +111,7 @@ def test_plan_upload_batch_blocks_duplicate_in_batch() -> None:
     )
     assert plan.uploadable == (("A001", "d" * 64),)
     assert len(plan.blocked) == 1
-    assert "款号重复" in plan.blocked[0].message
+    assert "原片重复" in plan.blocked[0].message
 
 
 def test_with_record_replaces_same_key() -> None:
