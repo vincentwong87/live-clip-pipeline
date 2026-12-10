@@ -18,6 +18,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from liveclip.core.workspace import Workspace
 
@@ -38,9 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     segments = plan["ledger"]["segments"]
 
-    merged_segments: list[dict] = []
-    merged_styles: list[dict] = []
-    merged_empty: list[dict] = []
+    merged_segments: list[dict[str, Any]] = []
+    merged_styles: list[dict[str, Any]] = []
+    merged_empty: list[dict[str, Any]] = []
     style_index = 0
     covered: list[int] = []
 

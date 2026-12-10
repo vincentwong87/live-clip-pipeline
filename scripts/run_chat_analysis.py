@@ -25,8 +25,28 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any, TypedDict, cast
 
 from liveclip.core.workspace import Workspace
+
+
+class SegmentResult(TypedDict):
+    """单段跑批结果（``_process_segment`` 的返回值）。"""
+
+    index: int
+    ok: bool
+    reason: str
+    elapsed: float
+
+
+class AnalysisPayload(TypedDict, total=False):
+    """agent 返回的段级分析 JSON（结构由 STD-006 定，字段缺失是常态）。"""
+
+    segments: list[dict[str, Any]]
+    styles: list[dict[str, Any]]
+    empty_frames: list[dict[str, Any]]
+    _source: dict[str, Any]
+
 
 # 术语表 —— STD-006 §1.2 展开规则，逐字照抄（13 行）
 GLOSSARY_BLOCK = """四经绞罗（英文 Si Jing Jiao Luo gauze weave）—— ASR 常误识为：似锦角罗、四阴角罗、丝巾角落、市井角楼、市井角罗
@@ -76,7 +96,7 @@ def verify_prompt(prompt: str) -> None:
         raise ValueError(f"prompt 缺少禁出片的句子：{missing} —— 可能扣 40 豆，拒绝发送")
 
 
-def extract_json(text: str) -> dict:
+def extract_json(text: str) -> AnalysisPayload:
     """从 agent 文本里抽出 ```json 块。
 
     ⚠️ **agent 输出的 JSON 常带裸控制字符**（实测段09：summary 里的换行
@@ -89,10 +109,10 @@ def extract_json(text: str) -> dict:
         raise ValueError("agent 文本里没有 ```json 块")
     raw = match.group(1)
     try:
-        return json.loads(raw)
+        return cast("AnalysisPayload", json.loads(raw))
     except json.JSONDecodeError:
         # 退一步：容忍裸控制字符
-        return json.loads(raw, strict=False)
+        return cast("AnalysisPayload", json.loads(raw, strict=False))
 
 
 def extract_text(stdout: str) -> str:
@@ -144,7 +164,11 @@ def extract_text(stdout: str) -> str:
 
     # 去重（多 task 可能回同一段文本），保序
     seen: set[str] = set()
-    unique = [t for t in texts if not (t in seen or seen.add(t))]
+    unique: list[str] = []
+    for t in texts:
+        if t not in seen:
+            seen.add(t)
+            unique.append(t)
     return "\n".join(unique)
 
 
@@ -181,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         wanted = {int(x) for x in args.segments.split(",") if x.strip()}
 
     # ── 挑出需要跑的段（幂等跳过的段不进任务队列）────────────────────────
-    todo: list[tuple[int, dict]] = []
+    todo: list[tuple[int, dict[str, Any]]] = []
     for index, seg in enumerate(segments, start=1):
         if wanted is not None and index not in wanted:
             continue
@@ -221,11 +245,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_all(
-    todo: list[tuple[int, dict]],
+    todo: list[tuple[int, dict[str, Any]]],
     *,
     seg_dir: Path,
     args: argparse.Namespace,
-) -> list[dict]:
+) -> list[SegmentResult]:
     """跑所有待跑段。并发 >1 时用线程池；汇总从 future 结果收集。
 
     ⚠️ **汇总不共享可变变量** —— 线程竞争会丢计数。
@@ -235,7 +259,7 @@ def _run_all(
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    results: list[dict] = []
+    results: list[SegmentResult] = []
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         futures = {
             pool.submit(_process_segment, index, seg, seg_dir=seg_dir, args=args): index
@@ -248,12 +272,12 @@ def _run_all(
                 results.append(future.result())
             except Exception as exc:
                 results.append(
-                    {
-                        "index": index,
-                        "ok": False,
-                        "reason": f"段{index:02d} 异常（{exc}）",
-                        "elapsed": 0.0,
-                    }
+                    SegmentResult(
+                        index=index,
+                        ok=False,
+                        reason=f"段{index:02d} 异常（{exc}）",
+                        elapsed=0.0,
+                    )
                 )
     results.sort(key=lambda r: r["index"])
     return results
@@ -261,11 +285,11 @@ def _run_all(
 
 def _process_segment(
     index: int,
-    seg: dict,
+    seg: dict[str, Any],
     *,
     seg_dir: Path,
     args: argparse.Namespace,
-) -> dict:
+) -> SegmentResult:
     """跑一个段，落盘 ``analysis_segNN.json``。
 
     **失败语义**（ADR-019 决策 1）：超时 / 退出码非 0 / 解析失败

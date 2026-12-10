@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from websocket import create_connection
 
@@ -76,7 +76,7 @@ def _await_id(ws: Any, msg_id: int, timeout: float = 30.0) -> dict[str, Any] | N
         except Exception:
             return None
         if msg.get("id") == msg_id:
-            return msg
+            return cast("dict[str, Any]", msg)
 
 
 def _evaluate(ws_url: str, expression: str) -> Any:

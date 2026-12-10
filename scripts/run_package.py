@@ -134,9 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         return _list_ledger(ws.ledger / "edited.json")
 
     try:
-        cfg: PackageConfig = load_step_config(  # type: ignore[assignment]
-            args.config, "package", PackageConfig
-        )
+        cfg: PackageConfig = load_step_config(args.config, "package", PackageConfig)
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -164,8 +162,6 @@ def main(argv: list[str] | None = None) -> int:
             f"硬失败：缺少清单 {items_path}（preselect.json 或 dense.json）",
             file=sys.stderr,
         )
-        return EXIT_FAILED
-    if items is None:
         return EXIT_FAILED
     if items is None:
         return EXIT_FAILED
@@ -432,7 +428,7 @@ def _load_overlay(path: Path) -> TitleOverlay:
     unknown = set(payload) - known
     if unknown:
         raise ValueError(f"覆盖配置含未知字段：{', '.join(sorted(unknown))}")
-    return TitleOverlay(**payload)  # type: ignore[arg-type]
+    return TitleOverlay(**payload)
 
 
 if __name__ == "__main__":

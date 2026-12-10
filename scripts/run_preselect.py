@@ -32,8 +32,9 @@ from pathlib import Path
 from liveclip.core.config import ConfigError, PreselectConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.workspace import Workspace
-from liveclip.gap import GapDetectionError, measure_motion
+from liveclip.gap import GapDetectionError, MotionSample, measure_motion
 from liveclip.preselect import (
+    MotionSamples,
     PreselectReport,
     PreselectResult,
     Segment,
@@ -85,9 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     ws = Workspace(root=args.root)
 
     try:
-        cfg: PreselectConfig = load_step_config(  # type: ignore[assignment]
-            args.config, "preselect", PreselectConfig
-        )
+        cfg: PreselectConfig = load_step_config(args.config, "preselect", PreselectConfig)
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -277,33 +276,27 @@ def _load_segments(styles_path: Path) -> list[Segment] | None:
     return out
 
 
-def _load_motion(raw_path: Path, cfg: PreselectConfig) -> object:
+def _load_motion(raw_path: Path, cfg: PreselectConfig) -> MotionSamples:
     """测本地帧间运动量（0 成本，ADR-011 的 static_frame 信号）。
 
     **测不出来不算致命** —— 退化是没有空镜过滤，R2 永不命中。
     """
     if not raw_path.exists():
         print(f"⚠️ 缺少回放 {raw_path}，跳过空镜过滤（R2 不生效）", file=sys.stderr)
-        from liveclip.preselect import MotionSamples
-
         return MotionSamples()
     try:
         samples = measure_motion(raw_path, fps=1.0)
     except GapDetectionError as exc:
         print(f"⚠️ 运动量测量失败，跳过空镜过滤（R2 不生效）：{exc}", file=sys.stderr)
-        from liveclip.preselect import MotionSamples
-
         return MotionSamples()
     return _samples_to_motion(samples)
 
 
-def _samples_to_motion(samples: object) -> object:
+def _samples_to_motion(samples: tuple[MotionSample, ...]) -> MotionSamples:
     """把 gap 的采样转成 preselect 的 :class:`MotionSamples`。"""
-    from liveclip.preselect import MotionSamples
-
     return MotionSamples(
-        times=tuple(s.time for s in samples),  # type: ignore[union-attr]
-        motions=tuple(s.motion for s in samples),  # type: ignore[union-attr]
+        times=tuple(s.time for s in samples),
+        motions=tuple(s.motion for s in samples),
     )
 
 
