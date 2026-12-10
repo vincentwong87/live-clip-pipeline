@@ -12,9 +12,11 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from conftest import MakeVideo
 from liveclip.package import (
     KaipaiError,
     PackageError,
@@ -213,7 +215,7 @@ def test_submit_smartedit_raises_without_session_id(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.slow
 def test_package_clip_records_ledger_only_after_success(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """✅ 成功才记账（ADR-013 Step 6）。"""
     clip = make_video(duration=3.0, name="src.mp4")
@@ -243,7 +245,7 @@ def test_package_clip_records_ledger_only_after_success(
 
     monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
 
-    recorded: list[tuple[str, dict]] = []
+    recorded: list[tuple[str, dict[str, Any]]] = []
     result = package_clip(
         clip,
         tmp_path / "out",
@@ -262,7 +264,7 @@ def test_package_clip_records_ledger_only_after_success(
 
 @pytest.mark.slow
 def test_package_clip_does_not_record_on_failure(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """❌ 失败不记账 —— 否则留下假记录，后续误判为「已剪过」而漏剪。"""
     clip = make_video(duration=3.0, name="src2.mp4")
@@ -305,7 +307,7 @@ def test_package_clip_does_not_record_on_failure(
 
 
 def test_package_clip_dry_run_does_not_submit(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """dry-run 只预检：不提交、不下载、不记账。"""
     clip = make_video(duration=2.0, name="src3.mp4")
@@ -330,7 +332,7 @@ def test_package_clip_dry_run_does_not_submit(
 
 
 def test_package_clip_does_not_touch_frame_by_default(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """⚠️ **默认不对画面做任何处理**（用户 2026-12-08 定）。
 
@@ -372,7 +374,7 @@ def test_package_clip_does_not_touch_frame_by_default(
     assert result.output_path.read_bytes() == b"raw-bytes"
 
 
-def test_package_clip_missing_source_raises(make_video, tmp_path: Path) -> None:
+def test_package_clip_missing_source_raises(make_video: MakeVideo, tmp_path: Path) -> None:
     """切片不存在 → 报错。"""
     with pytest.raises(PackageError, match="切片不存在"):
         package_clip(
@@ -387,7 +389,7 @@ def test_package_clip_missing_source_raises(make_video, tmp_path: Path) -> None:
 
 
 def test_package_many_is_sequential_and_stops_on_failure(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """单条失败立即停 —— 不能让 5 条里扣了 3 条才发现问题。"""
     clip = make_video(duration=2.0, name="src4.mp4")
@@ -405,7 +407,7 @@ def test_package_many_is_sequential_and_stops_on_failure(
 
 
 def test_package_many_continues_when_not_stopping(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """stop_on_failure=False 时继续下一条。"""
     clip = make_video(duration=2.0, name="src5.mp4")
@@ -425,7 +427,7 @@ def test_package_many_continues_when_not_stopping(
 
 
 @pytest.mark.slow
-def test_apply_title_overlay_produces_playable_file(make_video, tmp_path: Path) -> None:
+def test_apply_title_overlay_produces_playable_file(make_video: MakeVideo, tmp_path: Path) -> None:
     """真实跑一次 ffmpeg 覆盖，产出可解码的文件。"""
     source = make_video(duration=2.0, name="ov_src.mp4")
     dest = tmp_path / "overlaid.mp4"
@@ -440,7 +442,7 @@ def test_apply_title_overlay_produces_playable_file(make_video, tmp_path: Path) 
 
 
 @pytest.mark.slow
-def test_apply_title_overlay_keeps_audio(make_video, tmp_path: Path) -> None:
+def test_apply_title_overlay_keeps_audio(make_video: MakeVideo, tmp_path: Path) -> None:
     """覆盖不应丢音轨（``-c:a copy``）。"""
     source = make_video(duration=2.0, with_audio=True, name="ov_src2.mp4")
     dest = tmp_path / "overlaid2.mp4"
@@ -559,7 +561,9 @@ def test_ledger_entry_has_sku_placeholder(tmp_path: Path) -> None:
 # ── 同名元数据（环节 4 的机械校验输入）───────────────────────────────────
 
 
-def test_write_meta_sidecar_fills_replay_id_and_duration(make_video, tmp_path: Path) -> None:
+def test_write_meta_sidecar_fills_replay_id_and_duration(
+    make_video: MakeVideo, tmp_path: Path
+) -> None:
     """成片落盘时写同名 ``.json`` —— **实测成片时长**，不是切前时长。"""
     source = make_video(duration=4.0, name="meta_src.mp4")
     out_dir = tmp_path / "pkg" / "20261207" / "_packaged"
@@ -577,7 +581,9 @@ def test_write_meta_sidecar_fills_replay_id_and_duration(make_video, tmp_path: P
     assert payload["duration_seconds"] > 0.0
 
 
-def test_write_meta_sidecar_leaves_empty_values_empty(make_video, tmp_path: Path) -> None:
+def test_write_meta_sidecar_leaves_empty_values_empty(
+    make_video: MakeVideo, tmp_path: Path
+) -> None:
     """⚠️ **没有来源就留空，绝不编造**（款号空、文案空、product_id 空）。"""
     source = make_video(duration=2.0, name="meta_src2.mp4")
     out_dir = tmp_path / "pkg2" / "20261207" / "_packaged"
@@ -606,7 +612,7 @@ def test_template_version_distinguishes_configs() -> None:
 
 
 def test_package_clip_writes_meta_sidecar(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """端到端：包装成功后**成片与同名元数据同时落盘**。"""
     clip = make_video(duration=3.0, name="src_meta.mp4")
