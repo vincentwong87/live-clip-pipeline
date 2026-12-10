@@ -78,7 +78,7 @@ spec §3.9 曾把开拍定为「可选包装升级」，依据三条：① 成�
 
 **但可以从输出侧覆盖。已实测（0 豆）**：`ffmpeg drawbox + drawtext` 在成片顶部覆盖半透明底条 + 术语表正词标题，原错词标题**完全遮住、无残影**；两帧（5s / 20s）标题位置一致，说明**标题区在同一模板内固定**。
 
-证据：[`evidence/004-title-original-frame.jpg`](../research/evidence/004-title-original-frame.jpg)（原帧，「丝巾角落改造」）、[`evidence/004-title-override-test.jpg`](../research/evidence/004-title-override-test.jpg)（覆盖后）。
+证据：原帧（「丝巾角落改造」）与覆盖后两张截图（证据图不随仓库公开，本地 `docs/research/evidence/` 可见）。
 
 #### 为什么默认关掉（实测依据，n=1）
 

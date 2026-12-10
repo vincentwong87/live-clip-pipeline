@@ -32,7 +32,8 @@ Python 版本要求：**≥ 3.11**（见 `pyproject.toml`）。
 |---|---|---|---|
 | Python 3.11+ + uv | 全部 | `uv sync` | 装不上 / 跑不起来 |
 | MiniMax LLM 凭据 | 3 款匹配、2.6 文案 | `~/.workbuddy/models.json`，条目 `{ "id": "MiniMax-M4", "apiKey": "...", "url": "..." }` | match / copy 直接失败 |
-| 飞书自建应用 | 选品表只读 | 环境变量 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`（对 `config.toml [steps.gallery]` 的 base_id/table_id 有读权限） | gallery 拉不到选品清单 |
+| 飞书自建应用 | 选品表只读 | 环境变量 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`（对下表的 base_id/table_id 有读权限） | gallery 拉不到选品清单 |
+| 飞书 Base / 表 ID | 选品表只读 | 环境变量 `FEISHU_BASE_ID` / `FEISHU_TABLE_ID`（**仓库不写真值**；`config.toml [steps.gallery]` 留空即用环境变量） | gallery 拉不到选品清单 |
 | 开拍（AI 视频生成服务） | 3 成片生成 | `config.toml [steps.package]`（8 豆/条，提交即扣） | package 无成片 |
 | TikTok 账号 + Chrome | 5 发布 | Chrome 带 `--remote-debugging-port=9222` 且已登录（见 [docs/README.md](docs/README.md)「运行前置」） | 发布连不上 9222 |
 | 回放直链 | 1 下载 | 环境变量 `LIVECLIP_REPLAY_URL` + `LIVECLIP_REPLAY_ID`（签名 URL 不进命令行） | download 无 URL |
@@ -47,6 +48,7 @@ ffmpeg **不在**此列——用 imageio-ffmpeg 自带二进制（spec §4.2 红
 # 0. 起 Chrome（登录态）+ 设环境变量
 export LIVECLIP_REPLAY_URL="<签名直链>" LIVECLIP_REPLAY_ID="<回放ID>"
 export FEISHU_APP_ID="<app_id>" FEISHU_APP_SECRET="<app_secret>"
+export FEISHU_BASE_ID="<base_id>" FEISHU_TABLE_ID="<table_id>"
 
 # 1. 下载回放（本地文件则用 ingest_local.py 导入）
 uv run python scripts/download_replay.py --replay-id <回放ID> --url <直链>
@@ -86,13 +88,13 @@ uv run python scripts/archive_session.py --session <场次ID>
 | `archive/` | 一次性诊断脚本留档（结论已进 docs/research/） |
 | `config.toml` | 全部阈值与策略配置（不进代码） |
 
-**数据（不入 git，唯一例外：`data/ledger/`）**
+**数据（全部不入 git）**
 
 `data/` 是唯一数据根，由 `Workspace` 派生（`src/liveclip/core/workspace.py`）。四类生命周期（ADR-020）：
 
 | 类别 | 路径 | 处置 |
 |---|---|---|
-| **持久** | `data/ledger/` | **入 git**（幂等闸门，红线例外） |
+| **持久** | `data/ledger/` | **本地保留，不入 git**（含真实 video_id / 款号 / 发布记录） |
 | **交付** | `data/clips/<replay_id>/_packaged/`、`data/reports/` | 本地保留 |
 | **中间** | `data/raw/<replay_id>.mp4`、`data/segments/`、`data/clips/<replay_id>/_dense`/`_pending`/`_cover`、`data/unmatched/` | 默认归档，`--purge` 删 |
 | **缓存** | `data/cache/` | 可再生，随时可删 |

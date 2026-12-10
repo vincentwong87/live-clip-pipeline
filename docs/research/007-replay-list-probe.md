@@ -29,7 +29,7 @@
 
 **两个附带发现**：
 
-- **场次ID = room_id**：列表页每行的「场次ID」（19 位数字，带复制图标）就是直播大屏 URL 的 `room_id` 参数（实测 `7716544547768398996` 两处一致）。⇒ 拼大屏 URL 无需额外解析。
+- **场次ID = room_id**：列表页每行的「场次ID」（19 位数字，带复制图标）就是直播大屏 URL 的 `room_id` 参数（实测两处一致）。⇒ 拼大屏 URL 无需额外解析。
 - **列表页有「导出」按钮**：可能能直接导出列表数据（标题/场次ID/时间），比 DOM 抓取更稳定。**待验证导出格式**（T25）。
 
 ## 3. 关键发现：「拿 URL」不能靠右键，扩展模式缺抓包能力
@@ -68,7 +68,7 @@
 | CDP 端口 9222 通 | ✅ `curl /json/version` 返回 `webSocketDebuggerUrl` |
 | CDP 执行 JS（`Runtime.evaluate`） | ✅ `suppress_origin` 后正常 |
 | seller 登录态（副本 profile） | ✅ 账号 `xiangyunshasilkatelier`，列表页有数据 |
-| 列表读取 | ✅ 场次ID = room_id（`7716544547778398996`），每行「直播大屏」按钮 |
+| 列表读取 | ✅ 场次ID = room_id（场次 ID 真实值不入库），每行「直播大屏」按钮 |
 | 大屏页导航 | ✅ `/workbench/live/overview?room_id=<ID>&region=SG` |
 | 回放视频 src | `blob:`（MSE 流式，非直链） |
 | **Network 抓包拿真实 URL** | ✅ `Network.requestWillBeSent` 抓到 m3u8 |

@@ -53,8 +53,11 @@ audio_codec = "aac"
 
 [steps.gallery]
 # 飞书选品表（**只读**，spec §4.1：写回/改价/改库存仍然 Out）
-base_id = "Aet0bN2iQaes0BsbjX1cOzNMnT1"
-table_id = "tblNJUtjqq1EhAPZ"
+# Base / 表 ID **留空** —— 仓库公开后不写真值，改由环境变量提供：
+#   export FEISHU_BASE_ID="<base_id>" FEISHU_TABLE_ID="<table_id>"
+# 真值优先级：环境变量 > 本文件（留空即用环境变量）> 报错
+base_id = ""
+table_id = ""
 page_size = 100
 # 是否下载主图。False = 只拉清单不下图
 download_images = true

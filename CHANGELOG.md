@@ -6,6 +6,11 @@
 
 ## 2026-12-10
 
+- **public 前清理第 2 轮：飞书 Base/表 ID 与真实 ID 全部脱敏**：`config.toml [steps.gallery]` + `core/config.py GalleryConfig` + `feishu.py DEFAULT_*` 三处硬编码真值改为**环境变量 `FEISHU_BASE_ID` / `FEISHU_TABLE_ID`**（优先级：环境变量 > 配置文件 > 报错，未配置时明确报错而非静默用空值）；CHANGELOG / ADR-019 / RES-007 / RES-009 / archive_session.py 的真实 `video_id` 与场次 ID 换成占位符；`standards/007` 模板的本机绝对路径改为 `<本仓库根目录>`；spec §2.3 同步。**结果：全库 `git grep` 已无真实 video_id / 场次 ID / Base·表 ID / 本机绝对路径**
+
+- **public 前清理：账本与取证素材不再入库**（用户 2026-12-10 定「仓库要 public」）：`.gitignore` 删掉 `!data/ledger/` 例外 + 新增 `docs/research/evidence/`；`git rm --cached` 移除 2 个账本 JSON + 19 个证据文件（**本地文件全部保留**）。⚠️ **ADR-020 决策 3 口径反转** —— 「ledger 入库是数据不备份红线的唯一例外」改为「`data/` 整体不入库」：**理由是账本含真实 TikTok `platform_video_id` / 款号 / 发布记录**，public 后会公开，**幂等与隐私的取舍上用户选隐私**；代价（换机幂等闸门丢失）已写进 ADR 代价表
+- **取证证据图改为「本地可见、仓库不公开」**：`006-v3-prompt.txt`（1601 字节封面提示词模板，有复用价值）**内联进 006.md 正文**保留，其余证据图在文档里改为文字说明（结论全保留，只是不再指向不存在的文件）
+
 - **CI lint 三步全绿（mypy 37 错归零）**：05 统一 `ruff format` 全仓库（37 文件历史遗留格式，`ade1f6b`）+ 03 修 `scripts/` 24 个 mypy 错 + 04 清 `tests/test_package.py` 13 个。scripts 修复为**纯类型修正、零运行时行为变更** —— 裸 `dict` 补 `dict[str, Any]`、`json.loads` 加 `cast`、`# type: ignore` 失效注释删除、`run_preselect` 的 `_load_motion` 收窄为 `MotionSamples`；**两处非类型问题**：`run_chat_analysis` 用 `seen.add()` 返回值做去重判据（`func-returns-value`，语义侥幸正确但写法不成立）改为显式 `if t not in seen`、`run_package` 重复的 `if items is None` 死代码（`unreachable`，2026-12-08 引入）删除 —— **两处均非真 bug，行为不变**
 
 - **2.0 spec 重心调整为「本地能力层」**（[specs/002-live-clip-pipeline-v2/spec.md](specs/002-live-clip-pipeline-v2/spec.md)）：§1 写明**技术形态 = 工程化 + LLM 是必然选择**（喂模型前必须先做工程预处理，先做简单打分），三层顺序定为 **L1 本地理解 → L2 本地生成 → L3 效果闭环**（L3 依赖 L1/L2 的可控可复现，否则效果数据归因不了）；新增 §9「本地能力层」四项能力（A-1 本地预筛前置 / A-2 LLM 直吃视频做理解 / A-3 切入点选择 / A-4 本地生成层）；§3.1 In 表加**层标记**并重排；§9.5 记 M4 公开规格（1M 上下文、原生视频输入、国内 ¥5/M 输入）与**视频输入 token 口径待实测**
@@ -18,9 +23,9 @@
 - **技术验证收尾 + 并发待验证**（2026-12-10 用户拍板）：chat_analysis 技术验证暴露问题已够多，剩余 7 段**不跑**直接 `--resume-from merge` 进 preselect（merge 容忍缺段）；后续**尝试 2-3 并发**加速（README T28，待验证开拍并发是真并行还是排队）；P-17 修正「并发 vs 预筛」从二选一改为「分属不同阶段」
 - **目录重构 + data 生命周期定案**（[ADR-020](docs/adr/020-directory-structure-and-data-lifecycle.md)，2026-12-10）：9 个纯工具模块移入 `src/liveclip/core/`（业务层拍平、steps/ 编排层三层分工）；data 四类生命周期（ledger **入库**为红线例外 / 交付保留 / 中间默认归档可 `--purge` / 缓存可删）；新增 `scripts/archive_session.py`；`run_step.py` **保留**为 download/segment/cut 简单步骤薄壳；`archive/poc/`（37 文件）整体删；`scripts/probe_replay_url.py` 移入 `archive/`
 - **T28 关闭：开拍并发可用但未限流**（2026-12-10）：3 路并发补跑 seg05-11 实测——串行总 wall 2981s(49.7min) 实际 21min 完成 ⇒ **~2.4x 加速**（理想 3x=16.6min）；无段失败/拒绝 ⇒ **开拍未限流**；倍率方差 0.21x~3.5x ⇒ 后端有**排队**、长尾段（seg06/seg07 各 ~14min）拖慢。结论：并发是单场加速手段，真实运行提效主力仍是 P-17 减调用量
-- **发布闭环走通**（宋锦马面裙 `101-25C23` 预约发布 12-10 18:00 成功）：回读作品列表拿 video_id `7717550030629997830`，标题+5 话题一致。三个已固化坑回填 `prompt-03-publish-clip.md`——选文件 CDP `DOM.setFileInputFiles` 注入绕 user activation（[RES-009](docs/research/009-file-input-cdp-injection.md)）、hashtag 必须真实鼠标点候选（`.click()`/Enter 无效）、Draft.js 描述框反复操作后刷新恢复
+- **发布闭环走通**（宋锦马面裙 `101-25C23` 预约发布 12-10 18:00 成功）：回读作品列表拿 video_id（真实值不入库），标题+5 话题一致。三个已固化坑回填 `prompt-03-publish-clip.md`——选文件 CDP `DOM.setFileInputFiles` 注入绕 user activation（[RES-009](docs/research/009-file-input-cdp-injection.md)）、hashtag 必须真实鼠标点候选（`.click()`/Enter 无效）、Draft.js 描述框反复操作后刷新恢复
 - **定时发布回读语义定案**（[ADR-015](docs/adr/015-uploader-semi-auto.md) 决策 8）：预约提交后视频**立即进作品列表**、可拿 video_id；回读「找到+一致」→ `SUCCEEDED` + video_id + message 注「预约发布 <时间>」，**不新增状态**（幂等目的预约提交时已达成）
-- **账本更正 + 归档**：宋锦款号实为 `101-25C23`（ADR-007 帧匹配确认，非 `101-ZLC26523`）；`101-ZLC26523`=重缎旗袍（补 video_id `7717229179930021140`）；归档 `7716544547778398996`（4.9G）
+- **账本更正 + 归档**：宋锦款号实为 `101-25C23`（ADR-007 帧匹配确认，非 `101-ZLC26523`）；`101-ZLC26523`=重缎旗袍（补 video_id，真实值不入库）；归档本场（场次 ID 真实值不入库，4.9G）
 - **发布操作手册化 + README 补外部依赖**（2026-12-10）：新建 [STD-009](docs/standards/009-tiktok-publish-sop.md)（选文件注入 / Draft.js 填值 / hashtag 点选 / 定时 / HITL 点发布的权威机制，从 `prompt-03-publish-clip.md` 提炼固化）；README 补「外部依赖」清单（MiniMax `~/.workbuddy/models.json`、飞书 `FEISHU_APP_ID/SECRET`、开拍、TikTok/Chrome 9222、回放直链）+「快速上手」完整链路 + 「实现状态」表（替代过时的「尚未实现」）
 - **001 spec 状态标记追平 + 压缩**（2026-12-10）：§2.2/§2.3 环节 2.6 文案 / 3 包装 / 4 待审 / 5 上传状态从「待实现」追平为「✅ 已实现」（全链路已闭环，宋锦端到端走通）；§2.7.1 D-2 追平（`upload.py` 已改强提醒+用户选择）；§2.3.1（预选择配额）与 §2.5（灰区）压缩为留结论版——删历史沿革表与实测细节，灰区标注「多账号」「AI 质检 role」已升格 2.0
 

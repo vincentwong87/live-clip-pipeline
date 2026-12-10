@@ -75,7 +75,7 @@
 | [017](adr/017-hashtag-strategy.md) | hashtag 生成策略 | ✅ accepted | **固定 5 格结构，LLM 只填最后一格**：品类词 + 丝绸 + 新加坡 + 马来西亚 + 视频特有词（1 个，差异化不堆属性词）。地域/宽泛词是账号级固定策略，不每条让 LLM 重定；数量上限 5；语言跟随 VO |
 | [018](adr/018-pipeline-orchestration.md) | 串流程编排 | ✅ accepted | **薄批处理脚本 `run_batch.py`**（subprocess 顺序调用 + 人工关口断点，不解析业务/不重试/不决策，修正 ADR-006 决策 2）；**直播列表 AI 驱动浏览器抓取**（先取证后固化）；**封面 1.0 脚本化**（`run_cover.py`）；**错峰定时**每天 1 个、中午/晚上交替；**烧帧 1.0 跳过**；**下载入口双形态**（本地文件 `ingest_local.py` / 直播回放按日期单选）；人工关口 1.0=预选确认+点发布、2.0 减到审计/不介入 |
 | [019](adr/019-chat-analysis-channel-and-failure-semantics.md) | chat_analysis 内容理解通道与单段失败语义 | ✅ accepted | **单段失败/超时 → 丢弃该段 + 告警 + 继续**（不中断整批，防重复会话）；**内容理解 2.0 从开拍 chat 演进到本地 ASR + 本地 LLM**（口播理解为主，视觉卖点按需保留开拍）|
-| [020](adr/020-directory-structure-and-data-lifecycle.md) | 目录分层与 data 生命周期 | ✅ accepted | `src/liveclip/core/` 收 9 个纯工具、业务层拍平；data 四类生命周期（持久 ledger 入库为红线例外 / 交付 / 中间默认归档可 --purge / 缓存）；`run_step.py` **保留**为简单步骤薄壳执行器；`archive/poc/` 整体删 |
+| [020](adr/020-directory-structure-and-data-lifecycle.md) | 目录分层与 data 生命周期 | ✅ accepted | `src/liveclip/core/` 收 9 个纯工具、业务层拍平；data 四类生命周期（**持久 ledger 也不入库**（2026-12-10 用户定，含真实 video_id/款号）/ 交付 / 中间默认归档可 --purge / 缓存）；`run_step.py` **保留**为简单步骤薄壳执行器；`archive/poc/` 整体删 |
 
 ## 特性文档
 
@@ -168,6 +168,7 @@
 | **P-18** | **「每场独立 root」目录重构**（`data/sessions/<id>/` 内聚 raw/segments/clips/ledger）—— 用户 2026-12-10 定，1.0 先用「显式传参 + 归档纪律」过渡（[ADR-018](adr/018-pipeline-orchestration.md) 决策 9）。动机：数据按场内聚后，多场并行天然隔离、归档/删除 = 挪一个目录（原子）、身份由目录结构显式。**1.0 不做**：收益在单场串行下用不上，且改动量 20 文件 28 处路径 + `Workspace` 加 session 维度。2.0 与「多场批量」一起做，`Workspace.tenant_id`（恒 default）顺势升多场前缀 |
 | **P-19** | **本地 ASR 做内容理解主通道（2.0 方向性选型）** —— 用户 2026-12-10 定，性价比高。开拍 `kaipai chat` 的「0 豆」不是真免费：三硬限制（prompt 缺失/吞空格/时长不保证）+ 不稳定（排队、seg02 实测 20.9min 长尾）+ 风控风险。本地 ASR + 本地 LLM **可计量、可控、稳定**，转写一次复用三处（chat_analysis 口播理解 / copy 文案「引主播原话」/ hashtag）。**边界**：ASR 只覆盖口播、拿不到视觉（面料纹样/试穿效果）→ 非完全替代，视觉卖点按需保留开拍 chat 只对少数段调。详见 [ADR-019](adr/019-chat-analysis-channel-and-failure-semantics.md) 决策 2 |
 | **P-20** | **chat_analysis 失败重试（2.0）** —— 用户 2026-12-10 定，失败语义分两档：**技术验证（1.0，粗切段全量分析）失败就「丢弃继续」**，跑通优先；**真实运行（2.0，预筛后的款级片段）失败应「重试」**（指数退避 N 次再放弃），因预筛后每段都是候选款、丢一段少一款。1.0 只实现「丢弃 + 失败段显式列出 + `--segments` 手动补跑」，重试机制 2.0 与预筛（P-17）一并做，且重试前须查 history 防重复建会话。详见 [ADR-019](adr/019-chat-analysis-channel-and-failure-semantics.md) 决策 1 |
+| **P-21** | **账本不入库后的跨机幂等** —— 用户 2026-12-10 定「public 前清理」，`data/ledger/` 改为**不入 git**（[ADR-020](adr/020-directory-structure-and-data-lifecycle.md) 决策 3 已反转口径）：账本含真实 `platform_video_id` / 款号，public 后会公开 ⇒ **幂等与隐私的取舍上用户选隐私**。**代价**：换机/重装/仓库 clone 后 `upload.json` 为空 ⇒ **已发过的款可能被当新稿重发**（幂等闸门失效）。**1.0 现状**：单机单账号使用，机器不换则无影响。**2.0 待定**：① 账本导出/导入（人工 JSON 搬运，最简单）；② 账本加密后入库（密钥走环境变量，不入库）；③ 平台侧反查兜底（查作品列表比对 `source_sha256`，但平台不暴露该字段 ⇒ 实际不可行）。**倾向 ①**（成本最低、无凭据风险），**待用户拍板** |
 
 ### ✅ 已关闭（2026-12-09）
 
