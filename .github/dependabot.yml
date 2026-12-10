@@ -1,0 +1,32 @@
+# Dependabot 配置
+#
+# ⚠️ 必须放在 .github/ 根目录（不是 .github/workflows/）。
+# 放在 workflows/ 下会被 GitHub 当成 workflow 解析 —— 报「缺 jobs 属性」这类看不懂的错。
+# 官方要求：.github/dependabot.yml，且必须在**默认分支**上。
+#
+# ⚠️ 顶层只允许 version / updates / registries / enable-beta-ecosystems /
+# multi-ecosystem-groups —— **不能有顶层 name**（schema additionalProperties: false）。
+version: 2
+
+updates:
+  # uv.lock / pyproject.toml 的依赖更新
+  # uv ecosystem 需 uv >= v0.11（本仓库 CI 锁 0.13.13，满足）
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    commit-message:
+      prefix: "chore(deps)"
+
+  # GitHub Actions 版本更新
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - ci
+    commit-message:
+      prefix: "ci"
