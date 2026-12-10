@@ -16,6 +16,9 @@
 - **技术验证收尾 + 并发待验证**（2026-12-10 用户拍板）：chat_analysis 技术验证暴露问题已够多，剩余 7 段**不跑**直接 `--resume-from merge` 进 preselect（merge 容忍缺段）；后续**尝试 2-3 并发**加速（README T28，待验证开拍并发是真并行还是排队）；P-17 修正「并发 vs 预筛」从二选一改为「分属不同阶段」
 - **目录重构 + data 生命周期定案**（[ADR-020](docs/adr/020-directory-structure-and-data-lifecycle.md)，2026-12-10）：9 个纯工具模块移入 `src/liveclip/core/`（业务层拍平、steps/ 编排层三层分工）；data 四类生命周期（ledger **入库**为红线例外 / 交付保留 / 中间默认归档可 `--purge` / 缓存可删）；新增 `scripts/archive_session.py`；`run_step.py` **保留**为 download/segment/cut 简单步骤薄壳；`archive/poc/`（37 文件）整体删；`scripts/probe_replay_url.py` 移入 `archive/`
 - **T28 关闭：开拍并发可用但未限流**（2026-12-10）：3 路并发补跑 seg05-11 实测——串行总 wall 2981s(49.7min) 实际 21min 完成 ⇒ **~2.4x 加速**（理想 3x=16.6min）；无段失败/拒绝 ⇒ **开拍未限流**；倍率方差 0.21x~3.5x ⇒ 后端有**排队**、长尾段（seg06/seg07 各 ~14min）拖慢。结论：并发是单场加速手段，真实运行提效主力仍是 P-17 减调用量
+- **发布闭环走通**（宋锦马面裙 `101-25C23` 预约发布 12-10 18:00 成功）：回读作品列表拿 video_id `7717550030629997830`，标题+5 话题一致。三个已固化坑回填 `prompt-03-publish-clip.md`——选文件 CDP `DOM.setFileInputFiles` 注入绕 user activation（[RES-009](docs/research/009-file-input-cdp-injection.md)）、hashtag 必须真实鼠标点候选（`.click()`/Enter 无效）、Draft.js 描述框反复操作后刷新恢复
+- **定时发布回读语义定案**（[ADR-015](docs/adr/015-uploader-semi-auto.md) 决策 8）：预约提交后视频**立即进作品列表**、可拿 video_id；回读「找到+一致」→ `SUCCEEDED` + video_id + message 注「预约发布 <时间>」，**不新增状态**（幂等目的预约提交时已达成）
+- **账本更正 + 归档**：宋锦款号实为 `101-25C23`（ADR-007 帧匹配确认，非 `101-ZLC26523`）；`101-ZLC26523`=重缎旗袍（补 video_id `7717229179930021140`）；归档 `7716544547778398996`（4.9G）
 
 ## 2026-12-09
 
