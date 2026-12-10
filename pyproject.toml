@@ -57,7 +57,9 @@ target-version = "py311"
 src = ["src", "scripts", "tests"]
 # archive/ 是已完成的调研 PoC（结论已进 docs/research/ 与 ADR），代码留档备查，
 # 不属于 liveclip 交付物。不排除它，CI 的 ruff 门禁会被 150+ 条历史风格问题直接打红。
-extend-exclude = ["archive", ".agents"]
+# scripts/check_docs.py 是从 spec-adr-authoring skill 原样拷贝的门禁脚本：
+# 保持与源文件可 diff（便于同步上游更新），所以不格式化、不改逻辑。
+extend-exclude = ["archive", ".agents", "scripts/check_docs.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "C4", "SIM", "RET", "PTH", "ARG", "RUF"]
@@ -94,4 +96,5 @@ testpaths = ["tests"]
 addopts = "-q --strict-markers --basetemp=.pytest_tmp"
 markers = [
     "slow: 需要真实媒体解码的用例（本地跑，CI 用合成素材替代）",
+    "network: 需要外部服务/网络/模型（feishu / LLM / 下载 / 本地 ASR 模型），CI 排除",
 ]

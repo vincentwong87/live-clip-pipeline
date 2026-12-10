@@ -42,6 +42,20 @@
 
 **CI 不下载任何东西**：测试素材由 lavfi 现场合成。
 
+### 3.1 marker 约定
+
+| marker | 含义 | CI |
+|---|---|---|
+| `slow` | 需要真实媒体解码（`scan` / `cut` / `compose`）。合成素材由 conftest 用 lavfi 现场生成，**CI 也能跑** | ✅ 跑 |
+| `network` | 需要外部服务/网络/模型（飞书 API / LLM / 下载 / 本地 ASR 模型） | ❌ **CI 排除**，只在本地跑 |
+
+**规则**：
+
+1. **新增任何依赖网络/模型的测试必须标 `network`**，否则 CI 会去下载/调网，直接违背「CI 不下载任何东西」。
+2. marker 必须在 `pyproject.toml` 的 `[tool.pytest.ini_options].markers` 里**注册**——项目开了 `--strict-markers`，未注册的 marker 会直接报错。
+3. CI 的 pytest 命令固定带 `-m "not network"`。新增 marker 时，CI 命令与注册表要同步改。
+4. **不细分 unit / integration**：现有测试全是本地（无网络/外部服务），细分的区分度低、是过度设计。真正需要的是给「CI 排除」这一维度留一个分类。
+
 ## 4. 合成失败不许 skip
 
 `conftest.py` 里素材合成失败若走 `pytest.skip`，CI 可能"全绿但一个媒体用例都没跑"。**必须 fail**。

@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # git flow：开发全在 feature/*，main 只进不出。
+    # feature 分支 push 必须触发 CI，否则门禁形同虚设。
+    branches: ['main', 'feature/**']
   pull_request:
   workflow_dispatch:
 
@@ -73,7 +75,8 @@ jobs:
         run: uv sync --locked --all-groups
 
       - name: 跑测试
-        run: uv run pytest --cov=liveclip --cov-report=term-missing --cov-report=xml
+        # 排除 network 标记的用例：CI 不下载任何东西、不调外部服务（STD-002）
+        run: uv run pytest -m "not network" --cov=liveclip --cov-report=term-missing --cov-report=xml
 
       - name: 上传覆盖率
         if: always()
@@ -111,7 +114,19 @@ jobs:
       - name: 依赖准入检查（ADR-001）
         run: uv run python scripts/check_dependencies.py
 
-  # ── 门禁 4：脚本冒烟（真实跑一遍 CLI）──────────────────────────────────
+  # ── 门禁 4：文档门禁 ──────────────────────────────────────────────────
+  # 脚本零依赖（只用标准库），直接用系统 python3 跑，不做 uv sync，省 runner
+  docs:
+    name: 文档门禁
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 文档准入检查（断链/空文件/孤儿/ADR 状态）
+        run: python3 scripts/check_docs.py .
+
+  # ── 门禁 5：脚本冒烟（真实跑一遍 CLI）──────────────────────────────────
   smoke:
     name: CLI 冒烟
     runs-on: ubuntu-latest
