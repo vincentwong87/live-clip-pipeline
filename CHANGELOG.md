@@ -6,6 +6,8 @@
 
 ## 2026-12-10
 
+- **v1.0 已发布**（tag `v1.0` → `bd2b1d3`，= origin/main HEAD）：1.0 全链路闭环 —— 下载 → 切分 → 预选 → 文案 → 包装成片 → 上传定时发布，序 0–7 全部实现并端到端走通（宋锦一条，2026-12-10 预约发布 18:00）。tag 为 annotated，含本版本的 public 前收尾清单（账本与取证素材不入库 / 飞书 Base·表 ID 改环境变量 / 真实 ID 与绝对路径脱敏 / Dependabot 配置修正）。plan.md 状态同步为「已发布」
+
 - **public 前清理第 2 轮：飞书 Base/表 ID 与真实 ID 全部脱敏**：`config.toml [steps.gallery]` + `core/config.py GalleryConfig` + `feishu.py DEFAULT_*` 三处硬编码真值改为**环境变量 `FEISHU_BASE_ID` / `FEISHU_TABLE_ID`**（优先级：环境变量 > 配置文件 > 报错，未配置时明确报错而非静默用空值）；CHANGELOG / ADR-019 / RES-007 / RES-009 / archive_session.py 的真实 `video_id` 与场次 ID 换成占位符；`standards/007` 模板的本机绝对路径改为 `<本仓库根目录>`；spec §2.3 同步。**结果：全库 `git grep` 已无真实 video_id / 场次 ID / Base·表 ID / 本机绝对路径**
 - **修 Dependabot 配置报错**（GitHub 报「Invalid workflow file: .github/workflows/dependabot.yml」）：**根因是文件放错位置** —— `dependabot.yml` 必须在 `.github/` 根目录，放在 `.github/workflows/` 下会被当 workflow 解析（于是报「缺 jobs 属性」这类看不懂的错）；已 `git mv` 到 `.github/dependabot.yml`。**第二个问题**：顶层 `name: Dependabot` 不被 Dependabot schema 允许（顶层只允许 `version`/`updates`/`registries`/`enable-beta-ecosystems`/`multi-ecosystem-groups`，`additionalProperties: false`）→ 已删。已用官方 JSON Schema（schemastore `dependabot-2.0.json`）离线校验通过。⚠️ **Dependabot 只读默认分支**（本仓库 = `main`），配置需经合并进 `main` 后才生效
 
