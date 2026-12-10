@@ -25,6 +25,7 @@
 | [STD-006](standards/006-kaipai-prompt-templates.md) | 开拍提示词模板 | `chat` 分析 prompt 模板（含术语表注入 + 款数判定独立段）+ `smartedit` 参数模板 + 失败处理。**硬约束：`smartedit` 无 prompt 参数，术语无法注入标题生成** |
 | [STD-007](standards/007-session-roundtrip-discipline.md) | 编码会话往返与上下文纪律 | **token = 请求次数 × 上下文体积**。实测 03 215 次 × 28 万 = 6071 万（¥7.33），**其中 85.4% 是历史重发**。**M3.1-Flash 选型正确**（单价是 M4 的 1/5）。**§2.5：会话可长期续用，不必频繁开关** —— 每请求增量实测 605 token，守纪律（80 次/任务）的会话能连续做约 6 个任务；关会话省 75% 但损失 3 天历史判断，是**兜底不是常规**。含派任务模板 |
 | [STD-008](standards/008-git-workflow.md) | Git 工作流操作细则 | **授权边界在用户级 MEMORY.md**（main 只进不出 + merge/tag 必须先确认）。本文件只写怎么操作：日常动作表 / 三个易误判点 / 合并流程 / **§4 GitHub 分支保护配置（待用户执行）** / §5 已发生违规留档 |
+| [STD-009](standards/009-tiktok-publish-sop.md) | 发布操作手册（TikTok Studio 半自动上传） | 环节 5「选文件→填表→定时→点发布」全部机制：`DOM.setFileInputFiles` 注入绕 user activation / Draft.js 填值（execCommand 与 Meta+A 无效，Selection API 全选 + insertText）/ **hashtag 必须真实鼠标点击候选**（`.click()` 与 Enter 无效）/ Draft.js state-DOM 不同步唯一解法=刷新 / HITL 点发布 |
 
 ## knowledge（领域知识库 · 只读外部资产）
 

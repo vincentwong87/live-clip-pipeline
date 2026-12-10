@@ -19,6 +19,7 @@
 - **发布闭环走通**（宋锦马面裙 `101-25C23` 预约发布 12-10 18:00 成功）：回读作品列表拿 video_id `7717550030629997830`，标题+5 话题一致。三个已固化坑回填 `prompt-03-publish-clip.md`——选文件 CDP `DOM.setFileInputFiles` 注入绕 user activation（[RES-009](docs/research/009-file-input-cdp-injection.md)）、hashtag 必须真实鼠标点候选（`.click()`/Enter 无效）、Draft.js 描述框反复操作后刷新恢复
 - **定时发布回读语义定案**（[ADR-015](docs/adr/015-uploader-semi-auto.md) 决策 8）：预约提交后视频**立即进作品列表**、可拿 video_id；回读「找到+一致」→ `SUCCEEDED` + video_id + message 注「预约发布 <时间>」，**不新增状态**（幂等目的预约提交时已达成）
 - **账本更正 + 归档**：宋锦款号实为 `101-25C23`（ADR-007 帧匹配确认，非 `101-ZLC26523`）；`101-ZLC26523`=重缎旗袍（补 video_id `7717229179930021140`）；归档 `7716544547778398996`（4.9G）
+- **发布操作手册化 + README 补外部依赖**（2026-12-10）：新建 [STD-009](docs/standards/009-tiktok-publish-sop.md)（选文件注入 / Draft.js 填值 / hashtag 点选 / 定时 / HITL 点发布的权威机制，从 `prompt-03-publish-clip.md` 提炼固化）；README 补「外部依赖」清单（MiniMax `~/.workbuddy/models.json`、飞书 `FEISHU_APP_ID/SECRET`、开拍、TikTok/Chrome 9222、回放直链）+「快速上手」完整链路 + 「实现状态」表（替代过时的「尚未实现」）
 
 ## 2026-12-09
 
