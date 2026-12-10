@@ -37,9 +37,10 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
+from liveclip.core.workspace import Workspace
 from liveclip.cut import CutError, cut_clip
-from liveclip.workspace import Workspace
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -70,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     out_root = ws.clips / args.session / "_dense"
-    manifest: list[dict] = []
+    manifest: list[dict[str, Any]] = []
     failed = 0
 
     for index, style in enumerate(styles, start=1):

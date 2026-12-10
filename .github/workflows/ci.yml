@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # git flow：开发全在 feature/*，main 只进不出。
+    # feature 分支 push 必须触发 CI，否则门禁形同虚设。
+    branches: ['main', 'feature/**']
   pull_request:
   workflow_dispatch:
 
@@ -73,7 +75,8 @@ jobs:
         run: uv sync --locked --all-groups
 
       - name: 跑测试
-        run: uv run pytest --cov=liveclip --cov-report=term-missing --cov-report=xml
+        # 排除 network 标记的用例：CI 不下载任何东西、不调外部服务（STD-002）
+        run: uv run pytest -m "not network" --cov=liveclip --cov-report=term-missing --cov-report=xml
 
       - name: 上传覆盖率
         if: always()
@@ -111,7 +114,19 @@ jobs:
       - name: 依赖准入检查（ADR-001）
         run: uv run python scripts/check_dependencies.py
 
-  # ── 门禁 4：脚本冒烟（真实跑一遍 CLI）──────────────────────────────────
+  # ── 门禁 4：文档门禁 ──────────────────────────────────────────────────
+  # 脚本零依赖（只用标准库），直接用系统 python3 跑，不做 uv sync，省 runner
+  docs:
+    name: 文档门禁
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 文档准入检查（断链/空文件/孤儿/ADR 状态）
+        run: python3 scripts/check_docs.py .
+
+  # ── 门禁 5：脚本冒烟（真实跑一遍 CLI）──────────────────────────────────
   smoke:
     name: CLI 冒烟
     runs-on: ubuntu-latest
@@ -136,7 +151,7 @@ jobs:
         run: |
           mkdir -p data/smoke
           uv run python -c "
-          from liveclip.ffmpeg import ffmpeg_binary
+          from liveclip.core.ffmpeg import ffmpeg_binary
           import subprocess
           subprocess.run([ffmpeg_binary(), '-hide_banner', '-loglevel', 'error', '-y',
               '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=25:duration=3',
@@ -187,17 +202,20 @@ jobs:
             exit 1
           fi
 
-      - name: record_review + audit_pending（append-only）
+      - name: record_review（append-only，D-4：同键追加更正不拒绝）
         run: |
           uv run python scripts/record_review.py \
             --log data/smoke/reviews.jsonl \
             --clip data/smoke/pending/A001.mp4 \
             --approved --note "冒烟通过"
+          # D-4 后：同键不再拒绝，照常追加更正记录（退出码 0）
           uv run python scripts/record_review.py \
             --log data/smoke/reviews.jsonl \
             --clip data/smoke/pending/A001.mp4 \
-            --approved --note "重复写入应被拒绝" && exit 1 || true
-          test "$(wc -l < data/smoke/reviews.jsonl)" -eq 1
+            --approved --note "更正：追加记录"
+          test "$(wc -l < data/smoke/reviews.jsonl)" -eq 2
+          # append-only 判据：第一行（原始结论）一字不改
+          head -1 data/smoke/reviews.jsonl | grep -q "冒烟通过"
 
       - name: record_upload + check_upload_ledger（幂等）
         run: |
@@ -208,12 +226,12 @@ jobs:
           uv run python scripts/record_upload.py \
             --ledger data/smoke/uploads.json \
             --account smoke_account \
-            --result "{\"style_code\":\"A001\",\"clip_sha256\":\"$HASH\",\"ok\":true,\"video_id\":\"999\"}"
+            --result "{\"style_code\":\"A001\",\"source_sha256\":\"$HASH\",\"ok\":true,\"video_id\":\"999\"}"
           cat > data/smoke/batch.json <<JSON
           {"account": "smoke_account", "items": [["A001", "$HASH"]]}
           JSON
           if uv run python scripts/check_upload_ledger.py \
               --ledger data/smoke/uploads.json --batch data/smoke/batch.json; then
-            echo "::error::已上传条目应被幂等闸门拦下（退出码 1），但返回了 0"
+            echo "::error::已上传条目应触发强提醒待决策（退出码 1），但返回了 0"
             exit 1
           fi

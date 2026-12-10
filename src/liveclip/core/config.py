@@ -1,0 +1,385 @@
+"""配置加载：``tomllib``（标准库）→ frozen dataclass。
+
+STD-002 §1 / STD-004 §2 的规则：
+
+- **默认值只允许出现在 dataclass 定义处。** ``config.toml`` 省略即用默认，
+  避免"默认值有两处真相"。
+- **一个步骤一个 config dataclass，不共用。** 共用会让无关字段互相污染。
+- **顺序、开关步骤不进 config。** ADR-006：``config.toml`` 只放参数，不放顺序。
+- **业务判据阈值必须进 config**（``min_gap_seconds`` / ``floor`` / ``quota`` 等）——
+  判据："改这个值等于改产品定义吗？"
+
+不引 pydantic（STD-002 §1：产物只有 5 个，新依赖 + mypy strict 额外配置不划算）。
+"""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any, TypeVar, get_origin, get_type_hints
+
+from liveclip.package import TitleOverlay
+
+__all__ = [
+    "ConfigError",
+    "CopyConfig",
+    "CutConfig",
+    "DownloadConfig",
+    "GalleryConfig",
+    "GapCompositeConfig",
+    "LedgerConfig",
+    "MatchConfig",
+    "PackageConfig",
+    "PreselectConfig",
+    "ScanConfig",
+    "SegmentConfig",
+    "UploadConfig",
+    "load_config",
+    "load_step_config",
+]
+
+
+class ConfigError(ValueError):
+    """配置文件缺失或字段非法。"""
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadConfig:
+    """环节 1 下载（ADR-004 决策 5）。
+
+    :param chunk_bytes: 分片大小。8MB 起点：单片重试代价小，812MB ≈ 102 片
+    :param max_attempts: 单片重试上限（**仅对可重试错误**：超时 / 连接重置 / 5xx）
+    :param backoff_base: 指数退避基数
+    :param connect_timeout: 建连超时（秒）
+    :param read_timeout: 读超时（秒）—— 卡住判定线，浏览器没有这条线
+    :param user_agent: 请求 UA。httpx 默认库 UA 会被 CDN 回 503
+    """
+
+    chunk_bytes: int = 8 * 1024 * 1024
+    max_attempts: int = 3
+    backoff_base: float = 2.0
+    connect_timeout: float = 15.0
+    read_timeout: float = 30.0
+    user_agent: str = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ScanConfig:
+    """环节 2 前置：抽帧。
+
+    :param interval_seconds: 抽帧间隔（秒）。越小越能抓到短空档，但越慢
+    :param frame_width: 抽帧宽度（像素）。高度按原比例
+    :param motion_threshold: 帧间运动量阈值（归一化后）。
+        低于此值视为"画面静止"。**首跑只记录分布，不设门槛**（ADR-011 代价表），
+        因此默认值取得较宽松，避免误切
+    """
+
+    interval_seconds: float = 1.0
+    frame_width: int = 160
+    motion_threshold: float = 0.012
+
+
+@dataclass(frozen=True, slots=True)
+class GapCompositeConfig:
+    """空档检测策略 ``gap_composite`` 的参数（ADR-011 决策 3）。
+
+    :param signals: 信号检测器列表。``signals`` 列表即插拔点：
+        新场景只需增删信号或改组合方式，不动切分逻辑
+    :param combine: 信号组合方式。``all`` = 交集（宁漏勿错）/ ``any`` = 并集（宁多勿漏）
+    :param min_gap_seconds: 空档至少多久才算换款。来自用户口述的领域事实
+    :param motion_threshold: 帧间运动量阈值。**低于**此值视为画面静止。
+        2.0 的实测依据见 :mod:`liveclip.gap` 模块文档
+    :param sample_fps: 运动量采样帧率。1.0 = 每秒一帧
+    """
+
+    signals: tuple[str, ...] = ("static_frame",)
+    combine: str = "all"
+    min_gap_seconds: float = 5.0
+    motion_threshold: float = 2.0
+    sample_fps: float = 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentConfig:
+    """环节 2：款边界识别。
+
+    :param strategy: 切分策略名。``gap_composite`` = 空档两端即边界（ADR-011 决策 1）
+    :param min_style_seconds: 单款时长下界（秒）。低于此值记警告
+    :param max_style_seconds: 单款时长上界（秒）。高于此值记警告
+    :param gap_composite: 策略参数
+    """
+
+    strategy: str = "gap_composite"
+    min_style_seconds: float = 300.0
+    max_style_seconds: float = 1200.0
+    gap_composite: GapCompositeConfig = field(default_factory=GapCompositeConfig)
+
+
+@dataclass(frozen=True, slots=True)
+class PreselectConfig:
+    """环节 2.5：预选择（ADR-013 决策 6）。
+
+    **业务判据阈值全在这里** —— 改这些值等于改产品定义（STD-002），
+    必须人审。
+
+    :param quota: 每场配额。**上限而非目标**（ADR-013 决策 2）
+    :param empty_ratio_threshold: R2 空镜占比阈值
+    :param chat_ratio_threshold: R3 闲聊占比阈值
+    :param min_dense_seconds: R4 卖点密集区间最短秒数
+    :param min_final_duration: R6 门槛 —— 卖点密集区间短于此值即剔除。
+        **TODO：未进 ADR-013 决策 6 Step 1**，见 docs/README.md P-15
+    :param min_final_duration: R6 门槛 —— 卖点密集区间短于此值即剔除。
+        **TODO：未进 ADR-013 决策 6 Step 1**，见 docs/README.md P-15
+    :param static_threshold: 静止判定的运动量阈值（与 ADR-011 的 gap 同值）
+    :param static_min_run_seconds: 静止判定要求的**连续**时长
+    :param target_min_seconds: 理想时长下界（超出即产生 dur_penalty）
+    :param target_max_seconds: 理想时长上界
+    :param weight_dense: 打分权重 —— 卖点密度
+    :param weight_style: 打分权重 —— 主推时长
+    :param weight_chat: 打分权重 —— 闲聊占比
+    :param weight_dur: 时长偏离惩罚权重
+    :param weight_repeat: 「上次选中的款」降权权重。**软信号** ——
+        降权不排除（排除是 R5 的活）
+    """
+
+    quota: int = 5
+    empty_ratio_threshold: float = 0.30
+    chat_ratio_threshold: float = 0.50
+    min_dense_seconds: float = 3.0
+    min_final_duration: float = 20.0
+    static_threshold: float = 2.0
+    static_min_run_seconds: float = 5.0
+    target_min_seconds: float = 25.0
+    target_max_seconds: float = 60.0
+    weight_dense: float = 0.5
+    weight_style: float = 0.3
+    weight_chat: float = 0.2
+    weight_dur: float = 0.2
+    weight_repeat: float = 0.3
+
+
+@dataclass(frozen=True, slots=True)
+class PackageConfig:
+    """环节 3：包装与标题覆盖（ADR-012）。
+
+    :param enable_quick_cut: 文字快剪。1 = 开（实测精简 19%）
+    :param lang: 客户端语言（**不影响字幕语言**）
+    :param template_material_id: 模板 ID。**默认空 = 随机**
+        （用户 2026-12-08 定：锁未经比选的模板是伪确定性）
+    :param wait_timeout: 等成片的超时秒数。超时返回 ``submitted``，**不重发**
+    :param dry_run: 默认 True —— 只预检，不提交不扣费
+    :param overlay: 标题覆盖矩形（**必须可配置** —— 随机模板下位置不同）
+    """
+
+    enable_quick_cut: int = 1
+    lang: str = "zh-Hans"
+    template_material_id: str = ""
+    wait_timeout: float = 600.0
+    dry_run: bool = True
+    overlay: TitleOverlay = field(default_factory=TitleOverlay)
+
+
+@dataclass(frozen=True, slots=True)
+class CopyConfig:
+    """环节 2.6：文案生成（ADR-016）。
+
+    :param language: 语言判定。``auto`` = 走判定链（smartedit lang →
+        analysis._source → 转写文本 → 本项）；**显式值**则直接用。
+        ⚠️ **没有兜底语言** —— 四级全落空即停该款（ADR-016 决策 3b）
+    :param title_max_chars: 标题字符上限。**待 T20 实测平台上限后校准**
+    :param hashtag_min: 话题标签数量下限
+    :param hashtag_max: 话题标签数量上限
+    :param hashtag_extra_languages: 额外语言的话题标签。**默认空** ——
+        如需英文 tag 提高搜索覆盖，届时填，不默认开
+    :param model: 模型 ID。复用既有 MiniMax 客户端，**不新增依赖**
+    :param max_retry: 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
+    """
+
+    language: str = "auto"
+    title_max_chars: int = 40
+    hashtag_min: int = 2
+    hashtag_max: int = 5
+    hashtag_extra_languages: tuple[str, ...] = ()
+    model: str = "MiniMax-M4"
+    max_retry: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class UploadConfig:
+    """环节 5：上传准备（ADR-015）。
+
+    :param account: 目标账号（**幂等键的一半**）
+    :param cover_seconds: 封面卡时长（秒）。**替换**原片前 N 秒，
+        不是追加（ADR-014）
+    :param cover_image_suffix: 封面图文件名后缀约定
+    :param allow_reupload: **用户明确选择重发**的显式开关。
+        默认 False —— 默认行为仍是不上传（spec §3.5）
+    :param duration_tolerance: 时长校验容差（秒）
+    :param schedule_slots: **错峰定时的时间槽**（``HH:MM``），依次交替使用
+        （ADR-018 决策 4）
+    :param max_per_day: 每天最多排几条（ADR-018 决策 4：「一天一个」）
+    """
+
+    account: str = ""
+    cover_seconds: float = 0.5
+    cover_image_suffix: str = ".cover.jpg"
+    allow_reupload: bool = False
+    duration_tolerance: float = 0.01
+    schedule_slots: tuple[str, ...] = ("12:00", "20:00")
+    max_per_day: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class CutConfig:
+    """环节 3：切片落盘。
+
+    :param reencode: True = 重编码（切点精确，兼容任意输入）；False = 流复制（快，但切点受关键帧限制）
+    :param preset: x264 preset
+    :param crf: x264 质量。越小越清晰、文件越大
+    :param audio_codec: 音频编码
+    """
+
+    reencode: bool = True
+    preset: str = "veryfast"
+    crf: int = 20
+    audio_codec: str = "aac"
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerConfig:
+    """序 6：款账本与重复款提醒（spec §3.7）。
+
+    :param min_clip_count: 累计出片数提醒阈值。同款 ≥ 此值 → 提醒
+    :param min_gap_days: 时间间隔强提醒阈值（天）。**None = 不启用** ——
+        首跑无基线，只记录间隔天数分布，第二场起启用（台账 T18）
+    """
+
+    min_clip_count: int = 3
+    min_gap_days: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GalleryConfig:
+    """序 4：款图库同步（飞书只读，ADR-007 决策 4）。
+
+    :param base_id: 飞书 Base ID
+    :param table_id: 飞书表 ID
+    :param page_size: 每页条数
+    :param download_images: 是否下载主图。False = 只拉清单不下图（省时间）
+    """
+
+    base_id: str = "Aet0bN2iQaes0BsbjX1cOzNMnT1"
+    table_id: str = "tblNJUtjqq1EhAPZ"
+    page_size: int = 100
+    download_images: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class MatchConfig:
+    """环节 2 后处理：LLM 款匹配（ADR-007）。
+
+    :param mode: ``off`` / ``llm`` / ``embedding``。运行时可改（ADR-007 决策 3）
+    :param max_tokens: **必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、
+        推理被截断、content 返回空（ADR-007 代价表）
+    :param frames_per_call: 一次调用喂几帧（ADR-009）
+    :param candidates_per_page: 候选拼图每页几格（ADR-007 决策 5：48 格/页）
+    :param model: 模型 ID
+    :param endpoint: 兼容 OpenAI 的 chat completions 端点
+    """
+
+    mode: str = "llm"
+    max_tokens: int = 8000
+    frames_per_call: int = 6
+    candidates_per_page: int = 48
+    model: str = "MiniMax-M4"
+    endpoint: str = "https://api.minimaxi.com/v1/chat/completions"
+
+
+_T = TypeVar("_T")
+
+
+def _coerce(raw: Any, target_type: Any, path: str) -> Any:
+    """把 TOML 值转成 dataclass 字段声明的类型。"""
+    if target_type is float:
+        # TOML 里 5 是 int，转 float 不该报错
+        return float(raw)
+    if target_type is int:
+        if isinstance(raw, bool):
+            raise ConfigError(f"{path} 应为整数，得到布尔值")
+        return int(raw)
+    if target_type is bool:
+        return bool(raw)
+    if target_type is str:
+        return str(raw)
+    return raw
+
+
+def _build(cls: type[_T], raw: dict[str, Any], prefix: str) -> _T:
+    """按 dataclass 字段声明构造实例，未知字段报错（防拼写错误静默失效）。
+
+    **类型解析用 ``get_type_hints``**：本文件开了 ``from __future__ import annotations``，
+    此时 ``dataclasses.fields()`` 返回的 ``field.type`` 是**字符串**而不是类型对象，
+    直接拿它做 ``is float`` 判断会全部失配 —— 静默跳过了类型转换与嵌套 dataclass 构建。
+    """
+    known = {f.name: f for f in fields(cls)}  # type: ignore[arg-type]
+    hints = get_type_hints(cls)
+    unknown = set(raw) - set(known)
+    if unknown:
+        raise ConfigError(
+            f"{prefix} 含未知字段：{', '.join(sorted(unknown))}；"
+            f"可用字段：{', '.join(sorted(known))}"
+        )
+
+    kwargs: dict[str, Any] = {}
+    for name, f in known.items():
+        if name not in raw:
+            continue  # 省略即用默认值（默认值只在 dataclass 定义处）
+        value = raw[name]
+        target = hints.get(name, f.type)
+        if is_dataclass(target) and isinstance(value, dict):
+            kwargs[name] = _build(target, value, f"{prefix}.{name}")  # type: ignore[arg-type]
+        elif get_origin(target) is tuple:
+            kwargs[name] = tuple(str(v) for v in value)
+        else:
+            kwargs[name] = _coerce(value, target, f"{prefix}.{name}")
+    return cls(**kwargs)
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    """读取整个 ``config.toml``。
+
+    :raises ConfigError: 文件不存在或 TOML 语法错误
+    """
+    if not path.exists():
+        raise ConfigError(f"配置文件不存在: {path}")
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"配置文件 TOML 语法错误 ({path}): {exc}") from exc
+
+
+def load_step_config(
+    path: Path,
+    step_name: str,
+    config_cls: type[_T],
+) -> _T:
+    """从 ``config.toml`` 的 ``[steps.<step_name>]`` 段构造配置对象。
+
+    段不存在则全部用默认值（不是错误 —— 配置只需写要改的）。
+
+    :raises ConfigError: 段存在但字段非法
+    """
+    payload = load_config(path)
+    steps = payload.get("steps", {})
+    if not isinstance(steps, dict):
+        raise ConfigError(f"config.toml 的 [steps] 必须是表，实际是 {type(steps).__name__}")
+    raw = steps.get(step_name, {})
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            f"config.toml 的 [steps.{step_name}] 必须是表，实际是 {type(raw).__name__}"
+        )
+    return _build(config_cls, raw, f"steps.{step_name}")

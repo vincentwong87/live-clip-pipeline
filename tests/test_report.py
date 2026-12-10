@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from liveclip.report import ReportWriter, Severity
+from liveclip.core.report import ReportWriter, Severity
 
 
 def test_counts_by_severity() -> None:

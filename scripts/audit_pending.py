@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 from liveclip.audit import ReviewLog, audit_directory
-from liveclip.report import ReportWriter
+from liveclip.core.report import ReportWriter
 
 
 def build_parser() -> argparse.ArgumentParser:

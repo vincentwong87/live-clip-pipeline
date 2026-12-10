@@ -18,8 +18,9 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
-from liveclip.workspace import Workspace
+from liveclip.core.workspace import Workspace
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,9 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     segments = plan["ledger"]["segments"]
 
-    merged_segments: list[dict] = []
-    merged_styles: list[dict] = []
-    merged_empty: list[dict] = []
+    merged_segments: list[dict[str, Any]] = []
+    merged_styles: list[dict[str, Any]] = []
+    merged_empty: list[dict[str, Any]] = []
     style_index = 0
     covered: list[int] = []
 
@@ -127,7 +128,9 @@ def main(argv: list[str] | None = None) -> int:
     out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print(f"✅ 合并 {len(covered)} 段 → {out_path}")
-    print(f"   segments={len(merged_segments)} styles={len(merged_styles)} empty={len(merged_empty)}")
+    print(
+        f"   segments={len(merged_segments)} styles={len(merged_styles)} empty={len(merged_empty)}"
+    )
     if merged_styles:
         print(f"   款时间轴: {merged_styles[0]['start']:.0f}–{merged_styles[-1]['end']:.0f}s")
     missing = [i for i in range(1, len(segments) + 1) if i not in covered]

@@ -1,0 +1,418 @@
+#!/usr/bin/env python
+"""环节 5 上传准备 CLI（步骤 1–3，纯本地，不碰浏览器）。
+
+**形态**：本地确定性工具 + AI 会话（ADR-015 决策 1）—— **不写浏览器自动化代码**。
+本脚本做步骤 1–3；步骤 4–7（人选文件 / AI 填表 / 人点发布 / AI 回读）在会话里做。
+
+用法::
+
+    # 只规划，不烧帧
+    uv run python scripts/run_upload_prepare.py --root data --session 20261207 --dry-run
+
+    # 规划 + 烧封面帧
+    uv run python scripts/run_upload_prepare.py --root data --session 20261207 \\
+      --account my_account
+
+退出码（STD-002 §2，**全局统一**）：
+- 0 = 成功（含「有条被停线」—— 停线是有效结论，不是失败）
+- 1 = 硬失败（批次整体停：存在 warned / blocked）
+- 2 = 参数错误
+
+**⚠️ 本步骤零豆、零浏览器、零上传** —— 只读元数据、算 hash、烧封面帧。
+
+**三条停线判据**（ADR-015 决策 2 的 P0 预检）：
+1. ``title`` 为空 ⇒ 停该条（**不编造文案**）
+2. 缺封面图 ⇒ 停该条
+3. 批次规划出现 ``warned`` / ``blocked`` ⇒ **整体停**（不打开浏览器）
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from liveclip.burn import BurnError, burn_cover
+from liveclip.core.config import ConfigError, UploadConfig, load_step_config
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.hashing import file_sha256
+from liveclip.core.meta import MediaMeta, read_media_meta
+from liveclip.core.workspace import Workspace
+from liveclip.ledger import read_jsonl
+from liveclip.upload import UploadLedger, assign_schedule_slots, plan_upload_batch
+
+
+@dataclass(slots=True)
+class PrepareItem:
+    """一条待发布条目的准备结果。
+
+    :param key: 台账 key（``场次ID@款起始时间戳``）
+    :param style_code: 款号
+    :param source_sha256: **开拍原片 hash** —— 幂等身份（ADR-015 决策 5）
+    :param published_sha256: 待发布文件 hash —— 只记不判
+    :param payload: 填表载荷（标题 / 描述 / 话题）
+    :param stop_reason: 停线原因（空 = 不停线）
+    :param published_path: 待发布文件路径
+    :param burn: 烧帧校验结果
+    :param scheduled_at: **计划发布时间**（ISO 8601）—— 错峰定时分配
+        （ADR-018 决策 4）。**只是计划**，实际发布由人在平台点确认。
+    """
+
+    key: str
+    style_code: str = ""
+    source_sha256: str = ""
+    published_sha256: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+    stop_reason: str = ""
+    published_path: str = ""
+    burn: dict[str, Any] = field(default_factory=dict)
+    scheduled_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "style_code": self.style_code,
+            "source_sha256": self.source_sha256,
+            "published_sha256": self.published_sha256,
+            "payload": self.payload,
+            "stop_reason": self.stop_reason,
+            "published_path": self.published_path,
+            "burn": self.burn,
+            "scheduled_at": self.scheduled_at,
+        }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="环节 5 上传准备（步骤 1–3，纯本地）")
+    parser.add_argument("--root", default="data", type=Path, help="落盘根目录（默认 data）")
+    parser.add_argument("--config", default="config.toml", type=Path, help="配置文件")
+    parser.add_argument("--session", required=True, help="场次 ID（如 20261207）")
+    parser.add_argument("--account", default=None, help="目标账号（覆盖 config）")
+    parser.add_argument(
+        "--ledger",
+        default=None,
+        type=Path,
+        help="上传账本 JSON 路径（默认 data/ledger/upload.json）",
+    )
+    parser.add_argument(
+        "--deleted",
+        default=None,
+        type=Path,
+        help="平台侧删除账 JSONL（**D-3**）——「发过但已删」不算已上传过",
+    )
+    parser.add_argument(
+        "--cover",
+        default=None,
+        type=Path,
+        help="封面图路径（覆盖按 key 约定的自动查找）",
+    )
+    parser.add_argument(
+        "--allow-reupload",
+        action="store_true",
+        help="**用户明确选择重发**的显式开关（默认关 = 默认不上传）",
+    )
+    parser.add_argument(
+        "--now",
+        default=None,
+        help=(
+            "错峰定时的参照时间（ISO 8601，如 2026-12-09T09:00:00+08:00）—— "
+            "默认当前时间。**测试/复核用**，日常不用给"
+        ),
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只规划不烧帧",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    ws = Workspace(root=args.root)
+
+    try:
+        cfg: UploadConfig = load_step_config(args.config, "upload", UploadConfig)
+    except ConfigError as exc:
+        print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    account = args.account if args.account is not None else cfg.account
+    if not account:
+        print(
+            "参数错误：必须给目标账号（--account 或 config 的 [steps.upload].account）"
+            "—— 账号是幂等键的一半",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+
+    packaged_dir = ws.clips / args.session / "_packaged"
+    if not packaged_dir.exists():
+        print(f"硬失败：待审目录不存在 {packaged_dir}", file=sys.stderr)
+        return EXIT_FAILED
+
+    ledger_path = args.ledger or (ws.ledger / "upload.json")
+    deleted_path = args.deleted or (ws.ledger / "deleted.jsonl")
+
+    items = _collect_items(packaged_dir, cfg)
+    if not items:
+        print(f"硬失败：{packaged_dir} 里没有成片元数据", file=sys.stderr)
+        return EXIT_FAILED
+
+    # ── 步骤 2：算原片 hash（幂等身份，ADR-015 决策 5）──────────────────
+    # ⚠️ **必须先算再判重** —— 幂等键 = (source_sha256, account)。
+    # 顺序反了会用空 hash 去规划，整批都被判成「未进入可上传列表」。
+    upload_ledger = _load_upload_ledger(ledger_path)
+    edited_ledger = _load_json(ws.ledger / "edited.json")
+    for item in items:
+        if item.stop_reason:
+            continue
+        raw = _raw_for(packaged_dir, item.key, edited_ledger)
+        if raw is None:
+            item.stop_reason = (
+                f"找不到开拍原片（{packaged_dir}/_raw/ 下无对应文件，"
+                "且台账未记 raw_clip_path）—— **不猜**，该条停线"
+            )
+            continue
+        item.source_sha256 = file_sha256(raw)
+
+    # ── 步骤 2.5：批次规划（有 warned 即整体停）──────────────────────────
+    # ⚠️ **两个 hash 都收** —— 删除账可能记**成片** hash，
+    # 而幂等键用的是**原片** hash（ADR-015 决策 5）。烧帧后两者不同。
+    deleted_hashes = frozenset(
+        digest
+        for row in read_jsonl(deleted_path)
+        for digest in (
+            str(row.get("source_sha256", "") or ""),
+            str(row.get("clip_sha256", "") or ""),
+        )
+        if digest
+    )
+    plan = plan_upload_batch(
+        upload_ledger,
+        [(item.style_code, item.source_sha256) for item in items],
+        account,
+        allow_reupload=args.allow_reupload or cfg.allow_reupload,
+        deleted_hashes=deleted_hashes,
+    )
+
+    warned_keys = {w.source_sha256 for w in plan.warned}
+    blocked_keys = {r.source_sha256 for r in plan.blocked}
+    uploadable_keys = {digest for _, digest in plan.uploadable}
+
+    # ── 步骤 3：烧封面帧 ───────────────────────────────────────────────
+    for item in items:
+        if item.stop_reason:
+            continue
+        if item.source_sha256 in warned_keys:
+            item.stop_reason = "已上传过 —— **可能已发布，先去后台确认，不要直接重发**"
+            continue
+        if item.source_sha256 in blocked_keys:
+            item.stop_reason = "批次内硬阻断（原片重复等）—— 批次必须停下等人工决策"
+            continue
+        if item.source_sha256 not in uploadable_keys:
+            item.stop_reason = "未进入可上传列表"
+
+        raw = _raw_for(packaged_dir, item.key, edited_ledger)
+        if raw is None:
+            continue
+
+        cover = args.cover or packaged_dir / f"{item.key}{cfg.cover_image_suffix}"
+        if not cover.exists():
+            item.stop_reason = f"缺封面图（{cover.name}）—— 需先做封面"
+            continue
+
+        out = packaged_dir / f"{item.key}.published.mp4"
+        if args.dry_run:
+            item.published_path = str(out)
+            continue
+        try:
+            burn_cover(
+                raw,
+                cover,
+                out,
+                seconds=cfg.cover_seconds,
+                tolerance=cfg.duration_tolerance,
+            )
+        except BurnError as exc:
+            item.stop_reason = f"封面烧帧失败：{exc}"
+            continue
+        item.published_path = str(out)
+        item.published_sha256 = file_sha256(out)
+
+    # ── 步骤 3.5：错峰定时分配（ADR-018 决策 4）─────────────────────────
+    # ⚠️ **只给就绪条目排期** —— 停线条目没有可发布的东西。
+    # ⚠️ **这是「计划发布时间」，不是「已发布」** —— 实际发布由人在平台点确认
+    # （ADR-015 决策 3：放行权在人）。
+    ready = [item for item in items if not item.stop_reason]
+    if ready:
+        try:
+            reference = _parse_now(args.now)
+            slots = assign_schedule_slots(
+                len(ready),
+                cfg.schedule_slots,
+                cfg.max_per_day,
+                now=reference,
+            )
+        except ValueError as exc:
+            print(f"参数错误：错峰定时分配失败 —— {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        for item, when in zip(ready, slots, strict=True):
+            item.scheduled_at = when
+
+    # ── 输出报告 ───────────────────────────────────────────────────────
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    report_path = ws.reports / f"upload-prepare-{stamp}.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "session": args.session,
+        "account": account,
+        "generated_at": stamp,
+        "dry_run": args.dry_run,
+        "summary": {
+            "total": len(items),
+            "ready": sum(1 for i in items if not i.stop_reason),
+            "stopped": sum(1 for i in items if i.stop_reason),
+            "warned": len(plan.warned),
+            "blocked": len(plan.blocked),
+        },
+        "items": [item.to_dict() for item in items],
+    }
+    report_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    _print_summary(payload, plan, report_path)
+    return EXIT_OK if payload["summary"]["stopped"] == 0 else EXIT_FAILED
+
+
+def _parse_now(raw: str | None) -> datetime | None:
+    """解析 ``--now``（ISO 8601）。**不给就返回 None** ⇒ 用当前时间。"""
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"--now 格式非法（要 ISO 8601，如 2026-12-09T09:00:00+08:00）：{raw}"
+        ) from exc
+
+
+def _collect_items(packaged_dir: Path, cfg: UploadConfig) -> list[PrepareItem]:
+    """读 ``_packaged/*.json`` 元数据 → 填表载荷。
+
+    **``title`` 空即停该条**（ADR-015 决策 4）—— **不编造文案**。
+    """
+    out: list[PrepareItem] = []
+    for meta_path in sorted(packaged_dir.glob("*.json")):
+        meta: MediaMeta | None = read_media_meta(meta_path)
+        if meta is None:
+            continue
+        key = meta_path.stem
+        item = PrepareItem(
+            key=key,
+            style_code=meta.style_code,
+            payload={
+                "title": meta.title,
+                "description": meta.description,
+                "hashtags": list(meta.hashtags),
+            },
+        )
+        if not meta.title.strip():
+            item.stop_reason = "title 为空 —— 文案未产出（环节 2.6），**不编造**"
+        out.append(item)
+    return out
+
+
+def _raw_for(packaged_dir: Path, key: str, ledger: dict[str, Any]) -> Path | None:
+    """找该条的开拍原片（``_raw/`` 下）。
+
+    ⚠️ **优先用台账里记的 ``raw_clip_path``**（包装时记下的映射）——
+    ``_raw/`` 里的文件名是开拍 artifact ID（``01_<id>.mp4``），**与台账 key 无关**。
+
+    ⚠️ **回退必须无歧义**：``_raw/`` 里只有一个文件时可以安全回退；
+    有多个文件时**按 mtime 取最新是错的** —— 那会把**别人的原片**配给这条，
+    导致算错的幂等身份（**重复发布**不可逆）。
+    ⇒ 多文件且无映射 ⇒ 返回 None（该条停线），**不猜**。
+    """
+    recorded = str(ledger.get(key, {}).get("raw_clip_path", "") or "")
+    if recorded:
+        path = Path(recorded)
+        if not path.is_absolute():
+            path = packaged_dir.parent.parent.parent / recorded
+        if path.exists():
+            return path
+
+    raw_dir = packaged_dir / "_raw"
+    if not raw_dir.exists():
+        return None
+    files = sorted(raw_dir.glob("*.mp4"))
+    if len(files) == 1:
+        return files[0]
+    return None
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    """读 JSON 文件。**不存在 / 解析失败返回空字典**（不是错误）。"""
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _load_upload_ledger(path: Path) -> UploadLedger:
+    """读上传账本。**文件不存在 = 空账本**（还没发过）。"""
+    if not path.exists():
+        return UploadLedger()
+    try:
+        return UploadLedger.load(path)
+    except (OSError, json.JSONDecodeError):
+        return UploadLedger()
+
+
+def _print_summary(payload: dict[str, Any], plan: object, report_path: Path) -> None:
+    """打印批次清单与每条的停线判断。"""
+    summary = payload["summary"]
+    print(
+        f"批次 {payload['session']} ｜ 账号 {payload['account']} ｜ "
+        f"共 {summary['total']} 条，就绪 {summary['ready']}，停线 {summary['stopped']}"
+    )
+    print(f"  幂等闸门：待决策 {summary['warned']} 条，硬阻断 {summary['blocked']} 条")
+
+    print("\n═══ 批次清单 ═══")
+    for item in payload["items"]:
+        mark = "✅" if not item["stop_reason"] else "⏹"
+        print(f"  {mark} {item['key']}  款号 {item['style_code'] or '(空)'}")
+        if item["stop_reason"]:
+            print(f"       停线原因：{item['stop_reason']}")
+        else:
+            payload_obj = item["payload"]
+            print(f"       标题：{payload_obj['title']}")
+            print(f"       话题：{'、'.join(payload_obj['hashtags']) or '(无)'}")
+            print(f"       原片 hash：{item['source_sha256'][:16]}…")
+            if item.get("scheduled_at"):
+                print(f"       计划发布：{item['scheduled_at']}")
+            if item["published_sha256"]:
+                print(f"       待发布 hash：{item['published_sha256'][:16]}…")
+            if item["burn"]:
+                burn = item["burn"]
+                print(
+                    f"       烧帧校验：时长 {burn['duration_before']:.3f}→"
+                    f"{burn['duration_after']:.3f}s（Δ{burn['duration_delta']:+.3f}）"
+                    f" 编码 {burn['video_codec']}"
+                )
+
+    print(f"\n报告已写入 {report_path}")
+    if summary["stopped"]:
+        print("⚠️ 有条目停线 —— **不要打开浏览器**，先处理停线原因。")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

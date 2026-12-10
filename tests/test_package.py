@@ -12,19 +12,23 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from conftest import MakeVideo
 from liveclip.package import (
     KaipaiError,
     PackageError,
     TitleOverlay,
     apply_title_overlay,
     build_title_overlay_args,
+    compute_template_version,
     package_clip,
     package_many,
     smartedit_args,
     submit_smartedit,
+    write_meta_sidecar,
 )
 
 # ── 参数生成（纯函数，不调 CLI）──────────────────────────────────────────
@@ -68,9 +72,7 @@ def test_title_overlay_args_structure() -> None:
     ⚠️ **默认不画黑底条**（用户 2026-12-08 定：「不用黑色矩形框」）——
     描边字精确盖原字，不遮画面（ADR-012 决策 4 残留问题「底条遮脸」）。
     """
-    args = build_title_overlay_args(
-        Path("in.mp4"), Path("out.mp4"), "四经绞罗", "黑色上衣橙边"
-    )
+    args = build_title_overlay_args(Path("in.mp4"), Path("out.mp4"), "四经绞罗", "黑色上衣橙边")
     vf = args[args.index("-vf") + 1]
     assert "drawbox=" not in vf
     assert "drawtext=" in vf
@@ -84,9 +86,7 @@ def test_title_overlay_args_structure() -> None:
 def test_title_overlay_uses_configured_rectangle() -> None:
     """⚠️ 矩形必须来自配置，**不能 hard code**（随机模板下位置不同）。"""
     overlay = TitleOverlay(x=11, y=22, width=333, height=444, draw_box=True)
-    args = build_title_overlay_args(
-        Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay
-    )
+    args = build_title_overlay_args(Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay)
     vf = args[args.index("-vf") + 1]
     assert "x=11:y=22:w=333:h=444" in vf
 
@@ -94,9 +94,7 @@ def test_title_overlay_uses_configured_rectangle() -> None:
 def test_title_overlay_draw_box_can_be_enabled() -> None:
     """黑底条**仍可开**（显式配置时）—— 开关，不是一刀切。"""
     overlay = TitleOverlay(draw_box=True)
-    args = build_title_overlay_args(
-        Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay
-    )
+    args = build_title_overlay_args(Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay)
     vf = args[args.index("-vf") + 1]
     assert "drawbox=" in vf
     assert "drawtext=" in vf
@@ -126,9 +124,7 @@ def test_title_overlay_without_subtitle_has_one_drawtext() -> None:
 
 def test_title_overlay_escapes_special_characters() -> None:
     """冒号/单引号/逗号必须转义，否则 filtergraph 破图。"""
-    args = build_title_overlay_args(
-        Path("in.mp4"), Path("out.mp4"), "真丝:夏季'新款',限量"
-    )
+    args = build_title_overlay_args(Path("in.mp4"), Path("out.mp4"), "真丝:夏季'新款',限量")
     vf = args[args.index("-vf") + 1]
     # 转义后不应有裸冒号紧跟在 text=' 之后的未转义形式
     assert r"\:" in vf
@@ -219,10 +215,11 @@ def test_submit_smartedit_raises_without_session_id(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.slow
 def test_package_clip_records_ledger_only_after_success(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """✅ 成功才记账（ADR-013 Step 6）。"""
     clip = make_video(duration=3.0, name="src.mp4")
+
     def fake_overlay(source, dest, title, subtitle="", overlay=None, **kw):  # type: ignore[no-untyped-def]
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"x")
@@ -248,7 +245,7 @@ def test_package_clip_records_ledger_only_after_success(
 
     monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
 
-    recorded: list[tuple[str, dict]] = []
+    recorded: list[tuple[str, dict[str, Any]]] = []
     result = package_clip(
         clip,
         tmp_path / "out",
@@ -267,7 +264,7 @@ def test_package_clip_records_ledger_only_after_success(
 
 @pytest.mark.slow
 def test_package_clip_does_not_record_on_failure(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """❌ 失败不记账 —— 否则留下假记录，后续误判为「已剪过」而漏剪。"""
     clip = make_video(duration=3.0, name="src2.mp4")
@@ -310,7 +307,7 @@ def test_package_clip_does_not_record_on_failure(
 
 
 def test_package_clip_dry_run_does_not_submit(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """dry-run 只预检：不提交、不下载、不记账。"""
     clip = make_video(duration=2.0, name="src3.mp4")
@@ -335,7 +332,7 @@ def test_package_clip_dry_run_does_not_submit(
 
 
 def test_package_clip_does_not_touch_frame_by_default(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """⚠️ **默认不对画面做任何处理**（用户 2026-12-08 定）。
 
@@ -377,7 +374,7 @@ def test_package_clip_does_not_touch_frame_by_default(
     assert result.output_path.read_bytes() == b"raw-bytes"
 
 
-def test_package_clip_missing_source_raises(make_video, tmp_path: Path) -> None:
+def test_package_clip_missing_source_raises(make_video: MakeVideo, tmp_path: Path) -> None:
     """切片不存在 → 报错。"""
     with pytest.raises(PackageError, match="切片不存在"):
         package_clip(
@@ -392,7 +389,7 @@ def test_package_clip_missing_source_raises(make_video, tmp_path: Path) -> None:
 
 
 def test_package_many_is_sequential_and_stops_on_failure(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """单条失败立即停 —— 不能让 5 条里扣了 3 条才发现问题。"""
     clip = make_video(duration=2.0, name="src4.mp4")
@@ -410,7 +407,7 @@ def test_package_many_is_sequential_and_stops_on_failure(
 
 
 def test_package_many_continues_when_not_stopping(
-    monkeypatch: pytest.MonkeyPatch, make_video, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """stop_on_failure=False 时继续下一条。"""
     clip = make_video(duration=2.0, name="src5.mp4")
@@ -430,7 +427,7 @@ def test_package_many_continues_when_not_stopping(
 
 
 @pytest.mark.slow
-def test_apply_title_overlay_produces_playable_file(make_video, tmp_path: Path) -> None:
+def test_apply_title_overlay_produces_playable_file(make_video: MakeVideo, tmp_path: Path) -> None:
     """真实跑一次 ffmpeg 覆盖，产出可解码的文件。"""
     source = make_video(duration=2.0, name="ov_src.mp4")
     dest = tmp_path / "overlaid.mp4"
@@ -438,21 +435,21 @@ def test_apply_title_overlay_produces_playable_file(make_video, tmp_path: Path) 
     apply_title_overlay(source, dest, "四经绞罗", "黑色上衣橙边")
 
     assert dest.exists()
-    from liveclip.probe import probe
+    from liveclip.core.probe import probe
 
     info = probe(dest)
     assert info.duration_seconds == pytest.approx(2.0, abs=0.5)
 
 
 @pytest.mark.slow
-def test_apply_title_overlay_keeps_audio(make_video, tmp_path: Path) -> None:
+def test_apply_title_overlay_keeps_audio(make_video: MakeVideo, tmp_path: Path) -> None:
     """覆盖不应丢音轨（``-c:a copy``）。"""
     source = make_video(duration=2.0, with_audio=True, name="ov_src2.mp4")
     dest = tmp_path / "overlaid2.mp4"
 
     apply_title_overlay(source, dest, "标题")
 
-    from liveclip.probe import probe
+    from liveclip.core.probe import probe
 
     assert probe(dest).has_audio
 
@@ -467,8 +464,24 @@ def test_ledger_writer_appends_count(tmp_path: Path) -> None:
     ledger = tmp_path / "edited.json"
     write = _make_ledger_writer(ledger)
 
-    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-08", "source_session": "s", "clip_paths": ["a.mp4"]})
-    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-09", "source_session": "s", "clip_paths": ["b.mp4"]})
+    write(
+        "k1",
+        {
+            "edited_count": 1,
+            "last_edited_at": "2026-12-08",
+            "source_session": "s",
+            "clip_paths": ["a.mp4"],
+        },
+    )
+    write(
+        "k1",
+        {
+            "edited_count": 1,
+            "last_edited_at": "2026-12-09",
+            "source_session": "s",
+            "clip_paths": ["b.mp4"],
+        },
+    )
 
     payload = json.loads(ledger.read_text(encoding="utf-8"))
     assert payload["k1"]["edited_count"] == 2
@@ -482,7 +495,15 @@ def test_ledger_writer_creates_file(tmp_path: Path) -> None:
 
     ledger = tmp_path / "sub" / "edited.json"
     write = _make_ledger_writer(ledger)
-    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-08", "source_session": "s", "clip_paths": ["a.mp4"]})
+    write(
+        "k1",
+        {
+            "edited_count": 1,
+            "last_edited_at": "2026-12-08",
+            "source_session": "s",
+            "clip_paths": ["a.mp4"],
+        },
+    )
 
     assert ledger.exists()
     assert json.loads(ledger.read_text(encoding="utf-8"))["k1"]["edited_count"] == 1
@@ -498,7 +519,15 @@ def test_ledger_writer_preserves_other_keys(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     write = _make_ledger_writer(ledger)
-    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-08", "source_session": "s", "clip_paths": ["a.mp4"]})
+    write(
+        "k1",
+        {
+            "edited_count": 1,
+            "last_edited_at": "2026-12-08",
+            "source_session": "s",
+            "clip_paths": ["a.mp4"],
+        },
+    )
 
     payload = json.loads(ledger.read_text(encoding="utf-8"))
     assert payload["other"]["edited_count"] == 5
@@ -527,3 +556,100 @@ def test_ledger_entry_has_sku_placeholder(tmp_path: Path) -> None:
     payload = json.loads(ledger.read_text(encoding="utf-8"))
     assert "sku" in payload["20261207@0.000"]
     assert payload["20261207@0.000"]["sku"] == ""
+
+
+# ── 同名元数据（环节 4 的机械校验输入）───────────────────────────────────
+
+
+def test_write_meta_sidecar_fills_replay_id_and_duration(
+    make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """成片落盘时写同名 ``.json`` —— **实测成片时长**，不是切前时长。"""
+    source = make_video(duration=4.0, name="meta_src.mp4")
+    out_dir = tmp_path / "pkg" / "20261207" / "_packaged"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = out_dir / "20261207@0.000.mp4"
+    final.write_bytes(source.read_bytes())
+
+    path = write_meta_sidecar(final, source, sku="101-25C23", replay_id="20261207")
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert path.name == "20261207@0.000.json"
+    assert payload["style_code"] == "101-25C23"
+    assert payload["replay_id"] == "20261207"
+    # 实测成片时长（不是 0，也不是切前时长）
+    assert payload["duration_seconds"] > 0.0
+
+
+def test_write_meta_sidecar_leaves_empty_values_empty(
+    make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """⚠️ **没有来源就留空，绝不编造**（款号空、文案空、product_id 空）。"""
+    source = make_video(duration=2.0, name="meta_src2.mp4")
+    out_dir = tmp_path / "pkg2" / "20261207" / "_packaged"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = out_dir / "20261207@100.000.mp4"
+    final.write_bytes(source.read_bytes())
+
+    path = write_meta_sidecar(final, source, sku="")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+
+    assert payload["style_code"] == ""
+    assert payload["title"] == ""
+    assert payload["description"] == ""
+    assert payload["hashtags"] == []
+    assert payload["product_id"] == ""
+
+
+def test_template_version_distinguishes_configs() -> None:
+    """配置版本能区分版本即可（spec §3.5「配置版本变 → 出新版」）。"""
+    v1 = compute_template_version(enable_quick_cut=1, lang="zh-Hans")
+    v2 = compute_template_version(enable_quick_cut=1, lang="en")
+    v3 = compute_template_version(enable_quick_cut=1, lang="zh-Hans")
+    assert v1 != v2
+    assert v1 == v3  # 同一配置 → 同一版本
+    assert len(v1) == 12
+
+
+def test_package_clip_writes_meta_sidecar(
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """端到端：包装成功后**成片与同名元数据同时落盘**。"""
+    clip = make_video(duration=3.0, name="src_meta.mp4")
+    _patch_cli(
+        monkeypatch,
+        {
+            "smartedit": _smartedit_ok(),
+            "task-progress": _FakeProc(
+                returncode=0, stdout=json.dumps({"url": "https://x/a.mp4"}) + "\n"
+            ),
+        },
+    )
+
+    def fake_download(url: str, out_dir: Path, **kw):  # type: ignore[no-untyped-def]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        target.write_bytes(source_bytes)
+        return target
+
+    source_bytes = clip.read_bytes()
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    out_dir = tmp_path / "pkg3" / "20261207" / "_packaged"
+    result = package_clip(
+        clip,
+        out_dir,
+        ledger_key="20261207@0.000",
+        title="标题",
+        sku="101-25C23",
+    )
+
+    assert result.status == "packaged"
+    assert result.output_path is not None
+    assert result.meta_path is not None
+    assert result.meta_path.exists()
+    assert result.meta_path.name == "20261207@0.000.json"
+
+    payload = json.loads(result.meta_path.read_text(encoding="utf-8"))
+    assert payload["style_code"] == "101-25C23"
+    assert payload["replay_id"] == "20261207"

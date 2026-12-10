@@ -18,9 +18,16 @@ import os
 import sys
 from pathlib import Path
 
-from liveclip.download import DEFAULT_USER_AGENT, DownloadError, fetch_replay
-from liveclip.ffmpeg import FfmpegError, run_ffmpeg
-from liveclip.probe import ProbeError, probe
+from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
+from liveclip.core.probe import ProbeError, probe
+from liveclip.download import (
+    DEFAULT_HLS_CONCURRENCY,
+    DEFAULT_HLS_TIMEOUT,
+    DEFAULT_USER_AGENT,
+    DownloadError,
+    fetch_hls,
+    fetch_replay,
+)
 
 URL_ENV = "LIVECLIP_REPLAY_URL"
 
@@ -60,6 +67,18 @@ def main(argv: list[str] | None = None) -> int:
         help="读超时秒数 —— 卡住判定线（默认 30）",
     )
     parser.add_argument(
+        "--hls-timeout",
+        default=DEFAULT_HLS_TIMEOUT,
+        type=float,
+        help=f"HLS 单片请求超时秒数（默认 {DEFAULT_HLS_TIMEOUT:.0f}）",
+    )
+    parser.add_argument(
+        "--hls-concurrency",
+        default=DEFAULT_HLS_CONCURRENCY,
+        type=int,
+        help=f"HLS 分片并发下载线程数（默认 {DEFAULT_HLS_CONCURRENCY}）",
+    )
+    parser.add_argument(
         "--no-verify",
         action="store_true",
         help="跳过完整解码校验（仅校验字节数）",
@@ -93,17 +112,31 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
+    # 按 URL 形态分流：HLS（.m3u8）走 ffmpeg 拉流，mp4 直链走分片续传。
+    # 判定只认「URL 含 .m3u8」，不认其它。
+    is_hls = ".m3u8" in url
+
     try:
-        result = fetch_replay(
-            url,
-            dest,
-            chunk_bytes=args.chunk_mb * 1024 * 1024,
-            max_attempts=args.max_attempts,
-            read_timeout=args.read_timeout,
-            user_agent=args.user_agent,
-            verify=None if args.no_verify else _verify_decode,
-            on_progress=on_progress,
-        )
+        if is_hls:
+            result = fetch_hls(
+                url,
+                dest,
+                user_agent=args.user_agent,
+                verify=None if args.no_verify else _verify_decode,
+                timeout=args.hls_timeout,
+                concurrency=args.hls_concurrency,
+            )
+        else:
+            result = fetch_replay(
+                url,
+                dest,
+                chunk_bytes=args.chunk_mb * 1024 * 1024,
+                max_attempts=args.max_attempts,
+                read_timeout=args.read_timeout,
+                user_agent=args.user_agent,
+                verify=None if args.no_verify else _verify_decode,
+                on_progress=on_progress,
+            )
     except DownloadError as exc:
         print(f"\n硬失败：{exc}", file=sys.stderr)
         return 1
@@ -114,6 +147,14 @@ def main(argv: list[str] | None = None) -> int:
     print()  # 收掉进度行的 \r
     if result.skipped:
         print(f"幂等命中：{result.path} 已存在且校验通过，跳过下载")
+    elif is_hls:
+        print(
+            f"HLS 分片下载完成：{result.path}\n"
+            f"  分片      {result.chunks_downloaded}/{result.chunks_total} 片"
+            f"（断点续传：{'是' if result.resumed else '否'}）\n"
+            f"  本次下载  {result.downloaded_bytes / 1048576:.1f} MB\n"
+            f"  文件大小  {result.total_bytes / 1048576:.1f} MB"
+        )
     else:
         print(
             f"下载完成：{result.path}\n"

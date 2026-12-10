@@ -74,6 +74,8 @@ STEPS: dict[str, StepFn] = {
 
 **`config.toml` 只放参数，不放顺序。**
 
+> **⚠️ 2026-12-09 修正（ADR-018 决策 1）**：本决策「不写编排层」被部分推翻。1.0 串流程新增**薄批处理脚本 `run_batch.py`**，但只做「subprocess 顺序调用 + 人工关口断点」，**不解析业务数据、不重试、不决策**。本决策反对的「复杂编排框架 / `Pipeline` 类 / `run_all`（带业务逻辑）」**仍然不做**。详见 [ADR-018](018-pipeline-orchestration.md)。
+
 ### 3. 注册表在 Step 1 就该有（不同意"推迟到第 3 个步骤"）
 
 有建议"分两次：Step 1 只做 config/workspace/errors/CLI 骨架，`steps/` 注册表等第 3 个步骤真出现时再抽"，理由是"现在只有 scan/cut 两个候选"。

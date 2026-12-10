@@ -4,9 +4,9 @@
 用法::
 
     uv run python scripts/record_upload.py \
-        --ledger data/uploads.json \
+        --ledger data/ledger/upload.json \
         --account my_account \
-        --result '{"style_code":"A001","clip_sha256":"...","ok":true,"video_id":"123456"}'
+        --result '{"style_code":"A001","source_sha256":"...","ok":true,"video_id":"123456"}'
 
 或从文件批量读入（JSON 数组）。
 
@@ -33,7 +33,12 @@ from liveclip.upload import UploadLedger, UploadRecord, UploadStatus
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="记录上传结果")
-    parser.add_argument("--ledger", required=True, type=Path, help="上传账本 JSON 路径")
+    parser.add_argument(
+        "--ledger",
+        default=Path("data/ledger/upload.json"),
+        type=Path,
+        help="上传账本 JSON 路径（默认 data/ledger/upload.json）",
+    )
     parser.add_argument("--account", required=True, help="目标账号")
     parser.add_argument("--result", default=None, help="单条结果 JSON 字符串")
     parser.add_argument("--results-file", type=Path, default=None, help="结果 JSON 数组文件")
@@ -69,12 +74,22 @@ def main(argv: list[str] | None = None) -> int:
     now = datetime.now(UTC).isoformat(timespec="seconds")
     for row in rows:
         ok = bool(row.get("ok", False))
+        # ⚠️ **回读未确认** ⇒ ``submitted_unverified``，不是 ``failed``
+        # （ADR-015 决策 6）：记 FAILED 会让重跑**重发已发布的视频**。
+        status = str(row.get("status", "") or "")
+        if status == UploadStatus.SUBMITTED_UNVERIFIED.value:
+            resolved = UploadStatus.SUBMITTED_UNVERIFIED
+        elif ok:
+            resolved = UploadStatus.SUCCEEDED
+        else:
+            resolved = UploadStatus.FAILED
         record = UploadRecord(
             style_code=str(row["style_code"]),
-            clip_sha256=str(row["clip_sha256"]),
+            source_sha256=str(row["source_sha256"]),
             account=args.account,
-            status=UploadStatus.SUCCEEDED if ok else UploadStatus.FAILED,
+            status=resolved,
             platform_video_id=str(row.get("video_id", "")),
+            published_sha256=str(row.get("published_sha256", "")),
             message=str(row.get("message", "")),
             updated_at=now,
         )
@@ -84,7 +99,9 @@ def main(argv: list[str] | None = None) -> int:
 
     ledger.save(args.ledger)
     print(
-        f"账本已更新: {args.ledger}  （共 {len(ledger.records)} 条，成功 {len(ledger.succeeded())}）"
+        f"账本已更新: {args.ledger}  （共 {len(ledger.records)} 条，"
+        f"成功 {len(ledger.succeeded())}，"
+        f"已提交未验证 {len(ledger.submitted_unverified())}）"
     )
     return 0
 

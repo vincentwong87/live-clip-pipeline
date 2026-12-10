@@ -20,12 +20,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from liveclip.config import CutConfig
-from liveclip.errors import HardFailure
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
+from liveclip.core.config import CutConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 from liveclip.segment import SegmentError, load_plan
-from liveclip.workspace import Workspace
 
 __all__ = ["run"]
 
@@ -44,9 +44,7 @@ def run(ws: Workspace, cfg: CutConfig, report: ReportWriter) -> StepOutcome:
 
     plan_path = ws.segments / replay_id / "plan.json"
     if not plan_path.exists():
-        raise HardFailure(
-            f"缺少切分计划 {plan_path}，请先跑 segment 步骤"
-        )
+        raise HardFailure(f"缺少切分计划 {plan_path}，请先跑 segment 步骤")
 
     try:
         plan = load_plan(plan_path)
@@ -86,9 +84,12 @@ def run(ws: Workspace, cfg: CutConfig, report: ReportWriter) -> StepOutcome:
 
         artifacts.append(result.path)
         report.success(
-            "cut", label,
+            "cut",
+            label,
             f"切出 {result.duration:.1f}s（{result.bytes // 1024}KB）",
-            path=str(result.path), start=segment.start, end=segment.end,
+            path=str(result.path),
+            start=segment.start,
+            end=segment.end,
         )
 
     # ── 2. 缺口（空档期）→ unmatched/<id>/ ─────────────────────────────────
@@ -114,7 +115,8 @@ def run(ws: Workspace, cfg: CutConfig, report: ReportWriter) -> StepOutcome:
 
         artifacts.append(result.path)
         report.success(
-            "cut", f"缺口 {label}",
+            "cut",
+            f"缺口 {label}",
             f"切出缺口 {result.duration:.1f}s",
             path=str(result.path),
         )

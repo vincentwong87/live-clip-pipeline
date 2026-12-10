@@ -291,9 +291,7 @@ def save_gallery_index(products: Sequence[Product], root: Path) -> Path:
             )
     target = gallery_index_path(root)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    target.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return target
 
 

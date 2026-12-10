@@ -1,7 +1,7 @@
 # 001 直播切片流水线 · 实施计划
 
-**状态**：v1.0（Step 1 实施中）
-**日期**：2026-12-07
+**状态**：v1.0（全链路闭环，待 merge + tag）
+**日期**：2026-12-10
 **关联**：[spec.md](spec.md)（需求与验收）、[docs/README.md](../../docs/README.md)（文档索引与 ADR 清单）
 
 > 本文件只讲 **how**。需求与验收标准在 spec；决策论证在 ADR；变更在 [CHANGELOG](../../CHANGELOG.md)。
@@ -10,39 +10,40 @@
 
 ## 1. 目标与范围
 
-把 TikTok 直播回放自动切成「每款一个原片片段 + 款号归属」。**Step 1 交付到"能出可用切片"为止**，款匹配是后处理。
+把 TikTok 直播回放自动切分成片并上传发布。**1.0 全链路已闭环**（下载 → 切分 → 预选 → 文案 → 包装成片 → 上传定时发布），宋锦一条端到端走通（2026-12-10 预约发布 18:00）。
 
-### 本阶段做
+### 全链路环节
 
-| 序 | 步骤 | 详见 |
-|---|---|---|
-| 1 | 下载回放 | [ADR-004](../../docs/adr/004-replay-download-route.md) |
-| 2 | 抽帧 + 场景切分 | §6.2 |
-| 3 | 切片落盘 | §6.3 |
-| 4 | 款图库同步（本地缓存） | [ADR-007](../../docs/adr/007-llm-sku-matching.md) 决策 4 |
-| 5 | LLM 匹配（后处理） | [ADR-007](../../docs/adr/007-llm-sku-matching.md) |
-| 6 | 上传账本（去重） | §6.6 |
+| 序 | 步骤 | 状态 | 详见 |
+|---|---|---|---|
+| 1 | 下载回放 | ✅ | [ADR-004](../../docs/adr/004-replay-download-route.md) |
+| 2 | 抽帧 + 场景切分 | ✅ | §6.2 |
+| 3 | 切片落盘 | ✅ | §6.3 |
+| 3.5 | 预选择（配额挑款，0 豆） | ✅ | §6.3.5、ADR-013 |
+| 3.6 | 文案生成（title/desc/hashtags） | ✅ | §6.3.7、ADR-016 |
+| 4.5 | 包装成片（smartedit 8 豆） | ✅ | §6.3.6、ADR-012 |
+| 4 | 款图库同步（本地缓存） | ✅ | ADR-007 决策 4 |
+| 5 | LLM 匹配（后处理，可关） | ✅ | ADR-007 |
+| 6 | 上传账本（去重） | ✅ | §6.6 |
+| 7 | 上传器（半自动，定时发布） | ✅ | §6.7、ADR-015 |
 
-**1–3 是主流程，4–6 是后处理。** 匹配失败/关闭时切片照常落盘，只是款号字段为空。
+**1–3 主流程、3.5–4.5 付费路径、4–6 后处理、7 发布闭环。** 匹配失败/关闭时切片照常落盘，只是款号字段为空。
 
-### 本阶段不做（Non-Goals）
-
-成片、文案、字幕、待审目录、上传、审核结论。**这些都不产生数据，延后无代价。**
-
-**自动化测试交付暂停**：本阶段不要求新增测试，也不把测试通过率列为验收项。既有断言**不得被 AI 改动**（STD-002）—— 因此 P-4 / P-5 / P-9 一并搁置。
-
-### Step 1 验收标准
+### 验收标准（已全部达成）
 
 | # | 判据 |
 |---|---|
 | 1 | 一场真实回放自动下载到 `raw/`，可完整解码，时长与平台显示差 ≤2s |
 | 2 | 飞书清单**只读**拉通，主图落到 `cache/feishu_img/`，无主图款被提示而非报错 |
 | 3 | 每款产出原片片段，起止落在时间轴内、不重叠，缺口全进 `unmatched/` |
-| 4 | **款匹配开启时**：每款带款号归属，或带 Top 3 候选并标"待确认"；`match.mode=off` 或匹配整体失败时**本条不适用** —— 款号字段为空不算失败（§1 L26、ADR-007） |
+| 4 | **款匹配开启时**：每款带款号归属，或带 Top 3 候选并标"待确认"；`match.mode=off` 或匹配整体失败时**本条不适用** —— 款号字段为空不算失败 |
 | 5 | 运行报告列出全部成功 / 警告 / 失败条目，含失败款数 |
 | 6 | 重跑同一场不重复下载（幂等键 = 平台回放 ID） |
 | 7 | 每款落 L1 指标原值，**不出综合分、不丢片**（ADR-002 决策 1） |
 | 8 | 全部落盘路径经 `Workspace` 派生；报告与 segment json 带 `workspace_id`（ADR-003 决策 3） |
+| 9 | 预选择按配额挑款、付费前完成，每条剔除带原因编号（§6.3.5） |
+| 10 | 文案生成带 `basis` 校验、合规命中只标注不删（§6.3.7） |
+| 11 | 上传端到端：选文件注入 → 填表 → hashtag 点选 → 定时 → 点发布 → 回读 → 记账（§6.7） |
 
 ---
 
@@ -50,7 +51,7 @@
 
 ```
 TikTok Seller Center
-        │  ① 下载（Playwright 提 URL → httpx 分片）
+        │  ① 下载（CDP 抓 m3u8 → HLS 逐片下 ts）
         ▼
    raw/<replay_id>.mp4
         │  ② 抽帧 + 场景切分
@@ -84,11 +85,13 @@ TikTok Seller Center
 | ① 下载 | 平台回放 ID | `raw/<id>.mp4` | ADR-004 |
 | ② 抽帧切分 | `raw/<id>.mp4` | `frames/` + `segments/<id>/*.json`（无 sku） | §6.2 |
 | ③ 切片 | `segments/*.json` | `clips/<id>/<sku>/` 或 `_pending/` | §6.3 |
-| ③.5 预选择 | 切片 + chat 分析 + 台账 | `segments/<id>/preselect.json`（待审清单） | §6.3.5、ADR-013 |
+| ③.5 预选择 | 切片 + chat 分析（1.0 开拍 `kaipai chat` 0 豆；2.0 本地 ASR + 本地 LLM，[ADR-019](../../docs/adr/019-chat-analysis-channel-and-failure-semantics.md)）+ 台账 | `segments/<id>/preselect.json`（待审清单） | §6.3.5、ADR-013、ADR-019 |
+| ③.6 文案生成 | 入选款 + `analysis_seg*.json` | `segments/<id>/copy.json`（title/description/hashtags + basis） | §6.3.7、ADR-016 |
 | ④.5 包装 | 切片 + 标题 | `clips/<id>/_packaged/` | §6.3.6、ADR-012 |
 | ④ 图库同步 | 飞书 bitable | `cache/feishu_img/<sku>.jpg` + 索引 | ADR-007 决策 4 |
 | ⑤ LLM 匹配 | 帧 + 候选图 | 回写 `segments/*.json` 的 sku 字段 | ADR-007、ADR-009 |
-| ⑥ 上传账本 | 切片 + sku | `ledger/*.json`（append-only） | §6.6 |
+| ⑥ 上传账本 | 切片 + sku | `ledger/*.json`（JSON 数组，见 §5.2） | §6.6 |
+| ⑦ 上传器 | `_packaged/<key>.mp4` | 定时发布 + 回读 + 记账 | §6.7、ADR-015 |
 
 ---
 
@@ -116,10 +119,11 @@ StepFn = Callable[["Workspace", "StepConfig", "ReportWriter"], "StepOutcome"]
 
 STEPS: dict[str, StepFn] = {  # src/liveclip/steps/__init__.py
     "download": download.run,
-    "scan": scan.run,
-    "match": match.run,
     "segment": segment.run,
     "cut": cut.run,
+    "gallery": gallery.run,
+    "match": match.run,
+    "ledger": ledger.run,
 }
 ```
 
@@ -127,15 +131,29 @@ STEPS: dict[str, StepFn] = {  # src/liveclip/steps/__init__.py
 
 新增一个步骤 = 2 处必改（新建 step 文件 + 注册表加一行）+ 2 处新增（config 段 + 测试）。
 
+**环节 5 不进 `STEPS`** —— 上传是交互式动作（人在环），不适合 shell `&&` 编排。形态见 [ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 1。
+
 ### 3.3 模块边界
 
 | 模块 | 只做 | 明确不做 |
 |---|---|---|
 | `feishu.py` | 只读拉取记录 + 下载主图 | **不写回、不上传、不调历史脚本的写接口** |
 | `download.py` | `fetch_replay(url, dest) -> Path` | 不点写操作按钮；不自动登录 |
+| `gap.py` | 空档检测（信号检测器 → 组合策略 → 切分） | 阈值全进 config |
+| `cut.py` | ffmpeg 精确切 | 不含业务判据 |
+| `frames.py` | 帧预筛（清晰度 + 稳定性 + 时间分散） | 不输出匹配结论 |
+| `l1.py` | L1 视听指标原值落盘 | **不算加权分、不丢片** |
 | `match.py` | 输出款号归属 + 候选 + 置信度 | **不做硬阈值自动采纳** |
-| `scan.py` / `cut.py` | ffmpeg 抽帧 / 精确切 | 不含业务判据（阈值全进 config） |
-| `uploader.py`（Step 2） | 浏览器上传 + 回读验证 | **不自动重试写操作** |
+| `preselect.py` | 六步预选（剔除/去重/打分/截断） | 零模型调用、零外部调用 |
+| `copy.py` | 文案生成（LLM + basis 校验 + 合规标注） | 不静默改写合规词 |
+| `package.py` | 包装成片（smartedit + 标题覆盖） | 不并发提交、超时不自动重发 |
+| `cover.py` | 封面生成（开拍出图 + 本地三行文案） | 文案不用开拍泛化词 |
+| `burn.py` | 封面烧首帧（复用 `ffmpeg.py`） | 不生成封面、不改 `_raw/` 原片（[ADR-014](../../docs/adr/014-cover-burn-first-frame.md)） |
+| `audit.py` | 成片/待审机械校验 | 只校验不裁量 |
+| `upload.py` | 幂等身份 / 批次规划 / 状态迁移 / 回读比对 | **不含浏览器动作**；不自动重试写操作 |
+| `ledger.py` | 账本工具（JSONL 读写函数） | `UploadRecord` 已废弃（权威在 `upload.py`） |
+
+**浏览器动作不在代码里** —— 由 AI 会话走官方扩展 MCP 执行，五个人机交接点见 [ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 2。
 
 ### 3.4 关键接口签名
 
@@ -172,15 +190,16 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 | ffmpeg | `imageio-ffmpeg` 二进制 | — | 单平台二进制，不依赖系统 ffmpeg；跨平台由它负责 | STD-001 |
 | 媒体探测 | `av`（PyAV） | — | 比解析 ffmpeg stderr 稳 | — |
 | 浏览器自动化 | Playwright | — | 唯一同时满足复用登录态 / 确定性 / 零 LLM / 可无人值守 | ADR-004 |
-| 下载 | httpx（分片续传）/ ffmpeg（HLS） | — | 浏览器下大文件慢且不可控 | ADR-004 决策 5 |
+| 下载 | httpx（mp4 分片续传 / HLS 逐片下 ts + 断点续传） | — | 浏览器下大文件慢且不可控；ffmpeg 一把梭已因中断作废被推翻 | ADR-018 决策 2 / ADR-004 决策 5 |
 | 图像处理 | numpy + Pillow | — | 帧质量打分与拼图，零新依赖 | ADR-009 |
 | 款匹配 | **MiniMax-M4**（多模态） | — | embedding 在飞书图库不可用；LLM n×m 实测 4/4 | ADR-007 |
+| 文案生成 | **MiniMax（文本，复用同一客户端）** | — | 不新增依赖；营销感靠人设 prompt + 依据校验 | ADR-016 |
 | 配置 | `tomllib`（标准库） | — | 产物只有 5 个，不引 pydantic | STD-002 |
 | 静态检查 | ruff + mypy strict | — | — | STD-002 |
 | 测试 | pytest + lavfi 现场合成素材 | — | CI 不下载任何东西 | STD-002 |
-| CI | GitHub Actions（lint / test 两 job） | — | — | — |
+| CI | GitHub Actions（lint / test / lock / smoke / docs 五 job） | — | — | — |
 
-**Step 1 刻意不装**：`faster-whisper`、`onnxruntime`、任何 LLM SDK（除 MiniMax 直调）、`meitu-kaipai-skills-cli`。需要时再装。
+**1.0 刻意不装**：`faster-whisper`、`onnxruntime`、任何 LLM SDK（除 MiniMax 直调）、`meitu-kaipai-skills-cli`。需要时再装。
 
 **依赖准入**：每个依赖须回答"被哪个环节用、去掉会怎样"，答不出 → 不引（[STD-001](../../docs/standards/dependency-admission.md)）。
 
@@ -200,38 +219,54 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 ├── segments/<replay_id>/<seg>.json         # 切分计划 + 款号归属 + L1 原值
 ├── segments/<replay_id>/analysis.json      # chat 分析结果（0 豆，三类分段 + 款边界）
 ├── segments/<replay_id>/preselect.json     # 环节 2.5 待审清单（selected[] + rejected[]）
+├── segments/<replay_id>/copy.json          # 环节 2.6 文案（按 style_index + basis + risk_flags）
 ├── clips/<replay_id>/<sku>/                # 已确认款的原片片段
 ├── clips/<replay_id>/_pending/<起>-<止>/    # 待确认（只有候选、无确定款）
-├── clips/<replay_id>/_packaged/            # 环节 3.5 成片（smartedit + 标题覆盖）
+├── clips/<replay_id>/_packaged/            # 环节 4.5 成片（开拍原片 + 待发布产物）
+│   ├── _raw/                               # 开拍原片 —— **不覆盖**，幂等身份来源
+│   ├── <key>.mp4                           # 待发布产物（含封面首帧）
+│   ├── <key>.cover.jpg                     # 本次封面图（留档）
+│   └── <key>.json                          # 同名元数据（MediaMeta）
 ├── unmatched/<replay_id>/                  # 匹配不上任何款的缺口
 ├── deferred/<replay_id>/                   # Step 2：低分款（ADR-002，不删）
-├── ledger/                                 # append-only 账本
-│   └── edited.json                         # 已剪台账（ADR-013 决策 4）
+├── ledger/                                 # 账本（混合格式，见 §5.2）
+│   ├── edited.json                         # 已剪台账（JSON 聚合，ADR-013 决策 4）
+│   ├── upload.json                         # 上传台账（JSON 数组，四态 + video_id）
+│   └── deleted.jsonl                       # 删除账（JSONL append-only）
+├── reviews.jsonl                           # 审核结论（JSONL append-only，spec §4.1）
 ├── reports/<run_id>.json                   # 运行报告（覆盖写）
-└── models/                                 # 模型制品（Step 1 不需要）
+└── models/                                 # 模型制品（1.0 不需要）
 ```
 
 全部路径经 `Workspace(root, tenant_id="default")` 派生，不写裸相对路径（ADR-003 决策 3）。
 
 ### 5.2 账本与幂等
 
-**格式统一用 JSONL，不用 JSON 数组。** append-only 语义下，JSON 数组必须「读全量 → 追加 → 整体重写」，不是原子操作，中断或并发会丢数据；JSONL 是单次 `O_APPEND` 写入，原子且可 `grep` / `git diff` / 手工追加。
+**账本分两类，不搞「统一格式」**（2026-12-10 定案）：
+
+| 类型 | 语义 | 格式 | 文件 |
+|---|---|---|---|
+| **状态/聚合账本** | 需「同键替换」或「按 key 累加」 | JSON | `ledger/upload.json`、`ledger/edited.json` |
+| **事件流账本** | 真正 append-only（审核结论、删除记录） | JSONL | `reviews.jsonl`、`ledger/deleted.jsonl` |
+
+**为何 upload 用 JSON 数组而非 JSONL**：`upload.json` 是四态状态机（`PENDING`/`SUCCEEDED`/`SUBMITTED_UNVERIFIED`/`FAILED`），回读补 `video_id` 要**同键替换**，JSON 数组天然支持；JSONL 的原子 append 收益（防并发丢数据）在「单人 + 串行 + 一条一记」场景是理论收益。
 
 | 文件 | 格式 | 写入方式 | 幂等键 |
 |---|---|---|---|
-| `ledger/sku_clips.jsonl` | JSONL | append-only | `(sku, clip_sha256)` |
-| `ledger/review.jsonl` | JSONL | append-only | `(sku, clip_sha256)` |
-| `ledger/upload.jsonl` | JSONL | append-only | `(clip_sha256, account)` |
-| `ledger/edited.json` | JSON | **按 key 增量更新**（不是整体重写） | `场次ID + 款起始时间戳` |
+| `ledger/upload.json` | JSON 数组 | 同键替换（读全量 → 改一条 → 整体重写） | `(source_sha256, account)` |
+| `ledger/edited.json` | JSON | 按 key 增量更新 | `场次ID + 款起始时间戳` |
+| `reviews.jsonl` | JSONL | append-only | 成片文件 hash |
+| `ledger/deleted.jsonl` | JSONL | append-only | — |
 | `reports/<run_id>.json` | JSON | 覆盖 | `run_id` |
 | `segments/<id>/<seg>.json` | JSON | 覆盖 | `(replay_id, seg)` |
 | `segments/<id>/analysis.json` | JSON | 覆盖 | `(replay_id)` |
 | `segments/<id>/preselect.json` | JSON | 覆盖 | `(replay_id)` |
 
-**⚠️ `ledger/edited.json` 为什么不是 JSONL**：它需要**按 SKU 累加**（跨场统计
-同款剪过几次），JSONL 每次读全量累加还得改写 —— 违背 append-only。
-它记的是**聚合计数**（`edited_count` / `selected_count`），
-不是事件流，所以按 key 增量更新是安全的：写入时读现有条目、累加、整体重写。
+**⚠️ `ledger/edited.json` 为什么是「按 key 增量更新」**：它按 SKU 累加（跨场统计
+同款剪过几次），记的是**聚合计数**（`edited_count` / `selected_count`），
+不是事件流，所以写入时读现有条目、累加、整体重写。
+
+**⚠️ 契约漂移遗留**：`ledger.py` 的 `UploadRecord`（`sku`/`clip_sha256`/`ok:bool`）是**废弃定义**，权威在 `upload.py`；`ledger.py` docstring 仍写「统一 JSONL」，2.0 收敛时一并改。
 
 **两类计数字段（ADR-013 决策 2.6，别混）**：
 
@@ -250,16 +285,16 @@ def match_frames(frames: Sequence[FrameRef], products: Sequence[Product]) -> lis
 | 按款切分 | 回放 ID + **款** | 覆盖（此环节无人工产物） |
 | 压缩成片 | 回放 ID + **款** + **cfgver** | cfgver 变 → 出新版本目录，**不覆盖旧版** |
 | 审核结论 | 成片文件 hash | **append-only，已存在的结论不得改写** |
-| 上传 | 成片文件 hash + 账号 | 已上传过 → **强提醒 + 用户选择**（P-7） |
+| 上传 | **开拍原片** hash + 账号（[ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 5） | 已上传过 → **强提醒 + 用户选择**（P-7）；`SUBMITTED_UNVERIFIED` 同样参与拦截 |
 
-**跨场重复款**（spec §3.7）—— 两条判据，都读 `ledger/*.jsonl`：
+**跨场重复款**（spec §3.7）—— 两条判据，分别读 `edited.json`（出片数）与 `upload.json`（时间间隔）：
 
 | 判据 | 阈值（进 config） | 行为 |
 |---|---|---|
 | 累计出片数 | 同款 ≥3 条 | 提醒「已剪过 N 次」 |
 | **时间间隔** | 距上次上传 < `min_gap_days` | **强提醒**，须在「延后 / 换片段 / 跳过」中选一个 |
 
-时间间隔读 `upload.jsonl` 的 `updated_at`。**首跑无基线，`min_gap_days` 先不设**，只记录间隔天数分布，第二场起启用（T18）。
+时间间隔读 `upload.json` 的 `updated_at`。**首跑无基线，`min_gap_days` 先不设**，只记录间隔天数分布，第二场起启用（T18）。
 
 ### 5.3 状态机
 
@@ -279,11 +314,11 @@ segment 产出 ──► 待确认（_pending/）
 
 ### 6.1 下载（序 1）
 
-Playwright 只做「导航 + 提取视频 URL」，httpx/ffmpeg 负责实际下载。专用持久化 Chrome profile（`~/.liveclip/chrome-profile/`），首次手工登录一次长期复用；**绝不复用日常 profile**。
+输入源双形态（[ADR-018](../../docs/adr/018-pipeline-orchestration.md) 决策 7）：**A 本地文件**走 `ingest_local.py` 软链登记（`--local` + `--session` 均显式），跳过下载；**B 直播回放**走 `list_replays.py`（CDP 抓列表 + 抓 m3u8，`--date` 单选）→ `download_replay.py`。
 
-大文件可靠性靠分片 + 独立重试：8MB/片，`.part.json` 记已完成片位图。可重试错误（超时/连接重置/5xx）指数退避 `max_attempts=3`；**403/401 不盲目重试**，回 Playwright 重新提取 URL 后**从已下载字节偏移续传**；404/签名错误硬失败；验证码/风控立即停止自动化。
+回放是 **HLS VOD（.m3u8 + .ts）**，下载用 `fetch_hls`：解析主清单 → 逐片下 ts（并发 6 + 断点续传，`.parts.json` 位图）→ ffmpeg concat 合并。mp4 直链场景（未来可能）保留 `fetch_replay`（Range 分片续传，语义独立）。
 
-**⚠️ 实施前置**：ADR-004 的 12 项手工验证，其中第 5 项（`Accept-Ranges`）与第 6 项（URL 时效）决定分片续传能否成立。
+Chrome 由人手动启动 + 登录（`--remote-debugging-port=9222`，专用 profile），脚本只连 9222、不碰登录（README「运行前置」）。可重试错误指数退避；403/401 不盲目重试；验证码/风控立即停止自动化。
 
 ### 6.2 款边界识别（序 2）
 
@@ -375,6 +410,30 @@ CLI：`uv run python scripts/run_preselect.py --root data --session <id> [--fill
 
 CLI：`uv run python scripts/run_package.py --root data --session <id> [--submit]`
 
+### 6.3.7 文案生成（序 3.6，ADR-016）
+
+**位置：预选择之后、包装之前。** 先选后写 —— 只为入选款生成，调用数减半；且晚于包装就要回改已落盘的 meta。
+
+```
+入选清单（preselect.json）
+   ↓  该款 styles[] + 区间内 segments[].summary（带起止秒，是事实句）
+LLM（MiniMax 既有客户端 + 营销写手人设 prompt）
+   ↓  本地校验：basis 非空且落在该款区间 / title 长度 / hashtags 2–5 个 / JSON schema
+segments/<id>/copy.json → package.py 写 meta 时按款号取
+```
+
+**三条硬约束**：
+
+1. **每条主张必须带 `basis`（segment 起止秒）** —— 无依据即判该款文案失败、留空 + 警告，不编造（spec §4.1）。
+2. **送 LLM 的 payload 不含款号 / 价格** —— 只用 `style_index` 索引，生成后本地回绑（spec §4.1 数据边界）。
+3. **合规命中只标注不删** —— 词表命中写 `risk_flags`，交人决定，不静默改写。
+
+**寓意可写**：纹样寓意（「鲤鱼跃龙门」→ 上进/考试/毕业）是新中式的卖点，**允许写**，但须带 `basis` 引主播原话；**不得**延伸为改运 / 招财 / 辟邪，也不得用宗教王室词（用户 2026-12-09 松绑）。
+
+**语言**：**跟随口播（VO）**。`copy.language` 默认 `auto`，判定链 = 台账 `lang` → `analysis` 的 `_source` → config 显式值；判不出即停该款（ADR-016 决策 3b）。
+
+**hashtag 固定 5 格结构**（ADR-017）：`[品类词] [丝绸] [新加坡] [马来西亚] [视频特有词]`。前 4 格账号级/品类级固定，LLM **只填第 5 格**（1 个差异化卖点，不重复前 4 格、无依据留空）。地域词语言（中文 vs 英文）待 T24 实测后定。
+
 ### 6.4 款图库同步（序 4）
 
 **本地优先缓存**：先查 `cache/feishu_img/`，仅缺失的款才调飞书拉取。飞书读取**只读**，不写回、不上传。图库同步是独立步骤，失败不影响匹配用已有缓存跑。
@@ -391,9 +450,33 @@ Prompt 关键设计：特征优先级 **面料图案 > 颜色组合 > 款式廓�
 
 ### 6.6 上传账本（序 6）
 
-append-only，幂等键见 §5.2。**独立于匹配成败**，建议与序 5 并行做。
+JSON 数组（`ledger/upload.json`，同键替换），幂等键 = `(source_sha256, account)`（**开拍原片 hash**，不是待发布文件 —— [ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 5）。独立于匹配成败。
 
-**⚠️ 幂等语义待改造（P-7）**：命中账本应"强提醒 + 用户选择（跳过 / 仍然上传）"而非硬拒绝 —— 账本只记录"我们发过"，不知道平台侧是否已手工删除。
+**四态**：`PENDING` / `SUCCEEDED` / `SUBMITTED_UNVERIFIED` / `FAILED`。
+
+⚠️ **`SUBMITTED_UNVERIFIED` 必须参与重复拦截** —— 回读失败的条目若记 `FAILED`，重跑会重发已发布的视频（spec §3.6 最危险状态）。
+
+✅ **P-7 已落地**（强提醒 + 用户选择）。定时发布回读「找到 + 一致」→ 记 `SUCCEEDED` + `video_id` + message 注明预约时间（ADR-015 决策 8）。
+
+### 6.7 环节 5 上传（序 7，半自动）
+
+**形态：本地工具 + AI 会话，不写浏览器自动化代码**（[ADR-015](../../docs/adr/015-uploader-semi-auto.md) 决策 1）。不建 `uploader.py`。
+
+| 步 | 谁 | 做什么 |
+|---|---|---|
+| 1 | 代码 | 批次规划 → 有 `warned` 即停 |
+| 2 | 代码 | 读 `<key>.json` 生成填表载荷；`title` 空即停 |
+| 3 | 代码 | 烧封面首帧 → `<key>.mp4`（[ADR-014](../../docs/adr/014-cover-burn-first-frame.md)） |
+| 4 | AI | `DOM.setFileInputFiles` 注入文件路径（绕 user activation，全自动选文件）；核平台侧时长与本地一致 |
+| 5 | AI | 填表 + 回读字段值；字段映射来自 config |
+| 6 | **人** | **点发布**（放行权在人，决策 3） |
+| 7 | AI | 回读「作品」列表 → 判据见决策 6 |
+| 8 | 代码 | 落账（append-only，一条一记） |
+
+**停线**：登录态失效 / 平台拒收 / 回读找不到 / 标题不符 / 人选错片 / 账号级弹窗 —— 全停剩余，零自动重试（spec §3.4）。
+**回读失败不记 `FAILED`**，记 `SUBMITTED_UNVERIFIED`。
+
+CLI：`scripts/run_upload_prepare.py`（步骤 1–3，纯本地）+ `scripts/record_upload.py`（已有，步骤 8）。
 
 ---
 
@@ -401,7 +484,7 @@ append-only，幂等键见 §5.2。**独立于匹配成败**，建议与序 5 �
 
 **未决项台账在 [docs/README.md](../../docs/README.md)（唯一权威位置）。** 本文件只链接，不复述。
 
-本阶段（Step 1）涉及的：**P-7a**（待你拍板）、**T2 / T16 / T17 / T18 / TODO-F1**（待验证）。Step 2 涉及 **T4 / T5 / T7 / T8**。已关闭且结论已写进本文件的有 **P-7**（§6.6 幂等语义）、**P-8**（§4 Step 1 刻意不装）、**P-6 / C3**（§5.3 状态机 `deferred/`）。
+本阶段（1.0）涉及的：**T2 / T16 / T17 / T18 / TODO-F1**（待验证）。Step 2 涉及 **T4 / T5 / T7 / T8**。已关闭且结论已写进本文件的有 **P-7**（§6.6 幂等语义）、**P-7a**（强提醒 + 用户选择，已落地）、**P-8**（§4 刻意不装）、**P-6 / C3**（§5.3 状态机 `deferred/`）。
 
 ## 附录 B. 实施顺序
 
@@ -414,16 +497,17 @@ append-only，幂等键见 §5.2。**独立于匹配成败**，建议与序 5 �
 | 2 | 抽帧 + 场景切分 | 1 | ✅ |
 | 3 | 切片落盘 | 2 | ✅ **主流程终点** |
 | **3.5** | **预选择（配额挑款）** | 2 + chat 分析 | ✅ **必须在付费之前** |
+| **3.6** | **文案生成（title/description/hashtags）** | 3.5 + analysis | ✅ 必须先于包装（meta 要写文案） |
 | **4.5** | **包装（smartedit + 标题覆盖）** | 3.5 | ❌ 8 豆/条 |
 | 4 | 款图库同步 | — | ❌ |
 | 5 | LLM 匹配 | 3 + 4 | ❌ |
 | 6 | 上传账本 | 3 | ❌ |
+| **7** | **上传器（半自动）** | 3.5 + 4.5 + 6 + 表单探查 | ❌ **不阻塞主流程；真发布须单独授权** |
 
 **⚠️ 序 3.5 与 4.5 是 ADR-013 / ADR-012 插入的**（2026-12-08）：
 
 - **3.5 预选择必须在付费之前**（ADR-013 决策 1）—— 一旦 ``smartedit`` 提交，
-  8 豆已扣、不可退。配额 5 条/场是**预算硬约束**（全量剪要 120 条/月，
-  预算只够 82 条）。
+  8 豆已扣、不可退。配额 **3–5 条/场**（23 豆/条 = 8 包装 + 15 封面），是**供给上限**（保证每条高质量），非预算硬约束。
 - **4.5 包装** = 开拍 ``smartedit``（8 豆）+ 本地标题覆盖（0 豆）。
 
-**当前目标：序 0–3.5。**（序 3.5 已实现；4.5 代码已就绪，**未真跑过 smartedit** —— 扣费需你授权）
+**当前状态：1.0 全链路闭环。** 序 0–7 全部实现并端到端走通（宋锦一条，2026-12-10 预约发布 18:00）。待 merge main + tag v1.0.0 后进 2.0。

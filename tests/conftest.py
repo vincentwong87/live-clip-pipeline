@@ -12,7 +12,7 @@ from typing import Protocol
 
 import pytest
 
-from liveclip.ffmpeg import ffmpeg_binary
+from liveclip.core.ffmpeg import ffmpeg_binary
 
 
 class MakeVideo(Protocol):
@@ -78,7 +78,12 @@ def make_video(ffmpeg_path: str, tmp_path_factory: pytest.TempPathFactory) -> Ma
             check=False,
         )
         if proc.returncode != 0 or not out.exists():
-            pytest.skip(f"合成视频生成失败（跳过该用例）: {proc.stderr[-300:]}")
+            pytest.fail(
+                "合成视频生成失败（用例判为 failed，不 skip —— STD-002 §4）: "
+                f"returncode={proc.returncode} "
+                f"exists={out.exists()} "
+                f"stderr={proc.stderr[-300:]}"
+            )
         return out
 
     return _make

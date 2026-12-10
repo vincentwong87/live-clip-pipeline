@@ -25,8 +25,28 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any, TypedDict, cast
 
-from liveclip.workspace import Workspace
+from liveclip.core.workspace import Workspace
+
+
+class SegmentResult(TypedDict):
+    """单段跑批结果（``_process_segment`` 的返回值）。"""
+
+    index: int
+    ok: bool
+    reason: str
+    elapsed: float
+
+
+class AnalysisPayload(TypedDict, total=False):
+    """agent 返回的段级分析 JSON（结构由 STD-006 定，字段缺失是常态）。"""
+
+    segments: list[dict[str, Any]]
+    styles: list[dict[str, Any]]
+    empty_frames: list[dict[str, Any]]
+    _source: dict[str, Any]
+
 
 # 术语表 —— STD-006 §1.2 展开规则，逐字照抄（13 行）
 GLOSSARY_BLOCK = """四经绞罗（英文 Si Jing Jiao Luo gauze weave）—— ASR 常误识为：似锦角罗、四阴角罗、丝巾角落、市井角楼、市井角罗
@@ -76,7 +96,7 @@ def verify_prompt(prompt: str) -> None:
         raise ValueError(f"prompt 缺少禁出片的句子：{missing} —— 可能扣 40 豆，拒绝发送")
 
 
-def extract_json(text: str) -> dict:
+def extract_json(text: str) -> AnalysisPayload:
     """从 agent 文本里抽出 ```json 块。
 
     ⚠️ **agent 输出的 JSON 常带裸控制字符**（实测段09：summary 里的换行
@@ -89,10 +109,10 @@ def extract_json(text: str) -> dict:
         raise ValueError("agent 文本里没有 ```json 块")
     raw = match.group(1)
     try:
-        return json.loads(raw)
+        return cast("AnalysisPayload", json.loads(raw))
     except json.JSONDecodeError:
         # 退一步：容忍裸控制字符
-        return json.loads(raw, strict=False)
+        return cast("AnalysisPayload", json.loads(raw, strict=False))
 
 
 def extract_text(stdout: str) -> str:
@@ -144,7 +164,11 @@ def extract_text(stdout: str) -> str:
 
     # 去重（多 task 可能回同一段文本），保序
     seen: set[str] = set()
-    unique = [t for t in texts if not (t in seen or seen.add(t))]
+    unique: list[str] = []
+    for t in texts:
+        if t not in seen:
+            seen.add(t)
+            unique.append(t)
     return "\n".join(unique)
 
 
@@ -154,7 +178,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session", required=True)
     parser.add_argument("--segments", default=None, help="只跑这几段（逗号分隔，如 2,3）")
     parser.add_argument("--timeout", default=1800.0, type=float)
+    parser.add_argument(
+        "--concurrency",
+        default=1,
+        type=int,
+        help="并发路数。1 = 串行（默认，向后兼容）；>1 = 并发跑多段",
+    )
     args = parser.parse_args(argv)
+
+    if args.concurrency < 1:
+        print("参数错误：--concurrency 必须 ≥ 1", file=sys.stderr)
+        return 2
 
     ws = Workspace(root=args.root)
     seg_dir = ws.segments / args.session
@@ -170,8 +204,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.segments:
         wanted = {int(x) for x in args.segments.split(",") if x.strip()}
 
-    total = 0
-    failed = 0
+    # ── 挑出需要跑的段（幂等跳过的段不进任务队列）────────────────────────
+    todo: list[tuple[int, dict[str, Any]]] = []
     for index, seg in enumerate(segments, start=1):
         if wanted is not None and index not in wanted:
             continue
@@ -179,73 +213,181 @@ def main(argv: list[str] | None = None) -> int:
         if out_path.exists():
             print(f"⏭  段{index:02d} 已存在 {out_path.name}，跳过")
             continue
+        todo.append((index, seg))
 
-        start = float(seg["start"])
-        end = float(seg["end"])
-        duration = float(seg["duration"])
-        clip = _find_clip(ws.clips / args.session, index, start, end)
-        if clip is None:
-            print(f"❌ 段{index:02d} 找不到 clip（{start:.0f}-{end:.0f}）", file=sys.stderr)
-            return 1
+    if not todo:
+        print("\n完成 0 段（全部已存在，幂等命中）")
+        return 0
 
-        prompt = build_prompt(duration)
-        verify_prompt(prompt)
+    print(f"\n待跑 {len(todo)} 段 ｜ 并发 {args.concurrency} 路")
 
-        print(f"▶  段{index:02d} [{start:.0f}-{end:.0f}] {duration:.0f}s  clip={clip.name}")
-        began = time.monotonic()
+    results = _run_all(todo, seg_dir=seg_dir, args=args)
+
+    total = len(results)
+    failures = [r for r in results if not r["ok"]]
+    failed = len(failures)
+
+    print(f"\n完成 {total} 段" + (f"，失败 {failed} 段" if failed else ""))
+    if failures:
+        print("失败段：")
+        for item in failures:
+            print(f"  - {item['reason']}")
+        print(
+            "可用 `--segments <编号>` 单段补跑"
+            "（如 --segments 5,6）。**不自动重试**（ADR-019 决策 1）。"
+        )
+    # **只要还有段成功就返回 0** —— run_batch 看到非 0 会停掉后续步骤，
+    # 「丢弃继续」就白改了。全段失败才返回 1。
+    # ⚠️ ``total == 0`` = 没有需要跑的段（全部已存在，幂等命中）⇒ 也算成功。
+    if total == 0:
+        return 0
+    return 0 if (total - failed) > 0 else 1
+
+
+def _run_all(
+    todo: list[tuple[int, dict[str, Any]]],
+    *,
+    seg_dir: Path,
+    args: argparse.Namespace,
+) -> list[SegmentResult]:
+    """跑所有待跑段。并发 >1 时用线程池；汇总从 future 结果收集。
+
+    ⚠️ **汇总不共享可变变量** —— 线程竞争会丢计数。
+    """
+    if args.concurrency <= 1:
+        return [_process_segment(index, seg, seg_dir=seg_dir, args=args) for index, seg in todo]
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    results: list[SegmentResult] = []
+    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        futures = {
+            pool.submit(_process_segment, index, seg, seg_dir=seg_dir, args=args): index
+            for index, seg in todo
+        }
+        for future in as_completed(futures):
+            index = futures[future]
+            # 单段异常不能让整批崩 —— 记失败继续
+            try:
+                results.append(future.result())
+            except Exception as exc:
+                results.append(
+                    SegmentResult(
+                        index=index,
+                        ok=False,
+                        reason=f"段{index:02d} 异常（{exc}）",
+                        elapsed=0.0,
+                    )
+                )
+    results.sort(key=lambda r: r["index"])
+    return results
+
+
+def _process_segment(
+    index: int,
+    seg: dict[str, Any],
+    *,
+    seg_dir: Path,
+    args: argparse.Namespace,
+) -> SegmentResult:
+    """跑一个段，落盘 ``analysis_segNN.json``。
+
+    **失败语义**（ADR-019 决策 1）：超时 / 退出码非 0 / 解析失败
+    **都只丢这一段**，不中断整批。
+
+    :return: ``{"index", "ok", "reason", "elapsed"}``
+    """
+    out_path = seg_dir / f"analysis_seg{index:02d}.json"
+    start = float(seg["start"])
+    end = float(seg["end"])
+    duration = float(seg["duration"])
+    clip = _find_clip(Path(args.root) / "clips" / args.session, index, start, end)
+    if clip is None:
+        print(f"❌ 段{index:02d} 找不到 clip（{start:.0f}-{end:.0f}）", file=sys.stderr)
+        return {
+            "index": index,
+            "ok": False,
+            "reason": f"段{index:02d} 找不到 clip",
+            "elapsed": 0.0,
+        }
+
+    prompt = build_prompt(duration)
+    verify_prompt(prompt)
+
+    print(f"▶  段{index:02d} [{start:.0f}-{end:.0f}] {duration:.0f}s  clip={clip.name}")
+    began = time.monotonic()
+    try:
         proc = subprocess.run(
             [
-                "kaipai", "chat",
-                "--video-file", str(clip),
-                "-p", prompt,
+                "kaipai",
+                "chat",
+                "--video-file",
+                str(clip),
+                "-p",
+                prompt,
             ],
             capture_output=True,
             text=True,
             timeout=args.timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired:
         elapsed = time.monotonic() - began
-        total += 1
-
-        if proc.returncode != 0:
-            print(f"   ❌ 退出码 {proc.returncode}（{elapsed:.1f}s）", file=sys.stderr)
-            print(f"   stderr: {proc.stderr[-600:]}", file=sys.stderr)
-            print("   ⚠️ 可能已创建会话 —— 先 `kaipai history` 查，不要直接重发", file=sys.stderr)
-            return 1
-
-        try:
-            text = extract_text(proc.stdout)
-            payload = extract_json(text)
-        except (ValueError, json.JSONDecodeError) as exc:
-            failed += 1
-            print(f"   ❌ 解析失败：{exc}", file=sys.stderr)
-            print(f"   原始文本已存 /tmp/chat_seg{index:02d}_raw.txt（供人工补救）", file=sys.stderr)
-            Path(f"/tmp/chat_seg{index:02d}_raw.txt").write_text(
-                proc.stdout, encoding="utf-8"
-            )
-            # **不中断整批** —— 单段解析失败不该让后面的段也跑不成
-            continue
-
-        payload["_source"] = {
-            "segment_index": index,
-            "segment_start": start,
-            "segment_end": end,
-            "clip_path": str(clip),
-            "duration": duration,
-            "wall_clock_seconds": round(elapsed, 1),
-            "note": "时间为**相对本段**的秒；合并时 absolute = relative + segment_start（ADR-013 决策 7.2）",
-        }
-        out_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
         print(
-            f"   ✅ {elapsed:.1f}s  segments={len(payload.get('segments', []))} "
-            f"styles={len(payload.get('styles', []))} "
-            f"empty={len(payload.get('empty_frames', []))} → {out_path.name}"
+            f"   ⏱ 段{index:02d} 超时（{elapsed:.1f}s > {args.timeout:.0f}s），废弃继续",
+            file=sys.stderr,
         )
+        return {
+            "index": index,
+            "ok": False,
+            "reason": f"段{index:02d} 超时（>{args.timeout:.0f}s）",
+            "elapsed": elapsed,
+        }
+    elapsed = time.monotonic() - began
 
-    print(f"\n完成 {total} 段" + (f"，失败 {failed} 段" if failed else ""))
-    return 1 if failed else 0
+    if proc.returncode != 0:
+        print(f"   ❌ 退出码 {proc.returncode}（{elapsed:.1f}s）", file=sys.stderr)
+        print(f"   stderr: {proc.stderr[-600:]}", file=sys.stderr)
+        print("   ⚠️ 可能已创建会话 —— 先 `kaipai history` 查，不要直接重发", file=sys.stderr)
+        # **不中断整批** —— 单段失败不该让后面的段也跑不成
+        return {
+            "index": index,
+            "ok": False,
+            "reason": f"段{index:02d} 退出码 {proc.returncode}",
+            "elapsed": elapsed,
+        }
+
+    try:
+        text = extract_text(proc.stdout)
+        payload = extract_json(text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f"   ❌ 解析失败：{exc}", file=sys.stderr)
+        print(f"   原始文本已存 /tmp/chat_seg{index:02d}_raw.txt（供人工补救）", file=sys.stderr)
+        Path(f"/tmp/chat_seg{index:02d}_raw.txt").write_text(proc.stdout, encoding="utf-8")
+        # **不中断整批** —— 单段解析失败不该让后面的段也跑不成
+        return {
+            "index": index,
+            "ok": False,
+            "reason": f"段{index:02d} 解析失败（{exc}）",
+            "elapsed": elapsed,
+        }
+
+    payload["_source"] = {
+        "segment_index": index,
+        "segment_start": start,
+        "segment_end": end,
+        "clip_path": str(clip),
+        "duration": duration,
+        "wall_clock_seconds": round(elapsed, 1),
+        "note": "时间为**相对本段**的秒；合并时 absolute = relative + segment_start（ADR-013 决策 7.2）",
+    }
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"   ✅ 段{index:02d} {elapsed:.1f}s  segments={len(payload.get('segments', []))} "
+        f"styles={len(payload.get('styles', []))} "
+        f"empty={len(payload.get('empty_frames', []))} → {out_path.name}"
+    )
+    return {"index": index, "ok": True, "reason": "", "elapsed": elapsed}
 
 
 def _find_clip(clips_dir: Path, index: int, start: float, end: float) -> Path | None:

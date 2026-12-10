@@ -29,11 +29,12 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
-from liveclip.config import ConfigError, PackageConfig, load_step_config
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.config import ConfigError, PackageConfig, load_step_config
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.workspace import Workspace
 from liveclip.package import TitleOverlay, extract_frames, package_many
-from liveclip.workspace import Workspace
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,7 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="真提交（扣费）。**省略即 dry-run**，这是默认",
     )
-    parser.add_argument("--only", default=None, help="只处理某一条（台账 key，如 20261207@1153.000）")
+    parser.add_argument(
+        "--only", default=None, help="只处理某一条（台账 key，如 20261207@1153.000）"
+    )
     parser.add_argument(
         "--style-index",
         default=None,
@@ -74,11 +77,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply-overlay",
         action="store_true",
         help="做本地标题覆盖。**默认不做** —— 用户 2026-12-08 定「不要对画面处理」",
-    )
-    parser.add_argument(
-        "--frames",
-        default="",
-        help="成片后抽这几个时间点的帧（秒，逗号分隔），供核对覆盖矩形",
     )
     parser.add_argument(
         "--frames",
@@ -109,6 +107,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="人工补台账的 sku 字段（如 20261207@0.000=769-25069），不跑包装",
     )
     parser.add_argument(
+        "--copy",
+        default=None,
+        type=Path,
+        help="文案索引 JSON（默认 data/segments/<session>/copy.json）—— "
+        "接进成片元数据（ADR-016 决策 2）",
+    )
+    parser.add_argument(
         "--list-ledger",
         action="store_true",
         help="列台账：按 sku 分组标出重复剪过的款，不跑包装",
@@ -129,9 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         return _list_ledger(ws.ledger / "edited.json")
 
     try:
-        cfg: PackageConfig = load_step_config(  # type: ignore[assignment]
-            args.config, "package", PackageConfig
-        )
+        cfg: PackageConfig = load_step_config(args.config, "package", PackageConfig)
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -159,8 +162,6 @@ def main(argv: list[str] | None = None) -> int:
             f"硬失败：缺少清单 {items_path}（preselect.json 或 dense.json）",
             file=sys.stderr,
         )
-        return EXIT_FAILED
-    if items is None:
         return EXIT_FAILED
     if items is None:
         return EXIT_FAILED
@@ -193,10 +194,25 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = ws.clips / args.session / "_packaged"
 
+    # ── 环节 2.6 文案接线（ADR-016 决策 2）──────────────────────────
+    # ⚠️ **文案必须在这里接进 package_many** —— 否则成片 meta 的
+    # ``title`` 为空 ⇒ 环节 5 的 ``title 为空即停线`` 判据必然触发。
+    # 取不到就留空（**不编造**）—— 由环节 4 记警告。
+    copy_index: dict[str, Any] = {}
+    copy_path = args.copy or (ws.segments / args.session / "copy.json")
+    if copy_path.exists():
+        from liveclip.copy import load_copy_index
+
+        copy_index = load_copy_index(copy_path)
+        print(f"文案来源 {copy_path}（{len(copy_index)} 条索引）")
+
     print(f"模式：{'DRY-RUN（不提交、不扣费）' if dry_run else '⚠️ 真提交（8 豆/条，不可退）'}")
     print(f"待处理 {len(items)} 条 ｜ 输出目录 {out_dir}")
     if dry_run:
         print("（加 --submit 才会真提交）")
+
+    for item in items:
+        item["copy_index"] = copy_index
 
     results = package_many(
         items,
@@ -221,26 +237,14 @@ def main(argv: list[str] | None = None) -> int:
             failed += 1
         # 抽帧 —— **只用于核对覆盖矩形**，不用于替用户做内容判断
         if args.frames and result.output_path:
-            times = [
-                float(x)
-                for x in args.frames.split(",")
-                if x.strip()
-            ]
-            frames = extract_frames(
-                result.output_path, times, out_dir / "_frames"
-            )
+            times = [float(x) for x in args.frames.split(",") if x.strip()]
+            frames = extract_frames(result.output_path, times, out_dir / "_frames")
             for frame in frames:
                 print(f"     📷 {frame}")
         # 抽帧 —— **只用于核对覆盖矩形**，不用于替用户做内容判断
         if args.frames and result.output_path:
-            times = [
-                float(x)
-                for x in args.frames.split(",")
-                if x.strip()
-            ]
-            frames = extract_frames(
-                result.output_path, times, out_dir / "_frames"
-            )
+            times = [float(x) for x in args.frames.split(",") if x.strip()]
+            frames = extract_frames(result.output_path, times, out_dir / "_frames")
             for frame in frames:
                 print(f"     📷 {frame}")
 
@@ -398,8 +402,15 @@ def _load_items(preselect_path: Path) -> list[dict[str, object]] | None:
             {
                 "clip": clip_path,
                 "ledger_key": str(seg.get("ledger_key", "")),
-                "title": str(item.get("fabric_term", "") or ""),
-                "subtitle": str(item.get("color_and_style", "") or ""),
+                # ⚠️ 款属性都在 ``segment`` 里（不是 selected 顶层）——
+                # 取错层级会让 title/subtitle 全空。
+                "title": str(seg.get("fabric_term", "") or ""),
+                "subtitle": str(seg.get("color_and_style", "") or ""),
+                # ⚠️ **必须带 style_index** —— ``package_many`` 用它查文案索引
+                # （``copy_index[str(style_index)]``）；漏了 ⇒ 文案查不到 ⇒
+                # 成片 meta 的 title/description/hashtags 全空。
+                "style_index": int(seg.get("index", 0) or 0),
+                "style_code": str(seg.get("style_code", "") or ""),
             }
         )
     return out
@@ -417,7 +428,7 @@ def _load_overlay(path: Path) -> TitleOverlay:
     unknown = set(payload) - known
     if unknown:
         raise ValueError(f"覆盖配置含未知字段：{', '.join(sorted(unknown))}")
-    return TitleOverlay(**payload)  # type: ignore[arg-type]
+    return TitleOverlay(**payload)
 
 
 if __name__ == "__main__":

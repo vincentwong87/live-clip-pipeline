@@ -17,12 +17,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from liveclip.config import MatchConfig
-from liveclip.errors import HardFailure
+from liveclip.core.config import MatchConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 from liveclip.match import Confirmed
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
-from liveclip.workspace import Workspace
 
 __all__ = ["run"]
 
@@ -64,7 +64,8 @@ def run(ws: Workspace, cfg: MatchConfig, report: ReportWriter) -> StepOutcome:
     candidates = _candidates(ws)
     if not candidates:
         report.warning(
-            "match", replay_id,
+            "match",
+            replay_id,
             "款图库为空，未参与匹配（款号保持为空）—— 请先跑 gallery 步骤",
         )
         return StepOutcome(
@@ -131,9 +132,7 @@ def run(ws: Workspace, cfg: MatchConfig, report: ReportWriter) -> StepOutcome:
     return StepOutcome(
         status="warn" if (needs_confirm or failed) else "ok",
         exit_code=0,
-        message=(
-            f"匹配完成：确认 {confirmed}，待确认 {needs_confirm}，失败 {failed}"
-        ),
+        message=(f"匹配完成：确认 {confirmed}，待确认 {needs_confirm}，失败 {failed}"),
     )
 
 
@@ -180,7 +179,7 @@ def _pick_frames(
     frames_dir = ws.frames_cache / replay_id
     frames_dir.mkdir(parents=True, exist_ok=True)
 
-    from liveclip.ffmpeg import FfmpegError, run_ffmpeg
+    from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
 
     out: list[Path] = []
     for order, quality in enumerate(picked, start=1):
@@ -188,12 +187,18 @@ def _pick_frames(
         try:
             run_ffmpeg(
                 [
-                    "-ss", f"{quality.sec:.3f}",
-                    "-i", str(raw),
-                    "-frames:v", "1",
-                    "-vf", "scale=480:-2",
-                    "-q:v", "3",
-                    "-y", str(dest),
+                    "-ss",
+                    f"{quality.sec:.3f}",
+                    "-i",
+                    str(raw),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=480:-2",
+                    "-q:v",
+                    "3",
+                    "-y",
+                    str(dest),
                 ],
                 timeout=120.0,
             )
@@ -247,27 +252,25 @@ def _write_assignment(
             "sku": assignment.sku,
         }
         report.success(
-            "match", label,
+            "match",
+            label,
             f"确认款号 {assignment.sku}（置信度 {result.confidence}）",  # type: ignore[attr-defined]
             sku=assignment.sku,
         )
     else:
-        candidates = [
-            {"sku": sku, "score": score} for sku, score in assignment.candidates
-        ]
+        candidates = [{"sku": sku, "score": score} for sku, score in assignment.candidates]
         segments[index - 1]["assignment"] = {
             "status": "needs_confirm",
             "candidates": candidates,
         }
         report.warning(
-            "match", label,
+            "match",
+            label,
             f"待确认：{len(candidates)} 个候选（置信度 {result.confidence}）",  # type: ignore[attr-defined]
             candidates=candidates,
         )
 
-    plan_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    plan_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _cleanup(tmp_root: Path) -> None:

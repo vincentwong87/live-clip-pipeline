@@ -26,13 +26,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from liveclip.config import SegmentConfig
-from liveclip.errors import HardFailure
+from liveclip.core.config import SegmentConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 from liveclip.gap import Gap, GapDetectionError, detect_gaps, segments_from_gaps
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
 from liveclip.segment import SegmentError, SegmentPlanBuilder, StyleSegment, save_plan
-from liveclip.workspace import Workspace
 
 __all__ = ["run"]
 
@@ -47,9 +47,7 @@ def run(ws: Workspace, cfg: SegmentConfig, report: ReportWriter) -> StepOutcome:
     replay_id = _replay_id(ws)
     source = ws.raw / f"{replay_id}.mp4"
     if not source.exists():
-        raise HardFailure(
-            f"缺少回放文件 {source}，请先跑 download 步骤"
-        )
+        raise HardFailure(f"缺少回放文件 {source}，请先跑 download 步骤")
 
     total_duration = _duration_of(source)
 
@@ -73,9 +71,7 @@ def run(ws: Workspace, cfg: SegmentConfig, report: ReportWriter) -> StepOutcome:
         min_style_seconds=cfg.min_style_seconds,
     )
 
-    segments = tuple(
-        StyleSegment(style_code="", start=start, end=end) for start, end in bounds
-    )
+    segments = tuple(StyleSegment(style_code="", start=start, end=end) for start, end in bounds)
 
     l1_metrics = _collect_l1(source, segments, report)
 
@@ -94,15 +90,19 @@ def run(ws: Workspace, cfg: SegmentConfig, report: ReportWriter) -> StepOutcome:
 
     for gap in gaps:
         report.success(
-            "segment", f"{gap.start:.0f}-{gap.end:.0f}s",
+            "segment",
+            f"{gap.start:.0f}-{gap.end:.0f}s",
             f"检出空档 {gap.duration:.1f}s（平均运动量 {gap.mean_motion:.3f}）",
-            start=gap.start, end=gap.end, duration=gap.duration,
+            start=gap.start,
+            end=gap.end,
+            duration=gap.duration,
         )
     for warning in plan.warnings:
         report.warning("segment", "切分计划", warning)
     if plan.unmatched:
         report.warning(
-            "segment", replay_id,
+            "segment",
+            replay_id,
             f"共 {len(plan.unmatched)} 段缺口（空档期），已计入 unmatched",
             unmatched_count=len(plan.unmatched),
         )
@@ -111,10 +111,7 @@ def run(ws: Workspace, cfg: SegmentConfig, report: ReportWriter) -> StepOutcome:
         status="warn" if plan.warnings or plan.unmatched else "ok",
         exit_code=0,
         artifacts=(out_path,),
-        message=(
-            f"识别 {len(segments)} 段、缺口 {len(plan.unmatched)} 段；"
-            f"款号待匹配步骤补齐"
-        ),
+        message=(f"识别 {len(segments)} 段、缺口 {len(plan.unmatched)} 段；款号待匹配步骤补齐"),
     )
 
 
@@ -137,9 +134,7 @@ def _collect_l1(
     for index, segment in enumerate(segments, start=1):
         key = segment_key(index)
         try:
-            metrics = collect_l1_metrics(
-                source, start=segment.start, end=segment.end
-            )
+            metrics = collect_l1_metrics(source, start=segment.start, end=segment.end)
         except L1Error as exc:
             report.warning("segment", key, f"L1 指标采集失败（不阻断）: {exc}")
             continue
@@ -169,15 +164,14 @@ def _replay_id(ws: Workspace) -> str:
         raise HardFailure(f"{ws.raw} 下没有回放文件，请先跑 download 步骤")
     if len(candidates) > 1:
         raise HardFailure(
-            f"{ws.raw} 下有多个回放（{', '.join(p.name for p in candidates)}），"
-            "请用 --replay 指定"
+            f"{ws.raw} 下有多个回放（{', '.join(p.name for p in candidates)}），请用 --replay 指定"
         )
     return candidates[0].stem
 
 
 def _duration_of(source: Path) -> float:
     """取回放时长（秒）。"""
-    from liveclip.probe import ProbeError, probe
+    from liveclip.core.probe import ProbeError, probe
 
     try:
         return probe(source).duration_seconds

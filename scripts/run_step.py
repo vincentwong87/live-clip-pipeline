@@ -31,12 +31,12 @@ import argparse
 import sys
 from pathlib import Path
 
-from liveclip.config import ConfigError, load_step_config
-from liveclip.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE, HardFailure
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
+from liveclip.core.config import ConfigError, load_step_config
+from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE, HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 from liveclip.steps import STEPS, step_config_class
-from liveclip.workspace import Workspace
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -123,13 +123,11 @@ def _dispatch(
 ) -> StepOutcome:
     """调用对应步骤。download 步骤需要额外的 replay/url 参数。"""
     if args.step == "download":
-        from liveclip.config import DownloadConfig
+        from liveclip.core.config import DownloadConfig
         from liveclip.steps import download
 
         assert isinstance(cfg, DownloadConfig)  # 类型收窄，非运行时校验
-        return download.run(
-            ws, cfg, report, replay_id=args.replay, url=args.url
-        )
+        return download.run(ws, cfg, report, replay_id=args.replay, url=args.url)
     fn = STEPS[args.step]
     return fn(ws, cfg, report)
 
@@ -144,16 +142,11 @@ def _summary(step: str, outcome: StepOutcome, report: ReportWriter) -> str:
     built = report.build()
     lines = [
         f"[{step}] {outcome.message}",
-        (
-            f"  成功 {built.success_count}  警告 {built.warning_count}  "
-            f"失败 {built.failed_count}"
-        ),
+        (f"  成功 {built.success_count}  警告 {built.warning_count}  失败 {built.failed_count}"),
     ]
     for entry in built.entries:
         if entry.severity.value in ("warning", "local_failure", "hard_failure"):
-            mark = {"warning": "!", "local_failure": "✗", "hard_failure": "✗"}[
-                entry.severity.value
-            ]
+            mark = {"warning": "!", "local_failure": "✗", "hard_failure": "✗"}[entry.severity.value]
             lines.append(f"  [{mark}] {entry.target}: {entry.message}")
     return "\n".join(lines)
 

@@ -21,11 +21,11 @@
 
 from __future__ import annotations
 
-from liveclip.config import LedgerConfig
-from liveclip.errors import HardFailure
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
-from liveclip.workspace import Workspace
+from liveclip.core.config import LedgerConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 
 __all__ = ["run"]
 
@@ -105,7 +105,8 @@ def run(ws: Workspace, cfg: LedgerConfig, report: ReportWriter) -> StepOutcome:
         if alert.strong:
             strong_alerts += 1
             report.warning(
-                "ledger", segment.style_code,
+                "ledger",
+                segment.style_code,
                 f"强提醒：距上次上传仅 {alert.days_since_upload:.1f} 天"
                 f"（< {cfg.min_gap_days} 天），须在「延后 / 换片段 / 跳过」中选一个",
                 clip_count=alert.clip_count,
@@ -113,7 +114,8 @@ def run(ws: Workspace, cfg: LedgerConfig, report: ReportWriter) -> StepOutcome:
             )
         else:
             report.warning(
-                "ledger", segment.style_code,
+                "ledger",
+                segment.style_code,
                 f"该款已剪过 {alert.clip_count} 次（≥ {cfg.min_clip_count}），由你决定是否继续",
                 clip_count=alert.clip_count,
             )
@@ -122,10 +124,7 @@ def run(ws: Workspace, cfg: LedgerConfig, report: ReportWriter) -> StepOutcome:
         status="warn" if alerts else "ok",
         exit_code=0,
         artifacts=(paths.clips,),
-        message=(
-            f"记录出片 {recorded} 条；重复款提醒 {alerts} 条"
-            f"（强提醒 {strong_alerts}）"
-        ),
+        message=(f"记录出片 {recorded} 条；重复款提醒 {alerts} 条（强提醒 {strong_alerts}）"),
     )
 
 

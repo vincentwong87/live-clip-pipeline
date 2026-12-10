@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from collections.abc import Sequence
@@ -39,18 +40,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from liveclip.core.meta import MediaMeta, write_media_meta
+
 __all__ = [
     "KaipaiError",
     "PackageError",
     "PackageResult",
     "TitleOverlay",
     "build_title_overlay_args",
+    "compute_template_version",
     "download_artifact",
     "extract_frames",
     "package_clip",
     "smartedit_args",
     "submit_smartedit",
     "wait_for_artifact",
+    "write_meta_sidecar",
 ]
 
 
@@ -91,11 +96,17 @@ class TitleOverlay:
     :param subtitle_y: 副标题基线纵坐标（None = 底条内自动居中）
     :param draw_box: True = 画黑色底条；False = **只用描边字覆盖**。
 
-        ⚠️ **默认 False**（用户 2026-12-08 定：「不用黑色矩形框就好了」，
-        「开拍自己的 AI 生成封面挺好的」）。理由：
+        ⚠️ **默认 False**（用户 2026-12-08 定：「不用黑色矩形框就好了」）。理由：
         - 底条 300px 遮画面 15.6%，会遮主播面部上缘（ADR-012 决策 4 残留问题）
         - 随机模板下标题行数/位置不可预知，底条容易盖不全还留残影
         - 描边字（``borderw``）能精确盖住原字，不遮画面
+
+        📌 **封面不再是「开拍随剪辑附送」**（2026-12-09 实测纠正）：
+        开拍 ``smartedit`` 契约里**没有任何封面参数**；``tool`` 只有修复/移除。
+        封面必须**单独调用** ``chat``（选帧 + 提示词）才会产出，且首次调用会停在
+        「提案」确认点（CLI ``reply --approve`` 报 ``no pending interrupt``），
+        需在提示词里显式写「不需要提案，直接生成」才跳过。
+        ⇒ 本地描边字覆盖与开拍 chat 封面是**两条独立路线**，不是同一件事。
     """
 
     x: int = 100
@@ -135,6 +146,7 @@ class PackageResult:
         （需要查会话，**不能重发**）/ ``dry_run`` = 只做了预检
     :param clip_path: 原切片
     :param output_path: 成片路径（``submitted`` 时为 None）
+    :param meta_path: 同名元数据路径（``submitted`` / ``dry_run`` 时为 None）
     :param ledger_key: 台账 key
     :param recorded: 是否已写台账
     :param session_id: kaipai 会话 ID
@@ -145,6 +157,7 @@ class PackageResult:
     status: str
     clip_path: Path
     output_path: Path | None = None
+    meta_path: Path | None = None
     ledger_key: str = ""
     recorded: bool = False
     session_id: str | None = None
@@ -160,6 +173,7 @@ class PackageResult:
             "status": self.status,
             "clip_path": str(self.clip_path),
             "output_path": str(self.output_path) if self.output_path else None,
+            "meta_path": str(self.meta_path) if self.meta_path else None,
             "ledger_key": self.ledger_key,
             "recorded": self.recorded,
             "session_id": self.session_id,
@@ -220,7 +234,9 @@ def _ffmpeg_binary() -> str:
     try:
         import imageio_ffmpeg
     except ImportError as exc:  # pragma: no cover - 依赖缺失属于环境错误
-        raise PackageError("imageio-ffmpeg 未安装，无法调用 ffmpeg；请用 `uv sync` 安装依赖") from exc
+        raise PackageError(
+            "imageio-ffmpeg 未安装，无法调用 ffmpeg；请用 `uv sync` 安装依赖"
+        ) from exc
     return str(imageio_ffmpeg.get_ffmpeg_exe())
 
 
@@ -305,8 +321,7 @@ def submit_smartedit(
 
     if not session_id:
         raise KaipaiError(
-            f"smartedit 输出里没有会话 ID，无法追踪结果\n"
-            f"stdout: {(proc.stdout or '')[-500:]}"
+            f"smartedit 输出里没有会话 ID，无法追踪结果\nstdout: {(proc.stdout or '')[-500:]}"
         )
     return session_id, task_ids
 
@@ -422,9 +437,7 @@ def download_artifact(url: str, out_dir: Path, *, timeout: float = 600.0) -> Pat
         timeout=timeout,
     )
     if proc.returncode != 0:
-        raise KaipaiError(
-            f"下载成片失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}"
-        )
+        raise KaipaiError(f"下载成片失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}")
 
     files = sorted(
         p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".mov", ".mkv")
@@ -465,8 +478,7 @@ def build_title_overlay_args(
     filters: list[str] = []
     if cfg.draw_box:
         filters.append(
-            f"drawbox=x={cfg.x}:y={cfg.y}:w={cfg.width}:h={cfg.height}:"
-            "color=black@0.9:t=fill"
+            f"drawbox=x={cfg.x}:y={cfg.y}:w={cfg.width}:h={cfg.height}:color=black@0.9:t=fill"
         )
 
     title_y = cfg.title_y if cfg.title_y is not None else cfg.y + 25
@@ -540,9 +552,7 @@ def apply_title_overlay(
     args = build_title_overlay_args(source, dest, title, subtitle, overlay)
     proc = _run_cli(args, timeout=timeout)
     if proc.returncode != 0:
-        raise PackageError(
-            f"标题覆盖失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}"
-        )
+        raise PackageError(f"标题覆盖失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}")
     if not dest.exists():
         raise PackageError(f"标题覆盖未产出文件：{dest}")
     return dest
@@ -561,6 +571,9 @@ def package_clip(
     title: str,
     subtitle: str = "",
     sku: str = "",
+    platform_title: str = "",
+    description: str = "",
+    hashtags: Sequence[str] = (),
     apply_overlay: bool = False,
     overlay: TitleOverlay | None = None,
     enable_quick_cut: int = 1,
@@ -577,15 +590,24 @@ def package_clip(
     :param clip: 原切片
     :param out_dir: 成片输出目录
     :param ledger_key: 台账 key（``场次ID + 款起始时间戳``，V1 退化方案）
-    :param title: 主标题（术语表正词）
-    :param subtitle: 副标题
+    :param title: **画面标题**（烧进视频的，术语表正词）
+    :param subtitle: 画面副标题
     :param sku: 款号。写进台账的 ``sku`` 字段 ——
         **R5 跨场去重靠它**（ADR-013 决策 2.5：人工补的款号让 R5 真能用）
+    :param platform_title: **平台标题**（写进元数据的 ``title`` 字段）。
+        ⚠️ **与 ``title``（画面标题）是两回事**（spec §3.3）——
+        画面标题是模板与 ASR 的产物，平台标题来自环节 2.6 的文案。
+        **不给就留空**（不拿画面标题冒充平台标题）
+    :param hashtags: **平台话题标签**（环节 2.6 产出）。与画面字幕无关
     :param apply_overlay: 是否做本地标题覆盖。**默认 False —— 不动画面。**
 
         ⚠️ **用户 2026-12-08 定：「不要对画面处理」**（无论是加标题还是别的）。
-        开拍自己的 AI 封面 + ASR 标题**本来就挺好**（实测款07「宋锦」识别正确）。
         ⇒ 默认直接用开拍原片；只有明确需要纠错（ASR 认错正词）时才开。
+
+        📌 **2026-12-09 实测纠正**：原先写的「开拍自己的 AI 封面 + ASR 标题本来就挺好」
+        **是错的** —— ``smartedit`` 契约无封面参数（见 docs/research/005 §4），
+        开拍成片**不带封面**。封面要单独调 ``chat``（选帧 + 提示词）才有，
+        属独立环节，不在本函数范围内。ASR 标题识别正确 ≠ 有封面。
     :param overlay: 标题覆盖配置
     :param dry_run: True 时只做本地预检（``--validate-only``），**不扣费不提交**
     :param ledger_writer: 台账写入回调 ``(key, record) -> None``。
@@ -649,10 +671,30 @@ def package_clip(
         apply_title_overlay(raw, final, title, subtitle, overlay)
     else:
         # ⚠️ **默认不动画面**（用户 2026-12-08 定）—— 直接用开拍原片。
-        # 开拍的 AI 封面与 ASR 标题本就可用；本地描边字反而会压住模板装饰。
+        # 📌 2026-12-09 纠正：原注释「开拍的 AI 封面与 ASR 标题本就可用」不成立，
+        #    开拍成片**不带封面**（smartedit 无封面参数）。封面是独立环节。
         import shutil
 
         shutil.copyfile(raw, final)
+
+    # ── ③.5 写同名元数据（环节 4 的机械校验输入）────────────────────────
+    # ⚠️ **文案取自环节 2.6**（ADR-016 决策 2）：``segments/<id>/copy.json``
+    # 按款号 / 款式序号索引。**取不到 ⇒ 留空 + 警告，不编造**
+    # （spec §3.3 环节 4：文案为空是警告不是硬失败）。
+    meta_path = write_meta_sidecar(
+        final,
+        clip,
+        sku=sku,
+        replay_id=_replay_id_from_key(ledger_key),
+        title=platform_title,
+        description=description,
+        hashtags=hashtags,
+        template_version=compute_template_version(
+            enable_quick_cut=enable_quick_cut,
+            lang=lang,
+            template_material_id=template_material_id,
+        ),
+    )
 
     # ── ④ 成功才写台账 ──────────────────────────────────────────────────
     recorded = False
@@ -663,6 +705,11 @@ def package_clip(
                 "edited_count": 1,
                 "last_edited_at": _today(),
                 "clip_paths": [str(final)],
+                # ⚠️ **开拍原片路径**（ADR-015 决策 5）。
+                # 上传幂等身份 = 原片 hash ⇒ 必须能从台账 key 找回原片。
+                # `_raw/` 里的文件名是开拍 artifact ID，**与台账 key 无关**，
+                # 所以映射关系必须**在包装时就记下来**，不能靠事后猜。
+                "raw_clip_path": str(raw),
                 "source_session": _session_of(clip),
                 "sku": sku,
             },
@@ -673,11 +720,12 @@ def package_clip(
         status="packaged",
         clip_path=clip,
         output_path=final,
+        meta_path=meta_path,
         ledger_key=ledger_key,
         recorded=recorded,
         session_id=session_id,
         task_ids=task_ids,
-        message=f"包装完成：{final}",
+        message=f"包装完成：{final}（元数据 {meta_path.name}）",
     )
 
 
@@ -732,6 +780,144 @@ def _session_of(clip: Path) -> str:
     return ""
 
 
+def _replay_id_from_key(ledger_key: str) -> str:
+    """从台账 key 推断场次 ID。
+
+    台账 key 恒为 ``<场次ID>@<款起始时间戳>``（ADR-013 决策 6 Step 2），
+    ⇒ **场次 ID 是 key 的前缀**，比路径推断更可靠。
+    """
+    prefix = ledger_key.split("@", 1)[0].strip()
+    return prefix if prefix.isdigit() and len(prefix) == 8 else ""
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 同名元数据（环节 4 的机械校验输入）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def compute_template_version(
+    *,
+    enable_quick_cut: int = 1,
+    lang: str = "zh-Hans",
+    template_material_id: str | None = None,
+    target_duration: tuple[float, float] | None = None,
+    subtitle_mode: str = "kaipai-zh",
+    copy_source: str = "kaipai-raw",
+) -> str:
+    """算「配置版本」—— spec §3.5「配置版本变 → 出新版，不覆盖旧版」的依据。
+
+    **Q21 已关闭**：配置版本 = ``hash(开拍 prompt, target-duration, 字幕/模板参数, 文案来源)``。
+    这里取该四项的可稳定重算的子集（prompt 本身本轮无输入 —— Q20 文案来源未定），
+    哈希前 12 位足够区分版本（只需「能区分版本即可」）。
+
+    ⚠️ **模板随机**：``template_material_id`` 为空时，模板由服务端随机决定
+    ⇒ 版本号**不随成片变化**（同一配置产出的成片算同一版本）。这是刻意的：
+    版本号标识的是「配置」，不是「这一条成片」。
+    """
+    payload = json.dumps(
+        {
+            "enable_quick_cut": enable_quick_cut,
+            "lang": lang,
+            "template_material_id": template_material_id or "",
+            "target_duration": list(target_duration) if target_duration else None,
+            "subtitle_mode": subtitle_mode,
+            "copy_source": copy_source,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _probe_duration(video: Path) -> float:
+    """实测成片时长（秒）。
+
+    ⚠️ **实测不是估算，也不是切前时长** —— 环节 3 判据「成片时长 20–60s」
+    量的是**成片**，填切前时长会骗过环节 4 的机械校验。
+
+    探测走 PyAV（``probe.py``）—— imageio-ffmpeg 不带 ffprobe（STD-001）。
+    探测失败返回 0.0（调用方记警告，不阻断）。
+    """
+    try:
+        from liveclip.core.probe import ProbeError, probe
+
+        return probe(video).duration_seconds
+    except (ProbeError, OSError, ImportError):
+        return 0.0
+
+
+def write_meta_sidecar(
+    clip_path: Path,
+    source_clip: Path,
+    *,
+    sku: str = "",
+    title: str = "",
+    description: str = "",
+    hashtags: Sequence[str] = (),
+    template_version: str = "",
+    product_id: str = "",
+    replay_id: str = "",
+) -> Path:
+    """为成片写同名元数据 ``<同名>.json``。
+
+    **字段来源（无来源就留空，绝不编造）**：
+
+    | 字段 | 来源 |
+    |---|---|
+    | ``style_code`` | 台账 ``sku`` 字段。**为空就写空串** —— 匹配未落地是已知状态 |
+    | ``replay_id`` | 场次 ID（台账 key 前缀，其次从切片路径推断） |
+    | ``duration_seconds`` | **实测成片时长**（不是切前时长） |
+    | ``template_version`` | 配置版本哈希（能区分版本即可） |
+    | ``title`` / ``description`` / ``hashtags`` | **本轮无文案来源 → 空值**（Q20 未决，下一轮上传前置） |
+    | ``product_id`` | **V1 不挂车 → 恒空** |
+
+    :param replay_id: 显式给场次 ID；不给则从切片路径推断
+    :return: 元数据文件路径
+    """
+    meta = MediaMeta(
+        style_code=sku or "",
+        replay_id=replay_id or _session_of(source_clip),
+        title=title,
+        description=description,
+        hashtags=tuple(hashtags),
+        duration_seconds=_probe_duration(clip_path),
+        template_version=template_version,
+        product_id=product_id,
+    )
+    return write_media_meta(clip_path, meta)
+
+
+def load_copy_for_style(
+    copy_index: dict[str, Any],
+    *,
+    sku: str = "",
+    style_index: int = 0,
+) -> tuple[str, str, tuple[str, ...]]:
+    """从文案索引里取一条文案 → ``(title, description, hashtags)``。
+
+    **取不到就返回空值**（ADR-016 决策 2：「取不到 ⇒ title 留空 + 警告，
+    **不编造**」）。调用方拿到空 title 即知该款没有文案。
+
+    ⚠️ 查两个键：**款号**优先（更可靠 —— 款号是人工确认过的），
+    款式序号兜底（款号未落地时）。
+
+    :param copy_index: :func:`liveclip.copy.load_copy_index` 的返回值
+    """
+    item = None
+    if sku:
+        item = copy_index.get(sku)
+    if item is None and style_index:
+        item = copy_index.get(str(style_index))
+    if item is None:
+        return "", "", ()
+
+    return (
+        str(getattr(item, "title", "") or ""),
+        str(getattr(item, "description", "") or ""),
+        tuple(str(t) for t in getattr(item, "hashtags", ()) or ()),
+    )
+
+
 def package_many(
     items: Sequence[dict[str, Any]],
     out_dir: Path,
@@ -757,13 +943,35 @@ def package_many(
     results: list[PackageResult] = []
     for item in items:
         try:
+            sku = str(item.get("style_code", "") or "")
+            # ── 取文案（环节 2.6，ADR-016 决策 2）────────────────────────
+            # 取不到 ⇒ 留空（**不编造**）—— 由环节 4 记警告。
+            platform_title = str(item.get("platform_title", "") or "")
+            description = str(item.get("description", "") or "")
+            hashtags = tuple(str(h) for h in (item.get("hashtags", []) or []))
+            copy_index = item.get("copy_index")
+            if isinstance(copy_index, dict) and copy_index:
+                # ⚠️ **平台标题 ≠ 画面标题**（spec §3.3）：``title`` 是**烧进画面**的
+                # 标题（模板与 ASR 的产物），平台标题字段来自环节 2.6 的文案。
+                copy_title, copy_desc, copy_tags = load_copy_for_style(
+                    copy_index,
+                    sku=sku,
+                    style_index=int(item.get("style_index", 0) or 0),
+                )
+                platform_title = platform_title or copy_title
+                description = description or copy_desc
+                hashtags = hashtags or copy_tags
+
             result = package_clip(
                 Path(str(item["clip"])),
                 out_dir,
                 ledger_key=str(item["ledger_key"]),
                 title=str(item.get("title", "")),
                 subtitle=str(item.get("subtitle", "")),
-                sku=str(item.get("style_code", "") or ""),
+                sku=sku,
+                platform_title=platform_title,
+                description=description,
+                hashtags=hashtags,
                 apply_overlay=bool(item.get("apply_overlay", False)),
                 overlay=overlay,
                 enable_quick_cut=enable_quick_cut,
@@ -825,6 +1033,10 @@ def _make_ledger_writer(ledger_path: Path) -> Any:
             "last_edited_at": record.get("last_edited_at", ""),
             "source_session": record.get("source_session", ""),
             "clip_paths": clip_paths,
+            # ⚠️ **raw_clip_path**（ADR-015 决策 5）：开拍原片路径。
+            # 上传幂等身份 = 原片 hash ⇒ 必须能从台账 key 找回原片。
+            # 已有值不覆盖（首次包装记的就是对的）。
+            "raw_clip_path": record.get("raw_clip_path") or existing.get("raw_clip_path", ""),
             # ⚠️ **sku**（ADR-013 决策 2.5）：台账 key 是「场次ID + 款起始时间戳」，
             # 跨场同款去不掉 —— 人工补上的款号记在这里，**靠它比对识别重复款**。
             # 已有值不覆盖（人工补的优先）。

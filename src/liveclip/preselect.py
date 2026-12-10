@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import itertools
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -257,9 +257,7 @@ class AnalysisResult:
         重叠判据用「正长度相交」，相邻不接壤不算重叠。
         """
         return tuple(
-            style
-            for style in self.styles
-            if min(style.end, end) - max(style.start, start) > 0.0
+            style for style in self.styles if min(style.end, end) - max(style.start, start) > 0.0
         )
 
     def chat_seconds_in(self, start: float, end: float) -> float:
@@ -357,19 +355,42 @@ class EditedLedger:
     """已剪台账（``data/ledger/edited.json``）。
 
     :param entries: ``{台账key: 台账条目}``
+    :param deleted_hashes: **平台侧已删除**的成片 hash 集合（**D-3**）。
+        来自 ``ledger/deleted.jsonl``。
+    :param deleted_sku_counts: 各款号在平台侧被删的次数（**D-3**）。
+
+        **「发过但已删」≠「发过」** —— 用户在平台后台删掉的成片，
+        不该再被 R5 当成「已剪过」永久剔除（spec §2.7 D-3 / §3.5）。
     """
 
     entries: dict[str, dict[str, Any]] = field(default_factory=dict)
+    deleted_hashes: frozenset[str] = frozenset()
+    deleted_sku_counts: Mapping[str, int] = field(default_factory=dict)
 
     def edited_count(self, key: str) -> int:
-        """该 key 已剪次数。无记录记 0。"""
+        """该 key 已剪次数。无记录记 0。
+
+        ⚠️ **已删的不算**（**D-3**）—— 该 key 的成片若在删除账本里
+        （hash 命中），这次剪辑等于没发生过 → 记 0。
+        """
         entry = self.entries.get(key)
         if not entry:
+            return 0
+        if self._entry_deleted(entry):
             return 0
         try:
             return int(entry.get("edited_count", 0))
         except (TypeError, ValueError):
             return 0
+
+    def _entry_deleted(self, entry: dict[str, Any]) -> bool:
+        """该台账条目对应的成片是否已被平台侧删除。"""
+        digest = str(entry.get("clip_sha256", "") or "")
+        if digest and digest in self.deleted_hashes:
+            return True
+        # 退化：条目没记 hash 时按款号判断（删除账本记了同款号）
+        sku = str(entry.get("sku", "") or "")
+        return bool(sku) and self.deleted_sku_counts.get(sku, 0) > 0
 
     def selected_sku_counts(self) -> dict[str, int]:
         """各 SKU 被**选中过**的次数（跨场累计）。
@@ -410,10 +431,15 @@ class EditedLedger:
 
         ⚠️ 同一个 SKU 可能在多个场次各有一条台账记录（key 是时间戳），
         所以要把**所有**该 SKU 的条目加起来 —— 这才拦得住跨场重复。
+
+        ⚠️ **已删的不算**（**D-3**）：该条目对应的成片被平台侧删除过
+        ⇒ 这次剪辑不算数（「发过但已删」≠「发过」）。
         """
         total = 0
         for entry in self.entries.values():
             if str(entry.get("sku", "") or "") != sku:
+                continue
+            if self._entry_deleted(entry):
                 continue
             try:
                 total += int(entry.get("edited_count", 0))
@@ -614,9 +640,7 @@ def preselect(
         )
         if reason is not None:
             code, detail = reason
-            rejected.append(
-                RejectedSegment(segment=segment, reason=code, detail=detail)
-            )
+            rejected.append(RejectedSegment(segment=segment, reason=code, detail=detail))
             continue
 
         dense, style_secs, chat_ratio = _raw_metrics(segment, analysis)
@@ -774,9 +798,7 @@ def _raw_metrics(
     duration = segment.duration
     dense = _dense_seconds(segment, analysis)
     style_seconds = (
-        segment.style_duration
-        if segment.style_duration > 0
-        else _style_seconds(segment, analysis)
+        segment.style_duration if segment.style_duration > 0 else _style_seconds(segment, analysis)
     )
     chat_ratio = analysis.chat_seconds_in(segment.start, segment.end) / duration
     return dense, style_seconds, chat_ratio
@@ -1022,22 +1044,55 @@ def parse_analysis(payload: dict[str, Any]) -> AnalysisResult:
     )
 
 
-def load_ledger(path: Path) -> EditedLedger:
-    """载入已剪台账（``data/ledger/edited.json``）。文件不存在返回空台账。"""
-    if not path.exists():
-        return EditedLedger()
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return EditedLedger()
-    if not isinstance(payload, dict):
-        return EditedLedger()
-    entries = {
-        str(key): value
-        for key, value in payload.items()
-        if isinstance(value, dict)
-    }
-    return EditedLedger(entries=entries)
+def load_ledger(path: Path, deleted_path: Path | None = None) -> EditedLedger:
+    """载入已剪台账（``data/ledger/edited.json``）。文件不存在返回空台账。
+
+    :param deleted_path: 平台侧删除账（``data/ledger/deleted.jsonl``）——
+        **D-3**。给了就一并载入，「发过但已删」的款不再被 R5 硬剔除。
+    """
+    entries: dict[str, dict[str, Any]] = {}
+    if path.exists():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            entries = {str(k): v for k, v in payload.items() if isinstance(v, dict)}
+
+    hashes, sku_counts = _load_deletions(deleted_path)
+    return EditedLedger(
+        entries=entries,
+        deleted_hashes=frozenset(hashes),
+        deleted_sku_counts=sku_counts,
+    )
+
+
+def _load_deletions(
+    path: Path | None,
+) -> tuple[set[str], dict[str, int]]:
+    """读平台侧删除账（**D-3**）→ ``(成片 hash 集合, 款号→删除次数)``。
+
+    账本不存在（还没删过任何条）返回空 —— **不是错误**。
+    """
+    hashes: set[str] = set()
+    sku_counts: dict[str, int] = {}
+    if path is None or not path.exists():
+        return hashes, sku_counts
+
+    from liveclip.ledger import read_jsonl
+
+    for row in read_jsonl(path):
+        # ⚠️ **两个 hash 都收** —— 删除账可能记的是**成片** hash，
+        # 而上传幂等键用的是**原片** hash（ADR-015 决策 5）。
+        # 烧帧后两者不同 ⇒ 只认一个会让「发过但已删」解除不了拦截。
+        for field_name in ("source_sha256", "clip_sha256"):
+            digest = str(row.get(field_name, "") or "")
+            if digest:
+                hashes.add(digest)
+        sku = str(row.get("style_code", "") or "")
+        if sku:
+            sku_counts[sku] = sku_counts.get(sku, 0) + 1
+    return hashes, sku_counts
 
 
 def record_selections(
@@ -1096,9 +1151,7 @@ def record_selections(
         entries[key] = existing
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    path.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
 
 

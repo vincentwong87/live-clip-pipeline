@@ -16,11 +16,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from liveclip.config import DownloadConfig
-from liveclip.errors import HardFailure
-from liveclip.outcome import StepOutcome
-from liveclip.report import ReportWriter
-from liveclip.workspace import Workspace
+from liveclip.core.config import DownloadConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
 
 __all__ = ["URL_ENV", "run"]
 
@@ -48,8 +48,8 @@ def run(
     if not url:
         raise HardFailure(f"未提供回放 URL：请用 --url 或设置环境变量 {URL_ENV}")
 
-    from liveclip.download import DownloadError, fetch_replay
-    from liveclip.ffmpeg import FfmpegError, run_ffmpeg
+    from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
+    from liveclip.download import DownloadError, fetch_hls, fetch_replay
 
     dest = ws.raw / f"{replay_id}.mp4"
 
@@ -57,18 +57,30 @@ def run(
         """完整解码校验（spec §3.3 环节 1：文件可完整解码）。"""
         run_ffmpeg(["-v", "error", "-i", str(path), "-f", "null", "-"], timeout=3600.0)
 
+    # 按 URL 形态分流：HLS（.m3u8）走 ffmpeg 拉流，mp4 直链走分片续传。
+    # 判定只认「URL 含 .m3u8」，不认其它。
+    is_hls = ".m3u8" in url
+
     try:
-        result = fetch_replay(
-            url,
-            dest,
-            chunk_bytes=cfg.chunk_bytes,
-            max_attempts=cfg.max_attempts,
-            backoff_base=cfg.backoff_base,
-            connect_timeout=cfg.connect_timeout,
-            read_timeout=cfg.read_timeout,
-            user_agent=cfg.user_agent,
-            verify=verify,
-        )
+        if is_hls:
+            result = fetch_hls(
+                url,
+                dest,
+                user_agent=cfg.user_agent,
+                verify=verify,
+            )
+        else:
+            result = fetch_replay(
+                url,
+                dest,
+                chunk_bytes=cfg.chunk_bytes,
+                max_attempts=cfg.max_attempts,
+                backoff_base=cfg.backoff_base,
+                connect_timeout=cfg.connect_timeout,
+                read_timeout=cfg.read_timeout,
+                user_agent=cfg.user_agent,
+                verify=verify,
+            )
     except DownloadError as exc:
         raise HardFailure(f"回放下载失败: {exc}") from exc
     except FfmpegError as exc:
@@ -83,10 +95,32 @@ def run(
             message=f"幂等命中，跳过下载（{result.path.name}）",
         )
 
+    if is_hls:
+        report.success(
+            "download",
+            replay_id,
+            f"HLS 分片下载完成 {result.chunks_downloaded}/{result.chunks_total} 片"
+            f"（{result.downloaded_bytes / 1048576:.1f}MB）",
+            path=str(result.path),
+            bytes=result.total_bytes,
+        )
+        return StepOutcome(
+            status="ok",
+            exit_code=0,
+            artifacts=(result.path,),
+            message=(
+                f"HLS 分片下载完成 {result.chunks_downloaded}/{result.chunks_total} 片"
+                f"（{result.downloaded_bytes / 1048576:.1f}MB）"
+            ),
+        )
+
     report.success(
-        "download", replay_id,
+        "download",
+        replay_id,
         f"下载完成 {result.total_bytes / 1048576:.1f}MB（{result.chunks_downloaded}/{result.chunks_total} 片）",
-        path=str(result.path), bytes=result.total_bytes, attempts=result.attempts,
+        path=str(result.path),
+        bytes=result.total_bytes,
+        attempts=result.attempts,
     )
     return StepOutcome(
         status="ok",

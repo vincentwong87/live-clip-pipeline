@@ -308,7 +308,9 @@ def _ffmpeg_binary() -> str:
     try:
         import imageio_ffmpeg
     except ImportError as exc:  # pragma: no cover - 依赖缺失属于环境错误
-        raise GapDetectionError("imageio-ffmpeg 未安装，无法调用 ffmpeg；请用 `uv sync` 安装依赖") from exc
+        raise GapDetectionError(
+            "imageio-ffmpeg 未安装，无法调用 ffmpeg；请用 `uv sync` 安装依赖"
+        ) from exc
     return str(imageio_ffmpeg.get_ffmpeg_exe())
 
 
@@ -394,9 +396,7 @@ def _intersect(groups: Sequence[Sequence[Gap]]) -> list[Gap]:
             continue
         if not all(_covered(lo, hi, group) for group in groups):
             continue
-        covering = [
-            g for group in groups for g in group if g.start <= lo and g.end >= hi
-        ]
+        covering = [g for group in groups for g in group if g.start <= lo and g.end >= hi]
         out.append(
             Gap(
                 start=lo,

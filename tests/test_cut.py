@@ -17,8 +17,8 @@ from pathlib import Path
 import pytest
 
 from conftest import MakeVideo
+from liveclip.core.probe import probe
 from liveclip.cut import CutError, cut_clip, cut_range
-from liveclip.probe import probe
 
 
 @pytest.mark.slow
