@@ -4,11 +4,11 @@
 用法::
 
     # 查看当前账本状态
-    uv run python scripts/check_upload_ledger.py --ledger data/uploads.json
+    uv run python scripts/check_upload_ledger.py --ledger data/ledger/upload.json
 
     # 检查某批待传条目里有哪些会被幂等闸门拦住
     uv run python scripts/check_upload_ledger.py \
-        --ledger data/uploads.json \
+        --ledger data/ledger/upload.json \
         --batch data/pending_batch.json
 
 `--batch` 文件格式::
@@ -41,7 +41,12 @@ from liveclip.upload import UploadLedger, plan_upload_batch
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="检查上传账本")
-    parser.add_argument("--ledger", required=True, type=Path, help="上传账本 JSON 路径")
+    parser.add_argument(
+        "--ledger",
+        default=Path("data/ledger/upload.json"),
+        type=Path,
+        help="上传账本 JSON 路径（默认 data/ledger/upload.json）",
+    )
     parser.add_argument("--batch", type=Path, default=None, help="待传批次 JSON 路径")
     parser.add_argument(
         "--deleted",

@@ -1,11 +1,17 @@
 #!/usr/bin/env python
-"""从款清单生成切分计划（spec 环节 2，V1a）。
+"""从款清单生成切分计划（**兼容层**，非主路径）。
+
+.. note::
+   ADR-011 已否决「人工款清单时间轴」路线 —— 款边界改由空档检测得出，
+   本脚本是保留的**兼容层**，仅供人工兜底录入使用。
+   这里的 ``--ledger`` 是**款清单**（style ledger），
+   **不是** ``data/ledger/upload.json`` / ``data/ledger/edited.json`` 这类上传账本。
 
 用法::
 
     uv run python scripts/build_segment_plan.py \
-        --ledger data/ledgers/replay_20261201.json \
-        --out data/plans/replay_20261201.plan.json
+        --ledger <款清单 JSON，见 liveclip.segment.load_ledger 文档> \
+        --out data/segments/<id>/plan.json
 
 款清单 JSON 结构见 `liveclip.segment.load_ledger` 的文档字符串。
 

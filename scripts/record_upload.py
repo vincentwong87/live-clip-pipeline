@@ -4,7 +4,7 @@
 用法::
 
     uv run python scripts/record_upload.py \
-        --ledger data/uploads.json \
+        --ledger data/ledger/upload.json \
         --account my_account \
         --result '{"style_code":"A001","source_sha256":"...","ok":true,"video_id":"123456"}'
 
@@ -33,7 +33,12 @@ from liveclip.upload import UploadLedger, UploadRecord, UploadStatus
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="记录上传结果")
-    parser.add_argument("--ledger", required=True, type=Path, help="上传账本 JSON 路径")
+    parser.add_argument(
+        "--ledger",
+        default=Path("data/ledger/upload.json"),
+        type=Path,
+        help="上传账本 JSON 路径（默认 data/ledger/upload.json）",
+    )
     parser.add_argument("--account", required=True, help="目标账号")
     parser.add_argument("--result", default=None, help="单条结果 JSON 字符串")
     parser.add_argument("--results-file", type=Path, default=None, help="结果 JSON 数组文件")
