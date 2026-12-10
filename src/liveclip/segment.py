@@ -252,9 +252,7 @@ class SegmentPlanBuilder:
             if seg.start < 0:
                 raise SegmentError(f"片段起始时间为负: {seg.start}")
             if seg.end > self._total_duration + 0.05:
-                raise SegmentError(
-                    f"片段结束时间 {seg.end} 超出回放时长 {self._total_duration}"
-                )
+                raise SegmentError(f"片段结束时间 {seg.end} 超出回放时长 {self._total_duration}")
             if seg.end <= seg.start:
                 raise SegmentError(f"片段区间非法: [{seg.start}, {seg.end})")
 

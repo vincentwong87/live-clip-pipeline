@@ -365,9 +365,7 @@ def duplicate_alerts(
     :return: 提醒。**不满足任何判据时返回 None**（不阻断）
     """
     own_clips = [c for c in clips if c.sku == sku]
-    own_uploads = [
-        u for u in uploads if u.sku == sku and u.ok and u.updated_at
-    ]
+    own_uploads = [u for u in uploads if u.sku == sku and u.ok and u.updated_at]
     latest = max((u.updated_at for u in own_uploads), default="")
 
     days_since: float | None = None

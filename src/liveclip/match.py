@@ -47,7 +47,14 @@ __all__ = [
 
 #: 禁传字段的关键词（spec §4.1）。出现在要发给模型的文本里就替换掉。
 FORBIDDEN_FIELDS: tuple[str, ...] = (
-    "款号", "价格", "成本", "销量", "利润", "账号", "供应商", "国内价格",
+    "款号",
+    "价格",
+    "成本",
+    "销量",
+    "利润",
+    "账号",
+    "供应商",
+    "国内价格",
 )
 
 #: 候选拼图每页格数（ADR-007 决策 5：48 格/页）
@@ -283,14 +290,23 @@ def _tile(tiles: Sequence[tuple[str, Path]], out: Path, *, cols: int, cell: int)
             scaled = tmpdir / f"s{index:03d}.png"
             proc = subprocess.run(
                 [
-                    ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
-                    "-i", str(path),
-                    "-vf", f"scale={cell}:{cell}:force_original_aspect_ratio=decrease,"
-                           f"pad={cell}:{cell}:(ow-iw)/2:(oh-ih)/2:color=black,"
-                           "setsar=1",
-                    "-y", str(scaled),
+                    ffmpeg,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-vf",
+                    f"scale={cell}:{cell}:force_original_aspect_ratio=decrease,"
+                    f"pad={cell}:{cell}:(ow-iw)/2:(oh-ih)/2:color=black,"
+                    "setsar=1",
+                    "-y",
+                    str(scaled),
                 ],
-                capture_output=True, text=True, check=False,
+                capture_output=True,
+                text=True,
+                check=False,
             )
             if proc.returncode != 0:
                 raise MatchError(f"拼图素材缩放失败: {path.name}\n{proc.stderr[-300:]}")
@@ -303,10 +319,21 @@ def _tile(tiles: Sequence[tuple[str, Path]], out: Path, *, cols: int, cell: int)
             )
             proc = subprocess.run(
                 [
-                    ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
-                    "-i", str(scaled), "-vf", drawtext, "-y", str(labelled),
+                    ffmpeg,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(scaled),
+                    "-vf",
+                    drawtext,
+                    "-y",
+                    str(labelled),
                 ],
-                capture_output=True, text=True, check=False,
+                capture_output=True,
+                text=True,
+                check=False,
             )
             prepared.append(labelled if proc.returncode == 0 else scaled)
 
@@ -323,11 +350,26 @@ def _tile(tiles: Sequence[tuple[str, Path]], out: Path, *, cols: int, cell: int)
         )
         proc = subprocess.run(
             [
-                ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
-                *inputs, "-filter_complex", filter_complex,
-                "-map", "[out]", "-frames:v", "1", "-q:v", "3", "-y", str(out),
+                ffmpeg,
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                *inputs,
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "[out]",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                "-y",
+                str(out),
             ],
-            capture_output=True, text=True, check=False,
+            capture_output=True,
+            text=True,
+            check=False,
         )
         if proc.returncode != 0:
             raise MatchError(f"拼图失败\n{proc.stderr[-500:]}")
@@ -458,10 +500,7 @@ def _model_config(model_id: str) -> tuple[str, str]:
 
     models_file = _Path.home() / ".workbuddy" / "models.json"
     if not models_file.exists():
-        raise MatchError(
-            f"找不到 {models_file}，无法取模型凭据。"
-            "请确认模型已配置（含 apiKey）"
-        )
+        raise MatchError(f"找不到 {models_file}，无法取模型凭据。请确认模型已配置（含 apiKey）")
     try:
         models = _json.loads(models_file.read_text(encoding="utf-8"))
     except (OSError, _json.JSONDecodeError) as exc:

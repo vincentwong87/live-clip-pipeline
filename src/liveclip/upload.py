@@ -93,12 +93,8 @@ class UploadWarning:
             "account": self.account,
             "message": self.message,
             "requires_confirmation": self.requires_confirmation,
-            "existing_video_id": (
-                self.existing.platform_video_id if self.existing else ""
-            ),
-            "existing_status": (
-                self.existing.status.value if self.existing else ""
-            ),
+            "existing_video_id": (self.existing.platform_video_id if self.existing else ""),
+            "existing_status": (self.existing.status.value if self.existing else ""),
         }
 
 
@@ -232,9 +228,7 @@ class UploadLedger:
         :return: ``None`` = 没上传过，可正常上传；
             否则返回带提醒文案的 :class:`UploadWarning`（**默认仍不上传**）。
         """
-        if not self.already_uploaded(
-            source_sha256, account, deleted_hashes=deleted_hashes
-        ):
+        if not self.already_uploaded(source_sha256, account, deleted_hashes=deleted_hashes):
             return None
 
         record = self.find(source_sha256, account)
@@ -281,9 +275,7 @@ class UploadLedger:
         两种情况的补救方式相反（前者要先去后台查，后者才能重发），
         所以**不能自动重试**，只能停下等人确认。
         """
-        return tuple(
-            r for r in self.records if r.status is UploadStatus.SUBMITTED_UNVERIFIED
-        )
+        return tuple(r for r in self.records if r.status is UploadStatus.SUBMITTED_UNVERIFIED)
 
     def with_record(self, record: UploadRecord) -> UploadLedger:
         """返回追加了一条记录的新账本（同键则替换）。"""
@@ -402,10 +394,7 @@ def assign_schedule_slots(
     parsed.sort()
 
     if max_per_day > len(parsed):
-        raise ValueError(
-            f"max_per_day={max_per_day} 超过槽位数 {len(parsed)} —— "
-            "同一天会撞车"
-        )
+        raise ValueError(f"max_per_day={max_per_day} 超过槽位数 {len(parsed)} —— 同一天会撞车")
 
     reference = now or datetime.now().astimezone()
     today = reference.date()
@@ -483,9 +472,7 @@ def plan_upload_batch(
             continue
         seen.add(source_sha256)
 
-        warning = ledger.upload_warning(
-            source_sha256, account, deleted_hashes=deleted_hashes
-        )
+        warning = ledger.upload_warning(source_sha256, account, deleted_hashes=deleted_hashes)
         if warning is not None:
             if allow_reupload:
                 # 用户明确选择重发 —— 跳过提醒，直接进可上传列表

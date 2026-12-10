@@ -106,9 +106,7 @@ def test_plan_upload_batch_deleted_is_uploadable() -> None:
 
 
 def test_plan_upload_batch_blocks_duplicate_in_batch() -> None:
-    plan = plan_upload_batch(
-        UploadLedger(), [("A001", "d" * 64), ("A001", "d" * 64)], "acct"
-    )
+    plan = plan_upload_batch(UploadLedger(), [("A001", "d" * 64), ("A001", "d" * 64)], "acct")
     assert plan.uploadable == (("A001", "d" * 64),)
     assert len(plan.blocked) == 1
     assert "原片重复" in plan.blocked[0].message

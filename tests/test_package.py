@@ -70,9 +70,7 @@ def test_title_overlay_args_structure() -> None:
     ⚠️ **默认不画黑底条**（用户 2026-12-08 定：「不用黑色矩形框」）——
     描边字精确盖原字，不遮画面（ADR-012 决策 4 残留问题「底条遮脸」）。
     """
-    args = build_title_overlay_args(
-        Path("in.mp4"), Path("out.mp4"), "四经绞罗", "黑色上衣橙边"
-    )
+    args = build_title_overlay_args(Path("in.mp4"), Path("out.mp4"), "四经绞罗", "黑色上衣橙边")
     vf = args[args.index("-vf") + 1]
     assert "drawbox=" not in vf
     assert "drawtext=" in vf
@@ -86,9 +84,7 @@ def test_title_overlay_args_structure() -> None:
 def test_title_overlay_uses_configured_rectangle() -> None:
     """⚠️ 矩形必须来自配置，**不能 hard code**（随机模板下位置不同）。"""
     overlay = TitleOverlay(x=11, y=22, width=333, height=444, draw_box=True)
-    args = build_title_overlay_args(
-        Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay
-    )
+    args = build_title_overlay_args(Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay)
     vf = args[args.index("-vf") + 1]
     assert "x=11:y=22:w=333:h=444" in vf
 
@@ -96,9 +92,7 @@ def test_title_overlay_uses_configured_rectangle() -> None:
 def test_title_overlay_draw_box_can_be_enabled() -> None:
     """黑底条**仍可开**（显式配置时）—— 开关，不是一刀切。"""
     overlay = TitleOverlay(draw_box=True)
-    args = build_title_overlay_args(
-        Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay
-    )
+    args = build_title_overlay_args(Path("in.mp4"), Path("out.mp4"), "标题", overlay=overlay)
     vf = args[args.index("-vf") + 1]
     assert "drawbox=" in vf
     assert "drawtext=" in vf
@@ -128,9 +122,7 @@ def test_title_overlay_without_subtitle_has_one_drawtext() -> None:
 
 def test_title_overlay_escapes_special_characters() -> None:
     """冒号/单引号/逗号必须转义，否则 filtergraph 破图。"""
-    args = build_title_overlay_args(
-        Path("in.mp4"), Path("out.mp4"), "真丝:夏季'新款',限量"
-    )
+    args = build_title_overlay_args(Path("in.mp4"), Path("out.mp4"), "真丝:夏季'新款',限量")
     vf = args[args.index("-vf") + 1]
     # 转义后不应有裸冒号紧跟在 text=' 之后的未转义形式
     assert r"\:" in vf
@@ -225,6 +217,7 @@ def test_package_clip_records_ledger_only_after_success(
 ) -> None:
     """✅ 成功才记账（ADR-013 Step 6）。"""
     clip = make_video(duration=3.0, name="src.mp4")
+
     def fake_overlay(source, dest, title, subtitle="", overlay=None, **kw):  # type: ignore[no-untyped-def]
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"x")
@@ -469,8 +462,24 @@ def test_ledger_writer_appends_count(tmp_path: Path) -> None:
     ledger = tmp_path / "edited.json"
     write = _make_ledger_writer(ledger)
 
-    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-08", "source_session": "s", "clip_paths": ["a.mp4"]})
-    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-09", "source_session": "s", "clip_paths": ["b.mp4"]})
+    write(
+        "k1",
+        {
+            "edited_count": 1,
+            "last_edited_at": "2026-12-08",
+            "source_session": "s",
+            "clip_paths": ["a.mp4"],
+        },
+    )
+    write(
+        "k1",
+        {
+            "edited_count": 1,
+            "last_edited_at": "2026-12-09",
+            "source_session": "s",
+            "clip_paths": ["b.mp4"],
+        },
+    )
 
     payload = json.loads(ledger.read_text(encoding="utf-8"))
     assert payload["k1"]["edited_count"] == 2
@@ -484,7 +493,15 @@ def test_ledger_writer_creates_file(tmp_path: Path) -> None:
 
     ledger = tmp_path / "sub" / "edited.json"
     write = _make_ledger_writer(ledger)
-    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-08", "source_session": "s", "clip_paths": ["a.mp4"]})
+    write(
+        "k1",
+        {
+            "edited_count": 1,
+            "last_edited_at": "2026-12-08",
+            "source_session": "s",
+            "clip_paths": ["a.mp4"],
+        },
+    )
 
     assert ledger.exists()
     assert json.loads(ledger.read_text(encoding="utf-8"))["k1"]["edited_count"] == 1
@@ -500,7 +517,15 @@ def test_ledger_writer_preserves_other_keys(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     write = _make_ledger_writer(ledger)
-    write("k1", {"edited_count": 1, "last_edited_at": "2026-12-08", "source_session": "s", "clip_paths": ["a.mp4"]})
+    write(
+        "k1",
+        {
+            "edited_count": 1,
+            "last_edited_at": "2026-12-08",
+            "source_session": "s",
+            "clip_paths": ["a.mp4"],
+        },
+    )
 
     payload = json.loads(ledger.read_text(encoding="utf-8"))
     assert payload["other"]["edited_count"] == 5
@@ -534,9 +559,7 @@ def test_ledger_entry_has_sku_placeholder(tmp_path: Path) -> None:
 # ── 同名元数据（环节 4 的机械校验输入）───────────────────────────────────
 
 
-def test_write_meta_sidecar_fills_replay_id_and_duration(
-    make_video, tmp_path: Path
-) -> None:
+def test_write_meta_sidecar_fills_replay_id_and_duration(make_video, tmp_path: Path) -> None:
     """成片落盘时写同名 ``.json`` —— **实测成片时长**，不是切前时长。"""
     source = make_video(duration=4.0, name="meta_src.mp4")
     out_dir = tmp_path / "pkg" / "20261207" / "_packaged"
@@ -554,9 +577,7 @@ def test_write_meta_sidecar_fills_replay_id_and_duration(
     assert payload["duration_seconds"] > 0.0
 
 
-def test_write_meta_sidecar_leaves_empty_values_empty(
-    make_video, tmp_path: Path
-) -> None:
+def test_write_meta_sidecar_leaves_empty_values_empty(make_video, tmp_path: Path) -> None:
     """⚠️ **没有来源就留空，绝不编造**（款号空、文案空、product_id 空）。"""
     source = make_video(duration=2.0, name="meta_src2.mp4")
     out_dir = tmp_path / "pkg2" / "20261207" / "_packaged"

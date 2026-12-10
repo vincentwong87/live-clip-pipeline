@@ -148,9 +148,7 @@ class ReviewLog:
             None = 看全部。
         """
         decisions = self.decisions if before is None else self.decisions[:before]
-        return any(
-            d.style_code == style_code and d.clip_sha256 == clip_sha256 for d in decisions
-        )
+        return any(d.style_code == style_code and d.clip_sha256 == clip_sha256 for d in decisions)
 
     def get(self, style_code: str, clip_sha256: str) -> ReviewDecision | None:
         """取**最新一条**同键结论。
@@ -173,9 +171,7 @@ class ReviewLog:
         return tuple(
             d
             for d in self.decisions
-            if d.style_code == style_code
-            and d.clip_sha256 == clip_sha256
-            and d.corrects
+            if d.style_code == style_code and d.clip_sha256 == clip_sha256 and d.corrects
         )
 
     def to_dict(self) -> dict[str, object]:

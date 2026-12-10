@@ -257,9 +257,7 @@ class AnalysisResult:
         重叠判据用「正长度相交」，相邻不接壤不算重叠。
         """
         return tuple(
-            style
-            for style in self.styles
-            if min(style.end, end) - max(style.start, start) > 0.0
+            style for style in self.styles if min(style.end, end) - max(style.start, start) > 0.0
         )
 
     def chat_seconds_in(self, start: float, end: float) -> float:
@@ -642,9 +640,7 @@ def preselect(
         )
         if reason is not None:
             code, detail = reason
-            rejected.append(
-                RejectedSegment(segment=segment, reason=code, detail=detail)
-            )
+            rejected.append(RejectedSegment(segment=segment, reason=code, detail=detail))
             continue
 
         dense, style_secs, chat_ratio = _raw_metrics(segment, analysis)
@@ -802,9 +798,7 @@ def _raw_metrics(
     duration = segment.duration
     dense = _dense_seconds(segment, analysis)
     style_seconds = (
-        segment.style_duration
-        if segment.style_duration > 0
-        else _style_seconds(segment, analysis)
+        segment.style_duration if segment.style_duration > 0 else _style_seconds(segment, analysis)
     )
     chat_ratio = analysis.chat_seconds_in(segment.start, segment.end) / duration
     return dense, style_seconds, chat_ratio
@@ -1157,9 +1151,7 @@ def record_selections(
         entries[key] = existing
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    path.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
 
 

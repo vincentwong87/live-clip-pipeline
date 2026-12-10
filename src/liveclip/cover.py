@@ -193,9 +193,7 @@ def build_cover_prompt(
 
     hits = scan_risk(" ".join(lines))
     if hits:
-        raise CoverError(
-            "封面文案命中合规红线（**不静默改写**，需人决定）：" + "、".join(hits)
-        )
+        raise CoverError("封面文案命中合规红线（**不静默改写**，需人决定）：" + "、".join(hits))
 
     return COVER_PROMPT_TEMPLATE.format(
         fabric_term=fabric_term or "服装",
@@ -221,9 +219,7 @@ def pick_frame(video: Path, out_path: Path) -> Path:
         raise CoverError(f"视频时长非法：{video}")
 
     try:
-        qualities = measure_frame_quality(
-            video, start=0.0, end=info.duration_seconds
-        )
+        qualities = measure_frame_quality(video, start=0.0, end=info.duration_seconds)
     except Exception as exc:  # frames 模块抛的是 QualityError
         raise CoverError(f"选帧失败：{exc}") from exc
 

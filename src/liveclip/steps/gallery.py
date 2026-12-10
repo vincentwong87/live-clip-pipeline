@@ -75,14 +75,14 @@ def run(ws: Workspace, cfg: GalleryConfig, report: ReportWriter) -> StepOutcome:
 
     if no_image:
         report.warning(
-            "gallery", "无主图款",
+            "gallery",
+            "无主图款",
             f"共 {len(no_image)} 款无主图，未参与匹配（只提示、不阻断）",
-            count=len(no_image), skus=no_image[:20],
+            count=len(no_image),
+            skus=no_image[:20],
         )
 
-    index_path = save_gallery_index(
-        _with_paths(products, cache_dir), ws.cache
-    )
+    index_path = save_gallery_index(_with_paths(products, cache_dir), ws.cache)
 
     return StepOutcome(
         status="warn" if no_image else "ok",

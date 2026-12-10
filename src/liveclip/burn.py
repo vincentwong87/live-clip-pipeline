@@ -164,9 +164,7 @@ def burn_cover(
     if not cover.exists():
         raise BurnError(f"封面图不存在：{cover}")
     if out.exists() and out.resolve() == raw.resolve():
-        raise BurnError(
-            f"拒绝覆盖原片：{raw} —— 原片 hash 是上传幂等身份（ADR-015 决策 5）"
-        )
+        raise BurnError(f"拒绝覆盖原片：{raw} —— 原片 hash 是上传幂等身份（ADR-015 决策 5）")
     if seconds <= 0:
         raise BurnError(f"封面卡时长必须为正：{seconds}")
 

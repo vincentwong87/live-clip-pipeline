@@ -295,9 +295,12 @@ def _process_segment(
     try:
         proc = subprocess.run(
             [
-                "kaipai", "chat",
-                "--video-file", str(clip),
-                "-p", prompt,
+                "kaipai",
+                "chat",
+                "--video-file",
+                str(clip),
+                "-p",
+                prompt,
             ],
             capture_output=True,
             text=True,
@@ -336,9 +339,7 @@ def _process_segment(
     except (ValueError, json.JSONDecodeError) as exc:
         print(f"   ❌ 解析失败：{exc}", file=sys.stderr)
         print(f"   原始文本已存 /tmp/chat_seg{index:02d}_raw.txt（供人工补救）", file=sys.stderr)
-        Path(f"/tmp/chat_seg{index:02d}_raw.txt").write_text(
-            proc.stdout, encoding="utf-8"
-        )
+        Path(f"/tmp/chat_seg{index:02d}_raw.txt").write_text(proc.stdout, encoding="utf-8")
         # **不中断整批** —— 单段解析失败不该让后面的段也跑不成
         return {
             "index": index,
@@ -356,9 +357,7 @@ def _process_segment(
         "wall_clock_seconds": round(elapsed, 1),
         "note": "时间为**相对本段**的秒；合并时 absolute = relative + segment_start（ADR-013 决策 7.2）",
     }
-    out_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(
         f"   ✅ 段{index:02d} {elapsed:.1f}s  segments={len(payload.get('segments', []))} "
         f"styles={len(payload.get('styles', []))} "

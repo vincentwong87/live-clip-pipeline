@@ -104,8 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.resume_from:
         if args.resume_from not in names:
             print(
-                f"参数错误：--resume-from 未知步骤 {args.resume_from}"
-                f"（可选：{'、'.join(names)}）",
+                f"参数错误：--resume-from 未知步骤 {args.resume_from}（可选：{'、'.join(names)}）",
                 file=sys.stderr,
             )
             return EXIT_USAGE

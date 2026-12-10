@@ -178,9 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     return EXIT_OK
 
 
-def _fill_sku_interactively(
-    report: PreselectReport, segments: list[Segment]
-) -> PreselectReport:
+def _fill_sku_interactively(report: PreselectReport, segments: list[Segment]) -> PreselectReport:
     """逐条问「这个段是哪个款」，把款号补上。
 
     **只问匹配失败（款号为空）的入选段** —— 匹配成功的已有款号。

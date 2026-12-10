@@ -234,7 +234,9 @@ def _ffmpeg_binary() -> str:
     try:
         import imageio_ffmpeg
     except ImportError as exc:  # pragma: no cover - 依赖缺失属于环境错误
-        raise PackageError("imageio-ffmpeg 未安装，无法调用 ffmpeg；请用 `uv sync` 安装依赖") from exc
+        raise PackageError(
+            "imageio-ffmpeg 未安装，无法调用 ffmpeg；请用 `uv sync` 安装依赖"
+        ) from exc
     return str(imageio_ffmpeg.get_ffmpeg_exe())
 
 
@@ -319,8 +321,7 @@ def submit_smartedit(
 
     if not session_id:
         raise KaipaiError(
-            f"smartedit 输出里没有会话 ID，无法追踪结果\n"
-            f"stdout: {(proc.stdout or '')[-500:]}"
+            f"smartedit 输出里没有会话 ID，无法追踪结果\nstdout: {(proc.stdout or '')[-500:]}"
         )
     return session_id, task_ids
 
@@ -436,9 +437,7 @@ def download_artifact(url: str, out_dir: Path, *, timeout: float = 600.0) -> Pat
         timeout=timeout,
     )
     if proc.returncode != 0:
-        raise KaipaiError(
-            f"下载成片失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}"
-        )
+        raise KaipaiError(f"下载成片失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}")
 
     files = sorted(
         p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".mov", ".mkv")
@@ -479,8 +478,7 @@ def build_title_overlay_args(
     filters: list[str] = []
     if cfg.draw_box:
         filters.append(
-            f"drawbox=x={cfg.x}:y={cfg.y}:w={cfg.width}:h={cfg.height}:"
-            "color=black@0.9:t=fill"
+            f"drawbox=x={cfg.x}:y={cfg.y}:w={cfg.width}:h={cfg.height}:color=black@0.9:t=fill"
         )
 
     title_y = cfg.title_y if cfg.title_y is not None else cfg.y + 25
@@ -554,9 +552,7 @@ def apply_title_overlay(
     args = build_title_overlay_args(source, dest, title, subtitle, overlay)
     proc = _run_cli(args, timeout=timeout)
     if proc.returncode != 0:
-        raise PackageError(
-            f"标题覆盖失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}"
-        )
+        raise PackageError(f"标题覆盖失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}")
     if not dest.exists():
         raise PackageError(f"标题覆盖未产出文件：{dest}")
     return dest

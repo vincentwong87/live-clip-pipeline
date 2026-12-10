@@ -127,7 +127,9 @@ def main(argv: list[str] | None = None) -> int:
     out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print(f"✅ 合并 {len(covered)} 段 → {out_path}")
-    print(f"   segments={len(merged_segments)} styles={len(merged_styles)} empty={len(merged_empty)}")
+    print(
+        f"   segments={len(merged_segments)} styles={len(merged_styles)} empty={len(merged_empty)}"
+    )
     if merged_styles:
         print(f"   款时间轴: {merged_styles[0]['start']:.0f}–{merged_styles[-1]['end']:.0f}s")
     missing = [i for i in range(1, len(segments) + 1) if i not in covered]

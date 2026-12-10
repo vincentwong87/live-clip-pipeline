@@ -66,7 +66,7 @@ def test_r1_multi_style() -> None:
     seg = _seg(1, 0.0, 100.0)
     analysis = _analysis(
         styles=(
-            _style(0.0, 60.0, (5.0, 50.0)),   # 与下一款在 50–60 重叠
+            _style(0.0, 60.0, (5.0, 50.0)),  # 与下一款在 50–60 重叠
             _style(50.0, 100.0, (55.0, 90.0)),
         )
     )
@@ -159,7 +159,9 @@ def test_quota_truncates_and_records_overflow() -> None:
     segments = [_seg(i + 1, float(i * 100), float(i * 100) + 40.0) for i in range(8)]
     analysis = _analysis(
         styles=tuple(
-            _style(float(i * 100), float(i * 100) + 40.0, (float(i * 100) + 5.0, float(i * 100) + 35.0))
+            _style(
+                float(i * 100), float(i * 100) + 40.0, (float(i * 100) + 5.0, float(i * 100) + 35.0)
+            )
             for i in range(8)
         )
     )
@@ -190,7 +192,7 @@ def test_quota_picks_highest_score_first() -> None:
     segments = [_seg(1, 0.0, 40.0), _seg(2, 100.0, 140.0)]
     analysis = _analysis(
         styles=(
-            _style(0.0, 40.0, (5.0, 27.0)),      # 卖点 22s
+            _style(0.0, 40.0, (5.0, 27.0)),  # 卖点 22s
             _style(100.0, 140.0, (105.0, 135.0)),  # 卖点 30s
         )
     )

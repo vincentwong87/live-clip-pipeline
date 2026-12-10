@@ -487,7 +487,6 @@ def fetch_replay(
     )
 
 
-
 def _fetch_playlist(m3u8_url: str, *, user_agent: str, timeout: float) -> list[str]:
     """GET 主清单，返回 ts 分片 URL 列表。
 
@@ -629,10 +628,7 @@ def fetch_hls(
 
     missing = [i for i in range(len(segments)) if i not in done]
     if resumed:
-        print(
-            f"断点续传：跳过已下 {len(done)}/{len(segments)} 片，"
-            f"本次需下 {len(missing)} 片"
-        )
+        print(f"断点续传：跳过已下 {len(done)}/{len(segments)} 片，本次需下 {len(missing)} 片")
 
     parts_dir.mkdir(parents=True, exist_ok=True)
     lock = threading.Lock()
@@ -679,7 +675,9 @@ def fetch_hls(
                     raise DownloadError(f"分片 {index} 下载失败：{exc}") from exc
                 downloaded_bytes += size
                 if completed % 50 == 0 or completed == len(missing):
-                    print(f"  已下 {completed}/{len(missing)} 片（累计 {len(done)}/{len(segments)}）")
+                    print(
+                        f"  已下 {completed}/{len(missing)} 片（累计 {len(done)}/{len(segments)}）"
+                    )
 
     # 合并：ffmpeg concat demuxer（复用 run_ffmpeg，不自己 subprocess）
     # ⚠️ concat.txt 里必须写**绝对路径**：concat demuxer 会把相对路径当成
@@ -688,9 +686,7 @@ def fetch_hls(
     parts_dir_abs = parts_dir.resolve()
     concat_path = parts_dir / "concat.txt"
     concat_path.write_text(
-        "\n".join(
-            f"file '{parts_dir_abs / f'seg_{i:05d}.ts'}'" for i in range(len(segments))
-        )
+        "\n".join(f"file '{parts_dir_abs / f'seg_{i:05d}.ts'}'" for i in range(len(segments)))
         + "\n",
         encoding="utf-8",
     )
@@ -725,9 +721,7 @@ def fetch_hls(
         except Exception as exc:
             # ⚠️ 保留 .parts/ 与 .parts.json —— 这是断点续传的基础
             part.unlink(missing_ok=True)
-            raise DownloadError(
-                f"下载文件校验失败（.parts/ 已保留供续传）：{exc}"
-            ) from exc
+            raise DownloadError(f"下载文件校验失败（.parts/ 已保留供续传）：{exc}") from exc
 
     size = part.stat().st_size
     part.replace(dest)

@@ -72,9 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     dest = args.root / "raw" / f"{args.session}.mp4"
     if dest.exists() or dest.is_symlink():
         print(f"已存在，跳过：{dest}")
-        print(
-            "如需更换素材，请自行处理该文件后重跑（脚本不覆盖已登记的源）。"
-        )
+        print("如需更换素材，请自行处理该文件后重跑（脚本不覆盖已登记的源）。")
         return EXIT_OK
 
     dest.parent.mkdir(parents=True, exist_ok=True)

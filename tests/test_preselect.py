@@ -42,7 +42,9 @@ def _seg(
         index=index,
         start=start,
         end=end,
-        clip_path=Path(f"data/clips/{session_id}/_pending/{start:.0f}-{end:.0f}/clip_{index:02d}.mp4"),
+        clip_path=Path(
+            f"data/clips/{session_id}/_pending/{start:.0f}-{end:.0f}/clip_{index:02d}.mp4"
+        ),
         style_code=style_code,
     )
 
@@ -104,8 +106,14 @@ def test_score_components_are_recorded() -> None:
     assert result.dur_penalty == pytest.approx(0.0)
     payload = result.to_dict()
     assert set(payload["components"]) == {
-        "dense_seconds", "dense_norm", "style_seconds", "style_norm",
-        "chat_ratio", "chat_score", "dur_penalty", "repeat_penalty",
+        "dense_seconds",
+        "dense_norm",
+        "style_seconds",
+        "style_norm",
+        "chat_ratio",
+        "chat_score",
+        "dur_penalty",
+        "repeat_penalty",
     }
 
 
@@ -273,9 +281,7 @@ def test_r4_accepts_exactly_3_seconds() -> None:
     """
     seg = _seg(1, 0.0, 40.0)
     analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 8.0)),))
-    report = preselect(
-        [seg], analysis, EditedLedger(), MotionSamples(), min_final_duration=0.0
-    )
+    report = preselect([seg], analysis, EditedLedger(), MotionSamples(), min_final_duration=0.0)
     assert report.selected_count == 1
 
 
@@ -290,9 +296,7 @@ def test_r5_rejects_already_edited() -> None:
     seg = _seg(1, 0.0, 40.0, style_code="769-25069")
     analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 30.0)),))
     # 台账里该 SKU 在**另一个场次**剪过 —— 跨场同款也要拦
-    ledger = EditedLedger(
-        entries={"20261207@0.000": {"edited_count": 2, "sku": "769-25069"}}
-    )
+    ledger = EditedLedger(entries={"20261207@0.000": {"edited_count": 2, "sku": "769-25069"}})
     report = preselect([seg], analysis, ledger, MotionSamples())
 
     assert report.selected_count == 0
@@ -389,7 +393,7 @@ def test_style_seconds_uses_widest_overlapping_style() -> None:
     seg = _seg(1, 0.0, 100.0)
     analysis = _analysis(
         styles=(
-            _one_style(0.0, 30.0, (5.0, 20.0)),     # 重叠 30s
+            _one_style(0.0, 30.0, (5.0, 20.0)),  # 重叠 30s
             _one_style(30.0, 100.0, (35.0, 95.0)),  # 重叠 70s，更长
         )
     )
@@ -425,9 +429,7 @@ def test_short_duration_also_not_rejected() -> None:
     """
     seg = _seg(1, 0.0, 8.0)
     analysis = _analysis(styles=(_one_style(0.0, 8.0, (1.0, 7.0)),))
-    report = preselect(
-        [seg], analysis, EditedLedger(), MotionSamples(), min_final_duration=0.0
-    )
+    report = preselect([seg], analysis, EditedLedger(), MotionSamples(), min_final_duration=0.0)
     assert report.selected_count == 1
     assert report.selected[0].dur_penalty > 0.0
 
@@ -443,7 +445,9 @@ def test_quota_truncates_and_records_overflow() -> None:
         segments.append(_seg(index + 1, start, start + 40.0))
     analysis = _analysis(
         styles=tuple(
-            _one_style(float(i * 100), float(i * 100) + 40.0, (float(i * 100) + 5.0, float(i * 100) + 35.0))
+            _one_style(
+                float(i * 100), float(i * 100) + 40.0, (float(i * 100) + 5.0, float(i * 100) + 35.0)
+            )
             for i in range(8)
         )
     )
@@ -473,7 +477,7 @@ def test_selected_is_sorted_by_score_descending() -> None:
     segments = [_seg(1, 0.0, 40.0), _seg(2, 100.0, 140.0)]
     analysis = _analysis(
         styles=(
-            _one_style(0.0, 40.0, (5.0, 27.0)),    # 卖点 22s（≥ R6 门槛）
+            _one_style(0.0, 40.0, (5.0, 27.0)),  # 卖点 22s（≥ R6 门槛）
             _one_style(100.0, 140.0, (105.0, 135.0)),  # 卖点 30s
         )
     )
@@ -534,7 +538,7 @@ def test_normalization_spans_zero_to_one() -> None:
     segments = [_seg(1, 0.0, 40.0), _seg(2, 100.0, 140.0)]
     analysis = _analysis(
         styles=(
-            _one_style(0.0, 40.0, (5.0, 27.0)),    # 卖点 22s
+            _one_style(0.0, 40.0, (5.0, 27.0)),  # 卖点 22s
             _one_style(100.0, 140.0, (105.0, 135.0)),  # 卖点 30s
         )
     )
@@ -754,8 +758,13 @@ def test_r6_uses_segment_dense_seconds_not_derived() -> None:
     重切后片段就是 dense_range，analysis 里那个款区间可能更宽。
     """
     seg = Segment(
-        session_id="20261207", index=1, start=676.0, end=718.0,
-        clip_path=Path("c.mp4"), dense_seconds=42.0, style_duration=389.0,
+        session_id="20261207",
+        index=1,
+        start=676.0,
+        end=718.0,
+        clip_path=Path("c.mp4"),
+        dense_seconds=42.0,
+        style_duration=389.0,
     )
     analysis = _analysis(styles=(_one_style(615.0, 1004.0, (676.0, 718.0)),))
     report = preselect([seg], analysis, EditedLedger(), MotionSamples())
@@ -770,8 +779,13 @@ def test_style_seconds_uses_style_duration_not_dense() -> None:
     若两者都取 dense，0.5+0.3 会退化成一项（dense 权重悄悄从 0.5 变 0.8）。
     """
     seg = Segment(
-        session_id="20261207", index=1, start=676.0, end=718.0,
-        clip_path=Path("c.mp4"), dense_seconds=42.0, style_duration=389.0,
+        session_id="20261207",
+        index=1,
+        start=676.0,
+        end=718.0,
+        clip_path=Path("c.mp4"),
+        dense_seconds=42.0,
+        style_duration=389.0,
     )
     analysis = _analysis(styles=(_one_style(615.0, 1004.0, (676.0, 718.0)),))
     report = preselect([seg], analysis, EditedLedger(), MotionSamples())
@@ -786,6 +800,9 @@ def test_r6_threshold_is_configurable() -> None:
     analysis = _analysis(styles=(_one_style(0.0, 40.0, (5.0, 18.0)),))
 
     assert preselect([seg], analysis, EditedLedger(), MotionSamples()).selected_count == 0
-    assert preselect(
-        [seg], analysis, EditedLedger(), MotionSamples(), min_final_duration=10.0
-    ).selected_count == 1
+    assert (
+        preselect(
+            [seg], analysis, EditedLedger(), MotionSamples(), min_final_duration=10.0
+        ).selected_count
+        == 1
+    )

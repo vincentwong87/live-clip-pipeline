@@ -59,7 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="真提交（扣费）。**省略即 dry-run**，这是默认",
     )
-    parser.add_argument("--only", default=None, help="只处理某一条（台账 key，如 20261207@1153.000）")
+    parser.add_argument(
+        "--only", default=None, help="只处理某一条（台账 key，如 20261207@1153.000）"
+    )
     parser.add_argument(
         "--style-index",
         default=None,
@@ -239,26 +241,14 @@ def main(argv: list[str] | None = None) -> int:
             failed += 1
         # 抽帧 —— **只用于核对覆盖矩形**，不用于替用户做内容判断
         if args.frames and result.output_path:
-            times = [
-                float(x)
-                for x in args.frames.split(",")
-                if x.strip()
-            ]
-            frames = extract_frames(
-                result.output_path, times, out_dir / "_frames"
-            )
+            times = [float(x) for x in args.frames.split(",") if x.strip()]
+            frames = extract_frames(result.output_path, times, out_dir / "_frames")
             for frame in frames:
                 print(f"     📷 {frame}")
         # 抽帧 —— **只用于核对覆盖矩形**，不用于替用户做内容判断
         if args.frames and result.output_path:
-            times = [
-                float(x)
-                for x in args.frames.split(",")
-                if x.strip()
-            ]
-            frames = extract_frames(
-                result.output_path, times, out_dir / "_frames"
-            )
+            times = [float(x) for x in args.frames.split(",") if x.strip()]
+            frames = extract_frames(result.output_path, times, out_dir / "_frames")
             for frame in frames:
                 print(f"     📷 {frame}")
 

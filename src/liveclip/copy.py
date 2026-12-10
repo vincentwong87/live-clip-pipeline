@@ -460,9 +460,7 @@ def build_prompt(
         extra_hint = f"另外补 1 个{names}话题标签（可被平台识别为多语言标签）。"
 
     dense = item.dense_range
-    dense_text = (
-        f"{dense[0]:.0f}-{dense[1]:.0f} 秒" if dense else "（本场分析未标注）"
-    )
+    dense_text = f"{dense[0]:.0f}-{dense[1]:.0f} 秒" if dense else "（本场分析未标注）"
 
     lines = [
         COPY_PROMPT_TEMPLATE.format(
@@ -491,8 +489,7 @@ def build_prompt(
         if dense and fact.start < dense[1] and fact.end > dense[0]:
             marker = "  ★卖点密集区"
         lines.append(
-            f"{index}. [{fact.start:.0f}-{fact.end:.0f}] {fact.category}"
-            f"{marker}：{fact.summary}"
+            f"{index}. [{fact.start:.0f}-{fact.end:.0f}] {fact.category}{marker}：{fact.summary}"
         )
     lines.append("")
     lines.append("（★ 标记的是本款卖点最集中的片段，主张优先从这里取依据）")
@@ -717,9 +714,7 @@ def detect_transcript_language(analysis: CopyAnalysis) -> str:
     """
     cjk = re.compile(r"[\u4e00-\u9fff]")
 
-    content = tuple(
-        fact for fact in analysis.segments if fact.category and not fact.is_chat
-    )
+    content = tuple(fact for fact in analysis.segments if fact.category and not fact.is_chat)
     for pool in (content, analysis.segments):
         if not pool:
             continue
@@ -911,9 +906,7 @@ def validate(
         return False, f"title 超过 {title_max_chars} 字符（实际 {len(item.title)}）"
 
     if not (hashtag_min <= len(item.hashtags) <= hashtag_max):
-        return False, (
-            f"hashtags 数量 {len(item.hashtags)} 不在 {hashtag_min}-{hashtag_max} 之间"
-        )
+        return False, (f"hashtags 数量 {len(item.hashtags)} 不在 {hashtag_min}-{hashtag_max} 之间")
     for tag in item.hashtags:
         if tag.startswith("#"):
             return False, f"hashtag 不能带 # 前缀：{tag}"
@@ -954,9 +947,7 @@ def run_copy(
     preselect_path = seg_dir / "preselect.json"
 
     if not analysis_path.exists():
-        raise HardFailure(
-            f"缺少内容分析 {analysis_path}。请先跑 chat 分析（环节 2.2，0 豆）"
-        )
+        raise HardFailure(f"缺少内容分析 {analysis_path}。请先跑 chat 分析（环节 2.2，0 豆）")
     if not preselect_path.exists():
         raise HardFailure(
             f"缺少入选清单 {preselect_path}。"
@@ -1025,9 +1016,7 @@ def run_copy(
             )
         except CopyError as exc:
             failed += 1
-            report.local_failure(
-                "copy", f"style_{draft.style_index}", f"文案生成失败：{exc}"
-            )
+            report.local_failure("copy", f"style_{draft.style_index}", f"文案生成失败：{exc}")
             continue
 
         ok, reason = validate(
@@ -1166,9 +1155,7 @@ def _discover_session(ws: Workspace) -> str:
     """从 ``segments/*/analysis.json`` 找场次 ID。"""
     if not ws.segments.exists():
         raise HardFailure(f"{ws.segments} 不存在")
-    candidates = sorted(
-        p.parent.name for p in ws.segments.glob("*/analysis.json") if p.is_file()
-    )
+    candidates = sorted(p.parent.name for p in ws.segments.glob("*/analysis.json") if p.is_file())
     if not candidates:
         raise HardFailure(f"{ws.segments} 下没有 analysis.json，请先跑 chat 分析")
     if len(candidates) > 1:

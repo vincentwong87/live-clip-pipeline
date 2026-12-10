@@ -97,10 +97,12 @@ def run(
 
     if is_hls:
         report.success(
-            "download", replay_id,
+            "download",
+            replay_id,
             f"HLS 分片下载完成 {result.chunks_downloaded}/{result.chunks_total} 片"
             f"（{result.downloaded_bytes / 1048576:.1f}MB）",
-            path=str(result.path), bytes=result.total_bytes,
+            path=str(result.path),
+            bytes=result.total_bytes,
         )
         return StepOutcome(
             status="ok",
@@ -113,9 +115,12 @@ def run(
         )
 
     report.success(
-        "download", replay_id,
+        "download",
+        replay_id,
         f"下载完成 {result.total_bytes / 1048576:.1f}MB（{result.chunks_downloaded}/{result.chunks_total} 片）",
-        path=str(result.path), bytes=result.total_bytes, attempts=result.attempts,
+        path=str(result.path),
+        bytes=result.total_bytes,
+        attempts=result.attempts,
     )
     return StepOutcome(
         status="ok",

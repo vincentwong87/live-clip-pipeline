@@ -50,9 +50,7 @@ def _moving_run(start: float, count: int, motion: float = 10.0) -> list[tuple[fl
 def test_detects_single_gap() -> None:
     """人在场 10s → 空档 6s → 人在场 10s。"""
     pairs = _moving_run(0, 10) + _static_run(10, 6) + _moving_run(16, 10)
-    gaps = gaps_from_samples(
-        _samples(pairs), motion_threshold=2.0, min_gap_seconds=5.0
-    )
+    gaps = gaps_from_samples(_samples(pairs), motion_threshold=2.0, min_gap_seconds=5.0)
     assert len(gaps) == 1
     assert gaps[0].duration == 6.0
     assert gaps[0].start == 10.0
@@ -101,13 +99,8 @@ def test_min_gap_boundary_exact() -> None:
 
 def test_min_gap_larger_filters_more() -> None:
     pairs = _moving_run(0, 10) + _static_run(10, 6) + _moving_run(16, 10)
-    assert gaps_from_samples(
-        _samples(pairs), motion_threshold=2.0, min_gap_seconds=5.0
-    )
-    assert (
-        gaps_from_samples(_samples(pairs), motion_threshold=2.0, min_gap_seconds=8.0)
-        == ()
-    )
+    assert gaps_from_samples(_samples(pairs), motion_threshold=2.0, min_gap_seconds=5.0)
+    assert gaps_from_samples(_samples(pairs), motion_threshold=2.0, min_gap_seconds=8.0) == ()
 
 
 # ── 运动量阈值 ───────────────────────────────────────────────────────────

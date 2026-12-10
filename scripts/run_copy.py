@@ -69,9 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     ws = Workspace(root=args.root)
 
     try:
-        cfg: CopyConfig = load_step_config(
-            args.config, "copy", CopyConfig
-        )
+        cfg: CopyConfig = load_step_config(args.config, "copy", CopyConfig)
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE

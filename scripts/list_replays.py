@@ -204,25 +204,17 @@ def _sniff_m3u8(ws_url: str, *, wait: float = 20.0) -> tuple[str, list[str]]:
 
 def _date_span(rows: list[dict[str, str]]) -> str:
     """列出 ``rows`` 覆盖的日期（去重排序），用于「该日期无回放」的提示。"""
-    days = sorted(
-        {row.get("started_at", "")[:10] for row in rows if row.get("started_at", "")}
-    )
+    days = sorted({row.get("started_at", "")[:10] for row in rows if row.get("started_at", "")})
     return "、".join(days) if days else "(无时间信息)"
 
 
-def _filter_by_date(
-    rows: list[dict[str, str]], date: str
-) -> list[dict[str, str]]:
+def _filter_by_date(rows: list[dict[str, str]], date: str) -> list[dict[str, str]]:
     """按 ``YYYYMMDD`` 过滤行。
 
     比对口径：``started_at[:10].replace("-", "") == date``。
     ``started_at`` 为空（页面没给时间）的行不匹配任何日期。
     """
-    return [
-        row
-        for row in rows
-        if row.get("started_at", "")[:10].replace("-", "") == date
-    ]
+    return [row for row in rows if row.get("started_at", "")[:10].replace("-", "") == date]
 
 
 def _select_one(rows: list[dict[str, str]]) -> dict[str, str] | None:
@@ -238,9 +230,7 @@ def _select_one(rows: list[dict[str, str]]) -> dict[str, str] | None:
 
     print(f"\n该日期有 {len(rows)} 场，请单选（输入编号）：")
     for index, row in enumerate(rows, start=1):
-        print(
-            f"  {index}) {row['replay_id']}  {row['started_at']}  {row['title']}"
-        )
+        print(f"  {index}) {row['replay_id']}  {row['started_at']}  {row['title']}")
 
     while True:
         try:
@@ -387,9 +377,7 @@ def main(argv: list[str] | None = None) -> int:
 
     out_path = args.out or (args.root / "live_list.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    out_path.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"\n已写入 {out_path}（{len(records)} 条）")
 
     # 下载是几十分钟的长任务，**不内置**（ADR-018 决策 7 形态 B）：
@@ -398,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "下载命令：\n"
             f"  uv run python scripts/download_replay.py "
-            f"--replay-id {record['replay_id']} --url \"{record['m3u8_url']}\""
+            f'--replay-id {record["replay_id"]} --url "{record["m3u8_url"]}"'
         )
     return EXIT_OK
 

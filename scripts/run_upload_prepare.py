@@ -136,9 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     ws = Workspace(root=args.root)
 
     try:
-        cfg: UploadConfig = load_step_config(
-            args.config, "upload", UploadConfig
-        )
+        cfg: UploadConfig = load_step_config(args.config, "upload", UploadConfig)
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -211,9 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         if item.stop_reason:
             continue
         if item.source_sha256 in warned_keys:
-            item.stop_reason = (
-                "已上传过 —— **可能已发布，先去后台确认，不要直接重发**"
-            )
+            item.stop_reason = "已上传过 —— **可能已发布，先去后台确认，不要直接重发**"
             continue
         if item.source_sha256 in blocked_keys:
             item.stop_reason = "批次内硬阻断（原片重复等）—— 批次必须停下等人工决策"
@@ -251,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     # ── 步骤 3.5：错峰定时分配（ADR-018 决策 4）─────────────────────────
     # ⚠️ **只给就绪条目排期** —— 停线条目没有可发布的东西。
     # ⚠️ **这是「计划发布时间」，不是「已发布」** —— 实际发布由人在平台点确认
-    #（ADR-015 决策 3：放行权在人）。
+    # （ADR-015 决策 3：放行权在人）。
     ready = [item for item in items if not item.stop_reason]
     if ready:
         try:
@@ -301,7 +297,9 @@ def _parse_now(raw: str | None) -> datetime | None:
     try:
         return datetime.fromisoformat(raw)
     except ValueError as exc:
-        raise ValueError(f"--now 格式非法（要 ISO 8601，如 2026-12-09T09:00:00+08:00）：{raw}") from exc
+        raise ValueError(
+            f"--now 格式非法（要 ISO 8601，如 2026-12-09T09:00:00+08:00）：{raw}"
+        ) from exc
 
 
 def _collect_items(packaged_dir: Path, cfg: UploadConfig) -> list[PrepareItem]:

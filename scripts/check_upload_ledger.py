@@ -101,11 +101,15 @@ def main(argv: list[str] | None = None) -> int:
 
     items = [(str(i[0]), str(i[1])) for i in raw_items]
 
-    deleted_hashes = frozenset(
-        str(row.get("clip_sha256", "") or "")
-        for row in read_jsonl(args.deleted)
-        if row.get("clip_sha256")
-    ) if args.deleted else frozenset()
+    deleted_hashes = (
+        frozenset(
+            str(row.get("clip_sha256", "") or "")
+            for row in read_jsonl(args.deleted)
+            if row.get("clip_sha256")
+        )
+        if args.deleted
+        else frozenset()
+    )
     # ⚠️ 删除账本记的是**成片** hash，幂等键用的是**原片** hash ——
     # 本期两者同源（烧帧前产物 = 原片拷贝），但语义不同，改名时保留原字段名。
 
@@ -130,9 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         for record in plan.blocked:
             print(f"  {record.style_code}  {record.message}")
     if plan.warned and not args.allow_reupload:
-        print(
-            "\n（要发这些条，请显式加 --allow-reupload —— 那是「用户明确选择重发」的开关）"
-        )
+        print("\n（要发这些条，请显式加 --allow-reupload —— 那是「用户明确选择重发」的开关）")
     return 1 if (plan.warned or plan.blocked) else 0
 
 

@@ -99,7 +99,9 @@ def _ffmpeg_binary() -> str:
     try:
         import imageio_ffmpeg
     except ImportError as exc:  # pragma: no cover - 依赖缺失属于环境错误
-        raise QualityError("imageio-ffmpeg 未安装，无法调用 ffmpeg；请用 `uv sync` 安装依赖") from exc
+        raise QualityError(
+            "imageio-ffmpeg 未安装，无法调用 ffmpeg；请用 `uv sync` 安装依赖"
+        ) from exc
     return str(imageio_ffmpeg.get_ffmpeg_exe())
 
 
@@ -237,8 +239,12 @@ def select_frames(
 
     scored = sorted(
         qualities,
-        key=lambda q: -(clarity_weight * (q.sharpness / sharp_max)
-                        + stability_weight * (1.0 - q.stability / stab_max)),
+        key=lambda q: (
+            -(
+                clarity_weight * (q.sharpness / sharp_max)
+                + stability_weight * (1.0 - q.stability / stab_max)
+            )
+        ),
     )
 
     picked: list[FrameQuality] = []

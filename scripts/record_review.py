@@ -92,8 +92,10 @@ def main(argv: list[str] | None = None) -> int:
             f"[correct] 款 {style_code} (hash {digest[:12]}…) 已有结论：{old_verdict}"
             f"（{existing.decided_at}）"
         )
-        print(f"          这是对上述结论的**更正** —— 新结论："
-              f"{'通过' if decision.approved else '驳回'}")
+        print(
+            f"          这是对上述结论的**更正** —— 新结论："
+            f"{'通过' if decision.approved else '驳回'}"
+        )
 
     is_first = log.append(decision)
     log.save(args.log)
