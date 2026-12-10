@@ -7,6 +7,7 @@
 ## 2026-12-10
 
 - **public 前清理第 2 轮：飞书 Base/表 ID 与真实 ID 全部脱敏**：`config.toml [steps.gallery]` + `core/config.py GalleryConfig` + `feishu.py DEFAULT_*` 三处硬编码真值改为**环境变量 `FEISHU_BASE_ID` / `FEISHU_TABLE_ID`**（优先级：环境变量 > 配置文件 > 报错，未配置时明确报错而非静默用空值）；CHANGELOG / ADR-019 / RES-007 / RES-009 / archive_session.py 的真实 `video_id` 与场次 ID 换成占位符；`standards/007` 模板的本机绝对路径改为 `<本仓库根目录>`；spec §2.3 同步。**结果：全库 `git grep` 已无真实 video_id / 场次 ID / Base·表 ID / 本机绝对路径**
+- **修 Dependabot 配置报错**（GitHub 报「Invalid workflow file: .github/workflows/dependabot.yml」）：**根因是文件放错位置** —— `dependabot.yml` 必须在 `.github/` 根目录，放在 `.github/workflows/` 下会被当 workflow 解析（于是报「缺 jobs 属性」这类看不懂的错）；已 `git mv` 到 `.github/dependabot.yml`。**第二个问题**：顶层 `name: Dependabot` 不被 Dependabot schema 允许（顶层只允许 `version`/`updates`/`registries`/`enable-beta-ecosystems`/`multi-ecosystem-groups`，`additionalProperties: false`）→ 已删。已用官方 JSON Schema（schemastore `dependabot-2.0.json`）离线校验通过。⚠️ **Dependabot 只读默认分支**（本仓库 = `main`），配置需经合并进 `main` 后才生效
 
 - **public 前清理：账本与取证素材不再入库**（用户 2026-12-10 定「仓库要 public」）：`.gitignore` 删掉 `!data/ledger/` 例外 + 新增 `docs/research/evidence/`；`git rm --cached` 移除 2 个账本 JSON + 19 个证据文件（**本地文件全部保留**）。⚠️ **ADR-020 决策 3 口径反转** —— 「ledger 入库是数据不备份红线的唯一例外」改为「`data/` 整体不入库」：**理由是账本含真实 TikTok `platform_video_id` / 款号 / 发布记录**，public 后会公开，**幂等与隐私的取舍上用户选隐私**；代价（换机幂等闸门丢失）已写进 ADR 代价表
 - **取证证据图改为「本地可见、仓库不公开」**：`006-v3-prompt.txt`（1601 字节封面提示词模板，有复用价值）**内联进 006.md 正文**保留，其余证据图在文档里改为文字说明（结论全保留，只是不再指向不存在的文件）
