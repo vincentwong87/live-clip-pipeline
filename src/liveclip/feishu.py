@@ -12,6 +12,9 @@
 **凭据不落盘、不进配置文件**（spec §4.1「复用当前浏览器 cookie」的精神）：
 凭据从环境变量读，读不到就报错，不写任何 ``.env``、不写 ``config.toml``。
 
+**Base / 表 ID 同理不进仓库** —— 仓库公开后不写真值，改由环境变量
+``FEISHU_BASE_ID`` / ``FEISHU_TABLE_ID`` 提供（真值优先级：环境变量 > 配置文件）。
+
 **数据外传边界**（spec §4.1）：本模块只读**本地**，不外传任何东西。
 真正会外传的是匹配环节（帧图 + 候选图发给 LLM）—— 那里的边界在
 :mod:`liveclip.match` 里强制执行。
@@ -28,6 +31,10 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "ENV_APP_ID",
+    "ENV_APP_SECRET",
+    "ENV_BASE_ID",
+    "ENV_TABLE_ID",
     "FeishuError",
     "Product",
     "download_image",
@@ -44,9 +51,13 @@ API_BASE = "https://open.feishu.cn/open-apis"
 ENV_APP_ID = "FEISHU_APP_ID"
 ENV_APP_SECRET = "FEISHU_APP_SECRET"
 
-#: 默认的 Base / 表（spec §6 已确认的事实）
-DEFAULT_BASE_ID = "Aet0bN2iQaes0BsbjX1cOzNMnT1"
-DEFAULT_TABLE_ID = "tblNJUtjqq1EhAPZ"
+#: Base / 表 ID 的环境变量名（仓库公开后不写真值，只留环境变量入口）
+ENV_BASE_ID = "FEISHU_BASE_ID"
+ENV_TABLE_ID = "FEISHU_TABLE_ID"
+
+#: 未配置时的占位符 —— **不是真实值**，填进去只会得到一个明确的报错
+DEFAULT_BASE_ID = ""
+DEFAULT_TABLE_ID = ""
 
 
 class FeishuError(RuntimeError):
@@ -102,6 +113,37 @@ class Product:
         )
 
 
+def _resolve_ids(base_id: str, table_id: str) -> tuple[str, str]:
+    """解析 Base / 表 ID。
+
+    **真值不进仓库**（spec §4.1「凭据不落盘、不进配置文件」的精神延伸）——
+    仓库公开后，Base / 表 ID 改由环境变量提供；``config.toml`` 里只留空占位符。
+
+    优先级：环境变量 > 调用方传入（``config.toml``）> 报错。
+
+    读不到就报错 —— 静默用空 ID 只会换来一个更难懂的 404。
+
+    :raises FeishuError: Base / 表 ID 未配置
+    """
+    resolved_base = os.environ.get(ENV_BASE_ID, "").strip() or base_id.strip()
+    resolved_table = os.environ.get(ENV_TABLE_ID, "").strip() or table_id.strip()
+    missing = [
+        name
+        for name, value in (
+            (ENV_BASE_ID, resolved_base),
+            (ENV_TABLE_ID, resolved_table),
+        )
+        if not value
+    ]
+    if missing:
+        raise FeishuError(
+            f"缺少飞书 Base / 表 ID：请设置环境变量 {' 与 '.join(missing)}，"
+            "或在 config.toml 的 [steps.gallery] 里填写。"
+            "仓库公开后不写真值（spec §4.1）"
+        )
+    return resolved_base, resolved_table
+
+
 def _credentials() -> tuple[str, str]:
     """读凭据。
 
@@ -152,6 +194,8 @@ def fetch_products(
     :raises FeishuError: 接口失败 / 凭据缺失
     """
     import httpx
+
+    base_id, table_id = _resolve_ids(base_id, table_id)
 
     owns_client = client is None
     if client is None:
@@ -230,6 +274,14 @@ def download_image(
     :raises FeishuError: 下载失败
     """
     import httpx
+
+    table_id = os.environ.get(ENV_TABLE_ID, "").strip() or table_id.strip()
+    if not table_id:
+        raise FeishuError(
+            f"缺少飞书表 ID：请设置环境变量 {ENV_TABLE_ID}，"
+            "或在 config.toml 的 [steps.gallery] 里填写。"
+            "仓库公开后不写真值（spec §4.1）"
+        )
 
     owns_client = client is None
     if client is None:

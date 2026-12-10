@@ -266,14 +266,14 @@ class LedgerConfig:
 class GalleryConfig:
     """序 4：款图库同步（飞书只读，ADR-007 决策 4）。
 
-    :param base_id: 飞书 Base ID
-    :param table_id: 飞书表 ID
+    :param base_id: 飞书 Base ID（留空则读环境变量 ``FEISHU_BASE_ID``）
+    :param table_id: 飞书表 ID（留空则读环境变量 ``FEISHU_TABLE_ID``）
     :param page_size: 每页条数
     :param download_images: 是否下载主图。False = 只拉清单不下图（省时间）
     """
 
-    base_id: str = "Aet0bN2iQaes0BsbjX1cOzNMnT1"
-    table_id: str = "tblNJUtjqq1EhAPZ"
+    base_id: str = ""
+    table_id: str = ""
     page_size: int = 100
     download_images: bool = True
 

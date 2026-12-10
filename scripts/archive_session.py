@@ -21,10 +21,10 @@
 用法::
 
     # 归档（挪进 data/archive/<id>/）
-    uv run python scripts/archive_session.py --session 7716544547778398996 --root data
+    uv run python scripts/archive_session.py --session <场次ID> --root data
 
     # 直接删（不可逆）
-    uv run python scripts/archive_session.py --session 7716544547778398996 --root data --purge
+    uv run python scripts/archive_session.py --session <场次ID> --root data --purge
 
 退出码（STD-002 §2，**全局统一**）：
 - 0 = 成功（含「无中间态可归档」）
@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="配置文件路径（默认 config.toml；归档暂不读配置，保留与其它 CLI 一致）",
     )
-    parser.add_argument("--session", required=True, help="场次 ID（如 7716544547778398996）")
+    parser.add_argument("--session", required=True, help="场次 ID（如 <场次ID>）")
     parser.add_argument(
         "--purge",
         action="store_true",
