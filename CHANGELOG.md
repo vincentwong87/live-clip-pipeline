@@ -6,6 +6,9 @@
 
 ## 2026-12-10
 
+- **public 前清理：账本与取证素材不再入库**（用户 2026-12-10 定「仓库要 public」）：`.gitignore` 删掉 `!data/ledger/` 例外 + 新增 `docs/research/evidence/`；`git rm --cached` 移除 2 个账本 JSON + 19 个证据文件（**本地文件全部保留**）。⚠️ **ADR-020 决策 3 口径反转** —— 「ledger 入库是数据不备份红线的唯一例外」改为「`data/` 整体不入库」：**理由是账本含真实 TikTok `platform_video_id` / 款号 / 发布记录**，public 后会公开，**幂等与隐私的取舍上用户选隐私**；代价（换机幂等闸门丢失）已写进 ADR 代价表
+- **取证证据图改为「本地可见、仓库不公开」**：`006-v3-prompt.txt`（1601 字节封面提示词模板，有复用价值）**内联进 006.md 正文**保留，其余证据图在文档里改为文字说明（结论全保留，只是不再指向不存在的文件）
+
 - **CI lint 三步全绿（mypy 37 错归零）**：05 统一 `ruff format` 全仓库（37 文件历史遗留格式，`ade1f6b`）+ 03 修 `scripts/` 24 个 mypy 错 + 04 清 `tests/test_package.py` 13 个。scripts 修复为**纯类型修正、零运行时行为变更** —— 裸 `dict` 补 `dict[str, Any]`、`json.loads` 加 `cast`、`# type: ignore` 失效注释删除、`run_preselect` 的 `_load_motion` 收窄为 `MotionSamples`；**两处非类型问题**：`run_chat_analysis` 用 `seen.add()` 返回值做去重判据（`func-returns-value`，语义侥幸正确但写法不成立）改为显式 `if t not in seen`、`run_package` 重复的 `if items is None` 死代码（`unreachable`，2026-12-08 引入）删除 —— **两处均非真 bug，行为不变**
 
 - **2.0 spec 重心调整为「本地能力层」**（[specs/002-live-clip-pipeline-v2/spec.md](specs/002-live-clip-pipeline-v2/spec.md)）：§1 写明**技术形态 = 工程化 + LLM 是必然选择**（喂模型前必须先做工程预处理，先做简单打分），三层顺序定为 **L1 本地理解 → L2 本地生成 → L3 效果闭环**（L3 依赖 L1/L2 的可控可复现，否则效果数据归因不了）；新增 §9「本地能力层」四项能力（A-1 本地预筛前置 / A-2 LLM 直吃视频做理解 / A-3 切入点选择 / A-4 本地生成层）；§3.1 In 表加**层标记**并重排；§9.5 记 M4 公开规格（1M 上下文、原生视频输入、国内 ¥5/M 输入）与**视频输入 token 口径待实测**

@@ -259,7 +259,7 @@ prompt 要求「不要添加任何画面里看不到的材质、工艺描述」�
 | `/tmp/kaipai_chat/verify_grid.jpg` | 时间戳验证 15 帧拼图 |
 | `/tmp/kaipai_chat/grid2.jpg` | 步骤 7 成片 6 帧拼图 |
 
-**这些是 `/tmp` 临时文件，会被系统清理。** 如需长期留证，应把 `verify_grid.jpg` / `grid2.jpg` 与两份成片移入 `docs/research/evidence/`（待用户决定）。
+**这些是 `/tmp` 临时文件，会被系统清理。** ✅ **已处置**（2026-12-10）：`verify_grid.jpg` / `grid2.jpg` 已移入 `docs/research/evidence/`（本地留存，**不入 git** —— 该目录含真人肖像，仓库 public 前已加进 `.gitignore`）；两份成片留在 `/tmp` 未移（可再生）。
 
 ---
 
@@ -304,7 +304,7 @@ agent 回复原文：
 
 **① 款数从 3 款误报为 2 款 —— 漏了款 1（黑色上衣）。**
 
-抽帧核对（`evidence/004-glossary-inject-miss-style1.jpg`，9 帧）：
+抽帧核对（9 帧）：
 
 | 时刻 | 画面 |
 |---|---|

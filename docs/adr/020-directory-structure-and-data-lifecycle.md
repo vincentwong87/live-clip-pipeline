@@ -31,14 +31,24 @@
 
 | 类别 | 目录 | 处置 |
 |---|---|---|
-| **持久** | `data/ledger/` | **入 git**（幂等闸门，红线例外，见决策 3） |
+| **持久** | `data/ledger/` | **不入 git**（本地保留，2026-12-10 用户定，见决策 3） |
 | **交付** | `data/clips/<id>/_packaged/`、`data/reports/` | 本地保留，不入 git |
 | **中间** | `data/raw/`、`data/segments/`、`data/clips/<id>/_dense` / `_pending` / `_cover`、`data/unmatched/` | 默认归档，可 `--purge` 删（见决策 4） |
 | **缓存** | `data/cache/` | 可再生，随时可删 |
 
-### 3. ledger 入库 —— 对「数据不备份」红线的**唯一例外**
+### 3. ledger **不入库**（2026-12-10 用户定，原为「入 git」）
 
-`.gitignore` 原「`data/` 整体不备份」改为 `data/*` + `!data/ledger/`：账本是幂等闸门，丢了它查重与审计就失去校准数据，代价远高于其体量（K 级 JSON）。其余 data 目录（含归档与缓存）维持不备份。
+**原决策**（2026-12-10 早）：`.gitignore` 用 `data/*` + `!data/ledger/`，账本是幂等闸门，丢了它查重与审计失去校准数据，代价高于体量（K 级 JSON）⇒ 作为「数据不备份」红线的**唯一例外**入库。
+
+**现决策**（用户 2026-12-10 定「public 前清理」）：**账本也入库的规则取消**，`data/` 整体不入 git（含 `data/ledger/`）。**理由**：账本含真实业务数据 —— 真实 TikTok `platform_video_id`、真实款号、真实发布记录 ⇒ 仓库 public 后这些会公开。**幂等闸门与隐私的取舍上，用户选隐私**。
+
+**代价与缓解**：
+
+| 代价 | 说明 | 缓解 |
+|---|---|---|
+| 幂等闸门随机器丢失 | 换机/重装后 `data/ledger/upload.json` 为空 ⇒ 已发过的款可能被当新稿重发 | 本地保留 + 归档（`scripts/archive_session.py` 保留 `data/ledger/`）；真要跨机用，走人工导出导入（**待定，2.0 再议**） |
+| 查重校准数据丢失 | `edited.json` 是「已剪过哪些款」的判据 | 同上；`deleted.jsonl` 同理 |
+| 文档口径需同步 | 本 ADR 与 README 的「唯一例外」表述同时失效 | 已同步（见本决策 + README「数据」表） |
 
 ### 4. 归档默认 move，不删；`--purge` 才删
 
@@ -60,7 +70,7 @@
 |---|---|---|
 | **core/ 分层引入一次全库 import 改动** | 9 个模块的 `from liveclip.X` → `from liveclip.core.X` | 一次性 grep 全改，测试回归兜底 |
 | **归档目录随时间膨胀** | `data/archive/` 只进不出 | `--purge` 是显式出口；真需要清时人工删整目录 |
-| **`.gitignore` 的 `data/*` 例外写法** | 若将来有其它 data 子目录要入库需再加例外 | 明示「红线例外只有 ledger」；新例外须再走 ADR |
+| **`.gitignore` 的 `data/*` 例外写法** | ~~若将来有其它 data 子目录要入库需再加例外~~ **已失效**（2026-12-10 起 `data/` 整体不例外，无任何 data 子目录入库） | 新增入库项须再走 ADR，并同时评估是否含真实业务数据 |
 
 ## 最可能错的地方
 

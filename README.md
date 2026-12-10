@@ -86,13 +86,13 @@ uv run python scripts/archive_session.py --session <场次ID>
 | `archive/` | 一次性诊断脚本留档（结论已进 docs/research/） |
 | `config.toml` | 全部阈值与策略配置（不进代码） |
 
-**数据（不入 git，唯一例外：`data/ledger/`）**
+**数据（全部不入 git）**
 
 `data/` 是唯一数据根，由 `Workspace` 派生（`src/liveclip/core/workspace.py`）。四类生命周期（ADR-020）：
 
 | 类别 | 路径 | 处置 |
 |---|---|---|
-| **持久** | `data/ledger/` | **入 git**（幂等闸门，红线例外） |
+| **持久** | `data/ledger/` | **本地保留，不入 git**（含真实 video_id / 款号 / 发布记录） |
 | **交付** | `data/clips/<replay_id>/_packaged/`、`data/reports/` | 本地保留 |
 | **中间** | `data/raw/<replay_id>.mp4`、`data/segments/`、`data/clips/<replay_id>/_dense`/`_pending`/`_cover`、`data/unmatched/` | 默认归档，`--purge` 删 |
 | **缓存** | `data/cache/` | 可再生，随时可删 |

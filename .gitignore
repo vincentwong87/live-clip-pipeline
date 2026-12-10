@@ -13,8 +13,6 @@ dist/
 
 # 本地数据（红线：代码备份，数据不备份）
 data/*
-# 例外：账本是幂等闸门，须入库（对「数据不备份」红线的例外，ADR-020 决策 1）
-!data/ledger/
 runs/
 *.mp4
 *.mov
@@ -48,3 +46,6 @@ skills-lock.json
 
 # 测试覆盖率文件
 .coverage
+
+# 取证素材截图（真人肖像/真实产品画面，不随仓库公开）
+docs/research/evidence/
