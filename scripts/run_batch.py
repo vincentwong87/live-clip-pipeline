@@ -10,6 +10,8 @@
       → run_step.py segment
       → run_step.py cut
       → run_step.py prescreen     ← A-1 本地预筛（兜底闸门，ADR-032）
+      → run_step.py asr           ← A-2a 本地 ASR 转写（ADR-033）
+      → run_step.py analyze       ← A-2b LLM 理解（ADR-034）
       → run_chat_analysis.py
       → merge_chat_analysis.py
       → resegment_by_styles.py
@@ -66,6 +68,8 @@ STEP_DOWNLOAD = "download"
 STEP_SEGMENT = "segment"
 STEP_CUT = "cut"
 STEP_PRESCREEN = "prescreen"
+STEP_ASR = "asr"
+STEP_ANALYZE = "analyze"
 STEP_CHAT_ANALYSIS = "chat_analysis"
 STEP_MERGE = "merge"
 STEP_RESEGMENT = "resegment"
@@ -343,6 +347,36 @@ def _build_steps(
             ],
             "",
             [segments / "plan.json", clips / "_pending"],
+        ),
+        (
+            STEP_ASR,
+            [
+                "scripts/run_step.py",
+                "asr",
+                "--root",
+                root,
+                "--config",
+                config,
+                "--session",
+                session,
+            ],
+            "",
+            [session_dir / "raw"],
+        ),
+        (
+            STEP_ANALYZE,
+            [
+                "scripts/run_step.py",
+                "analyze",
+                "--root",
+                root,
+                "--config",
+                config,
+                "--session",
+                session,
+            ],
+            "",
+            [segments / "transcript.json", segments / "prescreen.json"],
         ),
         (
             STEP_CHAT_ANALYSIS,

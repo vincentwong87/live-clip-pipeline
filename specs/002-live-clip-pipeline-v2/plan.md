@@ -98,6 +98,26 @@ CLI 薄壳（`scripts/*.py`）→ 步骤层（`src/liveclip/steps/`）→ 原语
 ⚠️ 换口径数字会变（每文件前重置 seed ⇒ 28），但**那不是更准**
 （多命中的是 `绞罗`/`香云` 这类子串）。详见 [RES-012](../../docs/research/012-asr-nondeterminism-and-hotword.md)。
 
+### 3.3.2 A-2b LLM 理解落盘契约
+
+**产出**：`data/sessions/<id>/segments/analysis_llm.json`（逐段一个对象）。
+
+> ⚠️ 文件名带 `_llm` 后缀：1.0 的 `merge_chat_analysis.py` 已占用 `segments/analysis.json`
+> （resegment 消费后者），同名会被覆盖 ⇒ A-2b 另起名，两条通道互不干扰。
+
+**调用粒度 = 逐段调 LLM（每个粗切段一次），不整场调**。输入 = 段转写（`text_corrected`）+ A-1 帧信号字段（`signals`，确定性字段 LLM 只消费不重算）。**款号不进 LLM**（走 match，ADR-007）。
+
+| 字段 | 含义 |
+|---|---|
+| `verdict` / `verdict_reason` | `keep`/`drop` + 一句话理由 |
+| `speech_good` | 讲得好（口播主线） |
+| `visual_trigger` | 展示得好（视觉触发，口播稀疏但画面动时独立兜住） |
+| `sub_segments[]` | 段内续切 `start/end/label` |
+| `style_boundaries[]` | 段内「疑似换款」时间点（**只标不确认**） |
+| `dense_ranges[]` | 卖点密集区间（精层），`start/end/selling_points[]` |
+
+> 完整论证（逐段 vs 整场、两维度只作触发不作评分、代价/最可能错的地方）：[ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md)。
+
 ### 3.4 语义调整（1.0 已有，2.0 改语义，非替换）
 
 | 模块 | 1.0 | 2.0 |
@@ -208,7 +228,7 @@ data/archive/<id>/                     # 归档
 
 > A-1 信号集与分级判定框架（四信号 + 硬淘汰/软标记/保留 + 软删除淘汰清单）：[ADR-024](../../docs/adr/024-local-prescreen-signals.md)。
 > A-1 定位 = 粗切段兜底闸门（淘汰率 0% 是健康态，非失效；筛段内废画面归 A-2 续切后；否「收紧阈值」，接进 run_batch.py）：[ADR-032](../../docs/adr/032-prescreen-role-and-granularity.md)。
-> A-2 合并语义（口播主线 + 帧信号约束，拆「讲得好/展示得好」两维度，帧信号字段化进 LLM）：[ADR-025](../../docs/adr/025-merge-semantics-speech-vs-frame.md)。接入方式 funasr 路线（supersede ADR-011 决策 4）：[ADR-033](../../docs/adr/033-asr-integration-method.md)。
+> A-2 合并语义（口播主线 + 帧信号约束，拆「讲得好/展示得好」两维度，帧信号字段化进 LLM）：[ADR-025](../../docs/adr/025-merge-semantics-speech-vs-frame.md)。接入方式 funasr 路线（supersede ADR-011 决策 4）：[ADR-033](../../docs/adr/033-asr-integration-method.md)。A-2b 调用粒度（逐段调）+ 输出契约（analysis_llm.json）：[ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md)。
 > A-3 切入点选择（句边界选点原语 + 硬约束/钩子性分层 + 多候选排序，与阶段 3 切割点同族复用）：[ADR-026](../../docs/adr/026-entry-point-selection.md)。
 
 **预选 = score 函数**：A-1/A-2 的打分即 score，随时可替换，不固化。
