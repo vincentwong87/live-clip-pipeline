@@ -27,7 +27,12 @@ import time
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
+from liveclip.core.retry import RetryPolicy, run_with_retry
 from liveclip.core.workspace import Workspace
+
+
+class _CallFailed(Exception):
+    """一次调用失败（超时等）—— 交给重试层处理。"""
 
 
 class SegmentResult(TypedDict):
@@ -184,6 +189,27 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         help="并发路数。1 = 串行（默认，向后兼容）；>1 = 并发跑多段",
     )
+    parser.add_argument(
+        "--retry-attempts",
+        default=1,
+        type=int,
+        help=(
+            "单段失败的最大尝试次数（含首次）。**1 = 不重试**（1.0 语义：丢弃继续）；"
+            ">1 = 指数退避重试（ADR-019 决策 1 的 2.0 档）"
+        ),
+    )
+    parser.add_argument(
+        "--retry-base-delay",
+        default=2.0,
+        type=float,
+        help="退避基数（秒）—— 第 n 次重试前等 base * 2^(n-1)",
+    )
+    parser.add_argument(
+        "--retry-check-history",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="重试前查 kaipai history 防重复建会话（默认开；--no-retry-check-history 关）",
+    )
     args = parser.parse_args(argv)
 
     if args.concurrency < 1:
@@ -221,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"\n待跑 {len(todo)} 段 ｜ 并发 {args.concurrency} 路")
 
-    results = _run_all(todo, seg_dir=seg_dir, args=args)
+    results = _run_all(todo, seg_dir=seg_dir, clips_dir=ws.clips, args=args)
 
     total = len(results)
     failures = [r for r in results if not r["ok"]]
@@ -248,6 +274,7 @@ def _run_all(
     todo: list[tuple[int, dict[str, Any]]],
     *,
     seg_dir: Path,
+    clips_dir: Path,
     args: argparse.Namespace,
 ) -> list[SegmentResult]:
     """跑所有待跑段。并发 >1 时用线程池；汇总从 future 结果收集。
@@ -255,14 +282,19 @@ def _run_all(
     ⚠️ **汇总不共享可变变量** —— 线程竞争会丢计数。
     """
     if args.concurrency <= 1:
-        return [_process_segment(index, seg, seg_dir=seg_dir, args=args) for index, seg in todo]
+        return [
+            _process_segment(index, seg, seg_dir=seg_dir, clips_dir=clips_dir, args=args)
+            for index, seg in todo
+        ]
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     results: list[SegmentResult] = []
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         futures = {
-            pool.submit(_process_segment, index, seg, seg_dir=seg_dir, args=args): index
+            pool.submit(
+                _process_segment, index, seg, seg_dir=seg_dir, clips_dir=clips_dir, args=args
+            ): index
             for index, seg in todo
         }
         for future in as_completed(futures):
@@ -288,6 +320,7 @@ def _process_segment(
     seg: dict[str, Any],
     *,
     seg_dir: Path,
+    clips_dir: Path,
     args: argparse.Namespace,
 ) -> SegmentResult:
     """跑一个段，落盘 ``analysis_segNN.json``。
@@ -301,7 +334,7 @@ def _process_segment(
     start = float(seg["start"])
     end = float(seg["end"])
     duration = float(seg["duration"])
-    clip = _find_clip(Path(args.root) / "clips" / args.session, index, start, end)
+    clip = _find_clip(clips_dir, index, start, end)
     if clip is None:
         print(f"❌ 段{index:02d} 找不到 clip（{start:.0f}-{end:.0f}）", file=sys.stderr)
         return {
@@ -316,44 +349,95 @@ def _process_segment(
 
     print(f"▶  段{index:02d} [{start:.0f}-{end:.0f}] {duration:.0f}s  clip={clip.name}")
     began = time.monotonic()
-    try:
-        proc = subprocess.run(
-            [
-                "kaipai",
-                "chat",
-                "--video-file",
-                str(clip),
-                "-p",
-                prompt,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=args.timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        elapsed = time.monotonic() - began
+
+    # ── 调用 + 重试（ADR-019 决策 1）──────────────────────────────────
+    # **重试机制是通道无关的**（core.retry）—— 通道换本地 ASR + 本地 LLM
+    # 时这层不用重写（ADR-019 决策 2）。
+    # ⚠️ **默认 max_attempts=1 = 1.0 语义（丢弃继续）** —— 2.0 才开重试。
+    policy = RetryPolicy(
+        max_attempts=max(1, args.retry_attempts),
+        base_delay=args.retry_base_delay,
+        check_history=args.retry_check_history,
+    )
+    # 会话指纹 = prompt 前 60 字 —— history 的 title 里带 prompt 开头
+    fingerprint = prompt[:60]
+
+    def _attempt(_n: int) -> subprocess.CompletedProcess[str]:
+        try:
+            proc = subprocess.run(
+                [
+                    "kaipai",
+                    "chat",
+                    "--video-file",
+                    str(clip),
+                    "-p",
+                    prompt,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=args.timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise _CallFailed(f"超时（>{args.timeout:.0f}s）") from exc
+        if proc.returncode != 0:
+            # **退出码非 0 也算失败** ⇒ 抛出去让重试层处理
+            raise _CallFailed(f"退出码 {proc.returncode}：{proc.stderr[-300:]}")
+        return proc
+
+    def _on_retry(attempt: int, wait: float, error: str) -> None:
         print(
-            f"   ⏱ 段{index:02d} 超时（{elapsed:.1f}s > {args.timeout:.0f}s），废弃继续",
+            f"   ↻ 段{index:02d} 第 {attempt} 次尝试失败（{error}），{wait:.0f}s 后重试",
             file=sys.stderr,
         )
-        return {
-            "index": index,
-            "ok": False,
-            "reason": f"段{index:02d} 超时（>{args.timeout:.0f}s）",
-            "elapsed": elapsed,
-        }
+
+    result = run_with_retry(
+        _attempt, policy, fingerprint=fingerprint, on_retry=_on_retry
+    )
     elapsed = time.monotonic() - began
 
-    if proc.returncode != 0:
-        print(f"   ❌ 退出码 {proc.returncode}（{elapsed:.1f}s）", file=sys.stderr)
-        print(f"   stderr: {proc.stderr[-600:]}", file=sys.stderr)
-        print("   ⚠️ 可能已创建会话 —— 先 `kaipai history` 查，不要直接重发", file=sys.stderr)
+    if not result.outcome.ok:
+        error = result.outcome.error
+        if "超时" in error:
+            print(
+                f"   ⏱ 段{index:02d} 超时（尝试 {result.outcome.attempts} 次），废弃继续",
+                file=sys.stderr,
+            )
+            reason = f"段{index:02d} 超时（>{args.timeout:.0f}s，尝试 {result.outcome.attempts} 次）"
+        elif "退出码" in error:
+            print(
+                f"   ❌ 退出码错误（尝试 {result.outcome.attempts} 次）：{error}",
+                file=sys.stderr,
+            )
+            reason = f"段{index:02d} {error}"
+        else:
+            print(
+                f"   ❌ 失败（尝试 {result.outcome.attempts} 次）：{error}",
+                file=sys.stderr,
+            )
+            reason = f"段{index:02d} {error}"
+        if result.outcome.reused_session:
+            print(
+                f"   ⚠️ history 里已有匹配会话（{len(result.history)} 个）—— "
+                "远端可能已建会话，不要直接重发",
+                file=sys.stderr,
+            )
+        else:
+            print("   ⚠️ 可能已创建会话 —— 先 `kaipai history` 查，不要直接重发", file=sys.stderr)
         # **不中断整批** —— 单段失败不该让后面的段也跑不成
         return {
             "index": index,
             "ok": False,
-            "reason": f"段{index:02d} 退出码 {proc.returncode}",
+            "reason": reason,
+            "elapsed": elapsed,
+        }
+
+    proc = result.outcome.value
+    if proc is None:
+        return {
+            "index": index,
+            "ok": False,
+            "reason": f"段{index:02d} 重试后仍无结果",
             "elapsed": elapsed,
         }
 
