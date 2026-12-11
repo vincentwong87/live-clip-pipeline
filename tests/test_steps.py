@@ -33,7 +33,7 @@ from liveclip.steps import STEPS, cut, segment
 
 
 def _make_workspace(tmp_path: Path, video: Path, replay_id: str = "r1") -> Workspace:
-    ws = Workspace(root=tmp_path)
+    ws = Workspace(root=tmp_path, session_id=replay_id)
     ws.raw.mkdir(parents=True, exist_ok=True)
     (ws.raw / f"{replay_id}.mp4").write_bytes(video.read_bytes())
     return ws
@@ -64,7 +64,7 @@ def test_segment_step_produces_plan(make_video: MakeVideo, tmp_path: Path) -> No
 
     assert isinstance(outcome, StepOutcome)
     assert outcome.exit_code == 0
-    plan_path = ws.segments / "r1" / "plan.json"
+    plan_path = ws.segments / "plan.json"
     assert plan_path.exists()
 
     payload = json.loads(plan_path.read_text(encoding="utf-8"))
@@ -98,7 +98,7 @@ def test_segment_step_hard_fails_when_no_gap_found(make_video: MakeVideo, tmp_pa
 
 def test_segment_step_hard_fails_when_replay_missing(tmp_path: Path) -> None:
     """缺少回放 → 硬失败并提示先跑 download。"""
-    ws = Workspace(root=tmp_path)
+    ws = Workspace(root=tmp_path, session_id="r1")
     report = ReportWriter(run_id="t", stage="segment")
     with pytest.raises(HardFailure, match="请先跑 download"):
         segment.run(ws, SegmentConfig(), report)
@@ -123,7 +123,7 @@ def test_cut_step_places_clips_by_style_code(make_video: MakeVideo, tmp_path: Pa
         "warnings": [],
         "l1_metrics": {},
     }
-    plan_path = ws.segments / "r1" / "plan.json"
+    plan_path = ws.segments / "plan.json"
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
 
@@ -132,14 +132,14 @@ def test_cut_step_places_clips_by_style_code(make_video: MakeVideo, tmp_path: Pa
 
     assert outcome.exit_code == 0
     # 已确认款
-    assert (ws.clips / "r1" / "A001").is_dir()
-    assert list((ws.clips / "r1" / "A001").glob("*.mp4"))
+    assert (ws.clips / "A001").is_dir()
+    assert list((ws.clips / "A001").glob("*.mp4"))
     # 待确认
-    assert (ws.clips / "r1" / "_pending" / "2-4").is_dir()
-    assert list((ws.clips / "r1" / "_pending" / "2-4").glob("*.mp4"))
+    assert (ws.clips / "_pending" / "2-4").is_dir()
+    assert list((ws.clips / "_pending" / "2-4").glob("*.mp4"))
     # 缺口
-    assert (ws.unmatched / "r1" / "4-6").is_dir()
-    assert list((ws.unmatched / "r1" / "4-6").glob("*.mp4"))
+    assert (ws.unmatched / "4-6").is_dir()
+    assert list((ws.unmatched / "4-6").glob("*.mp4"))
 
 
 def test_cut_step_hard_fails_when_plan_missing(make_video: MakeVideo, tmp_path: Path) -> None:
