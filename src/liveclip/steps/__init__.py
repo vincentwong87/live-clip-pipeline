@@ -8,6 +8,7 @@ STEPS: dict[str, StepFn] = {
     "scan": scan.run,
     "segment": segment.run,
     "cut": cut.run,
+    "prescreen": prescreen.run,
 }
 ```
 
@@ -39,6 +40,7 @@ from liveclip.core.config import (
     GalleryConfig,
     LedgerConfig,
     MatchConfig,
+    PrescreenConfig,
     SegmentConfig,
 )
 from liveclip.core.outcome import StepOutcome
@@ -87,6 +89,12 @@ def _ledger_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome
     return ledger.run(ws, cfg, report)  # type: ignore[arg-type]
 
 
+def _prescreen_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import prescreen
+
+    return prescreen.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
 #: 步骤注册表 —— 唯一注册点
 STEPS: dict[str, StepFn] = {
     "download": _download_run,
@@ -95,6 +103,7 @@ STEPS: dict[str, StepFn] = {
     "gallery": _gallery_run,
     "match": _match_run,
     "ledger": _ledger_run,
+    "prescreen": _prescreen_run,
 }
 
 
@@ -110,6 +119,7 @@ def step_config_class(step_name: str) -> type[object]:
         "gallery": GalleryConfig,
         "match": MatchConfig,
         "ledger": LedgerConfig,
+        "prescreen": PrescreenConfig,
     }
     if step_name not in mapping:
         raise KeyError(f"未知步骤：{step_name}（已注册：{', '.join(sorted(STEPS))}）")

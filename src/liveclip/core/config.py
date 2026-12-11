@@ -31,6 +31,7 @@ __all__ = [
     "LedgerConfig",
     "MatchConfig",
     "PackageConfig",
+    "PrescreenConfig",
     "PreselectConfig",
     "ScanConfig",
     "SegmentConfig",
@@ -117,6 +118,52 @@ class SegmentConfig:
     min_style_seconds: float = 300.0
     max_style_seconds: float = 1200.0
     gap_composite: GapCompositeConfig = field(default_factory=GapCompositeConfig)
+
+
+@dataclass(frozen=True, slots=True)
+class PrescreenConfig:
+    """A-1 本地预筛的判定阈值（ADR-024）。
+
+    **这些值是业务判据**（STD-002：改这个值等于改产品定义），但 ADR-024
+    明确「阈值不落 ADR，03 实测调参」⇒ 全部落 ``config.toml`` 的
+    ``[steps.prescreen]`` 段，**改值不改代码**。
+
+    默认值按「**宁漏勿杀**」取保守值（ADR-024 代价表：误杀丢的是款，
+    漏杀只多花一点 A-2 调用钱）。实测依据见
+    ``docs/research/010-prescreen-signal-distribution.md``。
+
+    :param enabled: **特性开关**（Q-3：每个新能力可独立开关）。
+        关掉时步骤直接跳过，不改动任何文件。
+    :param dark_threshold: 暗帧判定的平均亮度上限（``YAVG < 此值`` 算暗帧）
+    :param flat_threshold: 纯色帧判定的对比度上限（``YMAX-YMIN < 此值`` 算纯色）
+    :param dead_min_run_seconds: 连续低信息画面的**最短**时长（秒）。
+        短于此的孤立黑闪不算「低信息画面」。
+    :param reject_low_info_ratio: 硬淘汰的低信息占比阈值
+    :param flag_low_info_ratio: 软标记的低信息占比阈值
+    :param reject_static_ratio: 硬淘汰的静止占比阈值
+    :param flag_static_ratio: 软标记的静止占比阈值
+    :param reject_min_seconds: 硬淘汰的段时长下界（秒）
+    :param flag_min_seconds: 软标记的段时长下界（秒）
+    :param flag_style_overlap: 款边界重叠是否软标记
+    :param sample_fps: 信号采样帧率（运动量与低信息共用）
+    :param static_threshold: 静止判定的运动量阈值（与 gap 的同值）
+    :param static_min_run_seconds: 静止判定要求的**连续**时长
+    """
+
+    enabled: bool = True
+    dark_threshold: float = 30.0
+    flat_threshold: float = 15.0
+    dead_min_run_seconds: float = 3.0
+    reject_low_info_ratio: float = 0.90
+    flag_low_info_ratio: float = 0.50
+    reject_static_ratio: float = 0.90
+    flag_static_ratio: float = 0.50
+    reject_min_seconds: float = 15.0
+    flag_min_seconds: float = 60.0
+    flag_style_overlap: bool = True
+    sample_fps: float = 1.0
+    static_threshold: float = 2.0
+    static_min_run_seconds: float = 5.0
 
 
 @dataclass(frozen=True, slots=True)
