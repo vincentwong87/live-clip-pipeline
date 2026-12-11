@@ -608,7 +608,7 @@
 
 **用户 2026-12-10 定**：「2.0 需要考虑 ASR，这是提升效率、降低成本的有效途径，是否云端还是本地得简单测试下」。
 
-**✅ 已测（2026-12-11，03 实测，[ADR-031](../../docs/adr/031-asr-selection-sensevoice.md)）**：本地 3 候选 × 4 真实样本对比，结论 = **FunASR SenseVoice-Small**（本地）。whisper 因专名准确率校正前 0（「香云纱→香蕴纱」「四经绞罗→四星角落」）出局；Paraformer 因不带标点/VAD 落选。方向仍守 ADR-019 决策 2（本地 ASR + 本地 LLM），**方案已锁定为 SenseVoice**。
+**✅ 已测（2026-12-11，03 实测，[ADR-031](../../docs/adr/031-asr-selection-sensevoice.md)）**：本地 3 候选 × 4 真实样本对比，结论 = **FunASR SenseVoice-Small**（本地）。whisper 因专名准确率校正前 0（「香云纱→香蕴纱」「四经绞罗→四星角落」）出局；Paraformer 因不带标点/VAD 落选。方向仍守 ADR-019 决策 2（本地 ASR + 云端 LLM MiniMax），**方案已锁定为 SenseVoice**。
 
 **实测结论要点**：
 

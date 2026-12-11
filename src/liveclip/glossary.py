@@ -1,0 +1,300 @@
+"""术语表加载与**词表层机械校正**（STD-005）。
+
+**边界（ADR-027 两层分流）**：本模块只做**词表层**的机械替换 ——
+「表里列了这个错词 → 换成正词」，**不做语义判断、不判「该不该替换」**。
+语义层（LLM 判断上下文是否真的是那个术语）是 A-2b 的活，不在这里。
+
+**权威源**：[STD-005](../../docs/standards/005-fabric-glossary.md) §2「常见 ASR 错词」列。
+本模块内置一份镜像表作为**兜底**（脱离仓库运行时也能用），但**仓库内运行时
+一律以 STD-005 文档为准** —— 文档改了、内置表没改是可能的，文档是权威。
+
+**为什么需要**：ADR-031 实测 —— FunASR SenseVoice 与 Paraformer 的错词
+（`送锦`/`花螺`/`丝巾角落`）与开拍 chat 实测的错词**一字不差** ⇒ 这是
+**音频内在的可听性问题**，换模型救不了，只能靠词表层后处理校正。
+实测机械校正一轮后正词命中 9 → **25**、残留错词 **0**（`.workbuddy/memory/measurement-q40-q41-结果.md` §1.5）。
+
+⚠️ **校正只做词表层**：表里没有的错词（如 whisper 侧的 `四星角落`/`香蕴纱`）
+**不会被纠正** —— 标注器也识别不到它们，「残留 0」不等于「全对」。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+__all__ = [
+    "Glossary",
+    "GlossaryHit",
+    "annotate",
+    "correct_text",
+    "default_glossary",
+    "load_glossary",
+    "normalize_text",
+]
+
+#: STD-005 文档路径（相对仓库根）
+GLOSSARY_DOC = Path("docs/standards/005-fabric-glossary.md")
+
+#: 内置镜像表（**兜底 + 已实测基线**）。
+#:
+#: 这份表与 ADR-031 的 Q41 实测脚本（``.workbuddy/measure/measure_q41_local_asr.py``）
+#: 用的表**逐条一致** —— 那次实测产出了「校正后正词 25 / 残留 0」的基线数据，
+#: 改这张表就等于改基线，必须同时重测。
+#:
+#: 格式 = 正词 → 变体集合（含正词自身）。
+_BUILTIN: dict[str, tuple[str, ...]] = {
+    # ── 罗类（STD-005 §2.1）──────────────────────────────────────────
+    "四经绞罗": (
+        "四经绞罗",
+        "似锦角罗",
+        "四阴角罗",
+        "丝巾角落",
+        "市井角楼",
+        "市井角罗",
+        "四经角罗",
+    ),
+    "绞罗": ("绞罗", "角罗", "绞螺", "胶罗"),
+    "花罗": ("花罗", "花螺", "华罗"),
+    "蜀罗": ("蜀罗", "蜀螺"),
+    # ── 缎 / 绉 / 锦类（§2.2）─────────────────────────────────────────
+    "重缎": ("重缎", "重锻"),
+    "重磅": ("重磅", "重邦", "重棒"),
+    "老缎": ("老缎", "老锻", "老盾"),
+    "顺纡绉": ("顺纡绉", "顺纡皱"),
+    "冠乐绉": ("冠乐绉",),
+    "浮光锦": ("浮光锦", "浮光金"),
+    "蜀锦": ("蜀锦", "蜀金"),
+    "宋锦": ("宋锦", "宋金", "送锦"),
+    "壮锦": ("壮锦", "壮金"),
+    "唐锦": ("唐锦", "唐金"),
+    "天华锦": ("天华锦", "天花锦"),
+    "提花": ("提花", "提华"),
+    # ── 香云纱体系（§2.3）───────────────────────────────────────────
+    "香云纱": ("香云纱", "香云沙", "香芸纱", "湘云纱"),
+    "红云纱": ("红云纱", "红云沙", "红芸纱"),
+    "油丝": ("油丝", "油思", "油司"),
+    "薯莨": ("薯莨", "薯良", "署莨", "薯朗"),
+    "龟纹": ("龟纹", "缎龟", "归纹", "龟文"),
+    "过乌": ("过乌", "过泥", "过污"),
+    # ── 通用 ────────────────────────────────────────────────────────
+    "扎染": ("扎染",),
+    "缎": ("缎", "锻"),
+    "姆米": ("姆米", "母米"),
+    "真丝": ("真丝", "真细"),
+    "香云": ("香云",),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Glossary:
+    """一份术语映射表（正词 → 变体集合）。
+
+    :param terms: 正词 → 变体元组。**变体含正词自身**。
+    """
+
+    terms: dict[str, tuple[str, ...]]
+
+    def canonical_words(self) -> tuple[str, ...]:
+        """全部正词。"""
+        return tuple(sorted(self.terms))
+
+    def wrong_to_right(self) -> tuple[tuple[str, str], ...]:
+        """(错词 → 正词) 对，**长词优先**（避免「绞罗」抢在「四经绞罗」前面）。"""
+        pairs: list[tuple[str, str]] = []
+        for canonical, variants in self.terms.items():
+            for variant in variants:
+                if variant != canonical:
+                    pairs.append((variant, canonical))
+        pairs.sort(key=lambda p: len(p[0]), reverse=True)
+        return tuple(pairs)
+
+
+@dataclass(frozen=True, slots=True)
+class GlossaryHit:
+    """一次术语命中（**只标不判**）。"""
+
+    canonical: str
+    matched: str
+    pos: int
+    is_canonical: bool
+
+
+def normalize_text(text: str) -> str:
+    """去掉字符间空白。
+
+    ⚠️ **必做**：Paraformer 带时间戳时输出字间空格（「等 我 一 下 哦」），
+    不归一则所有子串匹配失效（测量踩坑 §1.6）。SenseVoice 也统一归一防意外。
+    """
+    return re.sub(r"\s+", "", text)
+
+
+def load_glossary(doc_path: Path | None = None) -> Glossary:
+    """加载术语表 —— **内置基线表 ∪ STD-005 文档解析表**。
+
+    **为什么要合而不是只读文档**：内置基线表是 ADR-031 Q41 实测用的那份
+    （实测产出「校正后正词 25 / 残留 0」的基线数据），它比 STD-005 文档
+    多收了 5 个词条（`真丝`/`缎`/`姆米`/`香云`/`扎染`）—— 只读文档的话
+    正词命中会掉到 21，**基线数据就复现不出来**。
+
+    **合并规则**：并集，**冲突时以内置基线表为准**（它是被实测验证过的那份）。
+
+    :param doc_path: STD-005 路径。``None`` = 用默认相对路径。
+    :return: 术语表。文档不存在时返回内置基线表（不抛异常 ——
+        脱离仓库运行时不至于整个步骤挂掉）。
+    """
+    base = dict(_BUILTIN)
+    parsed = _parse_doc(doc_path or GLOSSARY_DOC)
+    for canonical, variants in parsed.items():
+        existing = base.get(canonical)
+        if existing is None:
+            base[canonical] = variants
+        else:
+            # 内置基线优先，只补文档里有而基线没有的变体
+            base[canonical] = tuple(sorted(set(existing) | set(variants)))
+    return Glossary(terms=base)
+
+
+def default_glossary() -> Glossary:
+    """内置镜像表（**兜底**）。"""
+    return Glossary(terms=dict(_BUILTIN))
+
+
+def _parse_doc(path: Path) -> dict[str, tuple[str, ...]]:
+    """从 STD-005 文档解析「常见 ASR 错词」列。
+
+    **只认第 3 列表头含「错词」两字的表** —— STD-005 里还有
+    「英文写法」「红线」等三列表，它们不是错词表，混进来会把英文单词
+    当成错词（如 `Viscose` → `人丝`）。
+
+    变体提取：只取**反引号或加粗包裹**的 token（`` `重锻` `` / ``**重锻**``），
+    忽略同一格里跟在后面的说明文字（如「（知识库 §6.10 明写「大概率笔误」）」）。
+
+    ⚠️ 解析不到任何行时返回空 dict（调用方回退内置表）。
+    """
+    if not path.exists():
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+
+    terms: dict[str, set[str]] = {}
+    in_error_column = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            # 非表格行 ⇒ 退出「错词列」上下文
+            in_error_column = False
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if len(cells) < 3:
+            in_error_column = False
+            continue
+        # 分隔行
+        if all(c and set(c) <= {"-", ":", " "} for c in cells):
+            continue
+        header = _strip_markup(cells[2])
+        if "错词" in header:
+            in_error_column = True
+            continue
+        if not in_error_column:
+            continue
+
+        canonical = _clean_canonical(cells[0])
+        if not canonical:
+            continue
+        variants: set[str] = {canonical}
+        variants.update(_extract_variants(cells[2]))
+        terms.setdefault(canonical, set()).update(variants)
+
+    return {k: tuple(sorted(v)) for k, v in terms.items()}
+
+
+def _strip_markup(cell: str) -> str:
+    """去掉 markdown 强调符与反引号。"""
+    return cell.replace("`", "").replace("*", "").strip()
+
+
+def _extract_variants(cell: str) -> set[str]:
+    """从「常见 ASR 错词」格里提取变体 token。
+
+    **只取被反引号或加粗包裹的 token** —— 裸词可能是说明文字
+    （如 `—`（无错词）、或夹在括号里的中文说明）。
+
+    ⚠️ **先剥加粗再剥反引号**：``**`重锻`**`` 这种嵌套会同时命中两条正则，
+    剥完加粗后残留的反引号会让 token 变成 `` `重锻` ``（带反引号 ⇒ 匹配不上）。
+    """
+    tokens: set[str] = set()
+    # 加粗形态优先（含嵌套反引号）
+    for match in re.findall(r"\*\*([^*]+)\*\*", cell):
+        token = _strip_markup(match)
+        if token and not token.startswith("—") and len(token) <= 12:
+            tokens.add(token)
+    # 反引号形态
+    for match in re.findall(r"`([^`]+)`", cell):
+        token = match.strip()
+        if token and not token.startswith("—"):
+            tokens.add(token)
+    return tokens
+
+
+def _clean_canonical(cell: str) -> str:
+    """清洗「正词」单元格。
+
+    STD-005 的正词列有三种写法：
+    - ``**四经绞罗**`` → 四经绞罗
+    - ``**绞罗**（普通）`` → 绞罗（去掉括注）
+    - ``**龟纹 / 缎龟**`` → 取首个（龟纹）
+
+    :return: 正词；无有效正词时返回空串。
+    """
+    raw = cell.strip()
+    # 去掉括注（如「（普通）」「（含蛋白）」）
+    raw = re.sub(r"（[^）]*）", "", raw)
+    raw = _strip_markup(raw)
+    if not raw:
+        return ""
+    # 多正词（`/` 分隔）⇒ 取第一个作为代表
+    return raw.split("/")[0].strip()
+
+
+def correct_text(text: str, glossary: Glossary | None = None) -> str:
+    """**词表层机械校正** —— 错词 → 正词。
+
+    **不做「该不该替换」的判断** —— 表里没有的一律不换。
+    先归一（去空白）再替换，替换后仍是归一形态。
+    """
+    table = glossary or default_glossary()
+    out = normalize_text(text)
+    for wrong, right in table.wrong_to_right():
+        out = out.replace(wrong, right)
+    return out
+
+
+def annotate(text: str, glossary: Glossary | None = None) -> list[GlossaryHit]:
+    """机械标注：找出所有命中「正词 / 疑似 ASR 错词」的位置。**不判对错**。
+
+    供测试与人工复核用（数「正词命中数」）。
+    """
+    table = glossary or default_glossary()
+    normalized = normalize_text(text)
+    hits: list[GlossaryHit] = []
+    for canonical, variants in table.terms.items():
+        for variant in variants:
+            start = 0
+            while True:
+                pos = normalized.find(variant, start)
+                if pos < 0:
+                    break
+                hits.append(
+                    GlossaryHit(
+                        canonical=canonical,
+                        matched=variant,
+                        pos=pos,
+                        is_canonical=variant == canonical,
+                    )
+                )
+                start = pos + len(variant)
+    hits.sort(key=lambda h: h.pos)
+    return hits

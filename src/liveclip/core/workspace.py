@@ -68,6 +68,11 @@ class Workspace:
         """缺口目录 —— 空档期与匹配不上的片段。"""
         return self.session_dir / "unmatched"
 
+    @property
+    def audio(self) -> Path:
+        """中间音频目录（A-2a 抽出的 16k 单声道 wav）。"""
+        return self.session_dir / "audio"
+
     # ── 全局部分（不内聚 —— 跨场共享）────────────────────────────────────
     @property
     def ledger(self) -> Path:

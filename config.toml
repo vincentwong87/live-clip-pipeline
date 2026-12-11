@@ -96,6 +96,30 @@ static_threshold = 2.0
 # 静止判定要求的**连续**时长（ADR-011：单帧不可分，连续段才零漏检）
 static_min_run_seconds = 5.0
 
+[steps.asr]
+# A-2a 本地 ASR 转写（ADR-031 模型选型 / ADR-033 接入方式）。
+# **纯本地推理，零云端调用、零付费**。整场一次转写 → 句级时间戳 → 落盘一次、四处只读。
+
+# ── 特性开关（Q-3：每个新能力可独立开关）──────────────────────────
+enabled = true
+
+# FunASR 模型 ID（ADR-031 决策 1：SenseVoice-Small）
+model_id = "iic/SenseVoiceSmall"
+# 抽取音频的采样率。**SenseVoice 要求 16k**，不要改
+sample_rate = 16000
+# 逆文本正则化（数字归一，如「一百二」→「120」）
+use_itn = true
+# FunASR 内部批处理窗口（秒）
+batch_size_s = 60
+# 是否保留抽出的中间 wav（默认 False —— 抽完即用完即删，不留大文件）
+keep_audio = false
+# 随机种子。**SenseVoice 推理含随机 LID 分支**（20% 概率丢语言识别 embedding），
+# 不固定种子 ⇒ 同一音频两次转写可能差 1–2 字、正词命中在 25/27 间波动。
+# 固定它才有可复现性（实测 3 个不同 seed 下 4 样本均稳定命中 25）。
+seed = 42
+# 术语表文档路径（STD-005）。**空字符串 = 只用内置基线表**
+glossary_path = "docs/standards/005-fabric-glossary.md"
+
 [steps.cut]
 # true = 重编码（切点精确，与 segments/*.json 的起止对齐）
 # false = 流复制（快，但切点只能落在关键帧上）

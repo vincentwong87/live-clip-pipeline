@@ -22,6 +22,7 @@ from typing import Any, TypeVar, get_origin, get_type_hints
 from liveclip.package import TitleOverlay
 
 __all__ = [
+    "AsrConfig",
     "ConfigError",
     "CopyConfig",
     "CutConfig",
@@ -164,6 +165,33 @@ class PrescreenConfig:
     sample_fps: float = 1.0
     static_threshold: float = 2.0
     static_min_run_seconds: float = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class AsrConfig:
+    """A-2a 本地 ASR 转写的参数（ADR-031 模型选型 / ADR-033 接入方式）。
+
+    :param enabled: **特性开关**（Q-3：每个新能力可独立开关）。
+        关掉时步骤直接跳过，不改动任何文件。
+    :param model_id: FunASR 模型 ID。SenseVoice-Small（ADR-031 决策 1）
+    :param sample_rate: 抽取音频的采样率。SenseVoice 要求 16k
+    :param use_itn: 是否做逆文本正则化（数字归一）
+    :param batch_size_s: FunASR 内部批处理窗口（秒）
+    :param keep_audio: 是否保留抽出的中间 wav（默认 False —— 抽完即用完即删）
+    :param seed: 随机种子。**SenseVoice 推理含随机 LID 分支**，不固定种子则
+        同一音频两次转写可能差 1–2 字、正词命中数在 25/27 间波动
+        （见 :mod:`liveclip.asr` 的 docstring）。改这个值等于改转写结果
+    :param glossary_path: 术语表文档路径（STD-005）。``""`` = 用内置基线表
+    """
+
+    enabled: bool = True
+    model_id: str = "iic/SenseVoiceSmall"
+    sample_rate: int = 16000
+    use_itn: bool = True
+    batch_size_s: int = 60
+    keep_audio: bool = False
+    seed: int = 42
+    glossary_path: str = "docs/standards/005-fabric-glossary.md"
 
 
 @dataclass(frozen=True, slots=True)

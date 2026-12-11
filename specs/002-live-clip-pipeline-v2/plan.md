@@ -77,6 +77,27 @@ CLI 薄壳（`scripts/*.py`）→ 步骤层（`src/liveclip/steps/`）→ 原语
 | **字幕本地化** | ASR 转写 → 术语纠错 → 本地烧字 | 不生成封面（封面是可选项） | spec §9.3 A-4 |
 | **术语校验** | 生成后比对 STD-005，**错即拦**（已知错词自动纠错，未知词/合规红线硬停） | **不引入 RAG**（确定性映射，非开放检索） | spec §9.3 A-4 |
 
+### 3.3.1 A-2a 转写落盘契约（03 定，02 未改动）
+
+**产出**：`data/sessions/<id>/segments/transcript.json`（**落盘一次、四处只读**）。
+
+| 字段 | 含义 |
+|---|---|
+| `sentences[].start` / `.end` | **句级**起止秒（由逐字时间戳按句末标点合并而来） |
+| `sentences[].text` | 原始文本（未校正） |
+| `sentences[].text_corrected` | **STD-005 词表层**校正后文本（ADR-027 第一层） |
+| `text` / `text_corrected` | 全场文本（校正前 / 后） |
+| `summary.canonical_hits` / `.wrong_hits` | 机械标注的正词命中数 / 残留错词数（**只标不判**） |
+
+⚠️ **SenseVoice 推理不是确定性的** —— `funasr/models/sense_voice/model.py:844`
+有一句 `if torch.rand(1) > 0.2`（20% 概率丢弃 LID embedding）⇒ 同一音频
+两次转写可能差 1–2 字。⇒ **必须固定随机种子**（`[steps.asr] seed`，默认 42）。
+
+**验收口径**（与 ADR-031 实测逐字对齐）：**共享模型 + seed 42 + 与 ADR-031
+脚本同序 ⇒ 4 样本校正后正词命中 25 / 残留错词 0**。
+⚠️ 换口径数字会变（每文件前重置 seed ⇒ 28），但**那不是更准**
+（多命中的是 `绞罗`/`香云` 这类子串）。详见 [RES-012](../../docs/research/012-asr-nondeterminism-and-hotword.md)。
+
 ### 3.4 语义调整（1.0 已有，2.0 改语义，非替换）
 
 | 模块 | 1.0 | 2.0 |
@@ -99,9 +120,25 @@ CLI 薄壳（`scripts/*.py`）→ 步骤层（`src/liveclip/steps/`）→ 原语
 
 | 用途 | 选型 | 状态 |
 |---|---|---|
-| ASR 通道 | **FunASR SenseVoice-Small**（本地） | ✅ **已定**（ADR-031，Q41 实测） |
-| LLM 内容理解通道 | 本地 LLM 文本 + A-1 帧信号字段；**不喂整段视频给 M4** | ✅ **已定**（ADR-031，Q40 实测：视频输入不划算） |
+| ASR 通道 | **FunASR SenseVoice-Small**（本地，接入 = funasr 路线） | ✅ **已定**（ADR-031 模型 / ADR-033 接入方式 supersede ADR-011 决策 4 的 llama.cpp） |
+| LLM 内容理解通道 | 云端 LLM（MiniMax）文本 + A-1 帧信号字段；**不喂整段视频给 M4** | ✅ **已定**（ADR-031，Q40 实测：视频输入不划算） |
 | 字幕烧字 / 封面 | 沿用 1.0 已验证路线 | 已定 |
+
+**依赖准入两问**（STD-001 强制，新依赖 `funasr` / `torch` / `torchaudio`）：
+
+> **被哪个环节用到？去掉它会怎样？**
+> —— **用到**：A-2a ASR 转写步（`run_step.py asr`，ADR-033 决策 1）——
+>   `funasr` 加载 SenseVoice-Small 并跑前向，`torch` 提供运行时，
+>   `torchaudio` 把 16k 单声道 wav 解码成模型输入张量。
+>   **去掉**：无法本地转写 ⇒ 回退云端 ASR（`DASHSCOPE_API_KEY` 缺失、**未验证**，
+>   测量 §3）或回退开拍 chat（ADR-019 已否决其作主通道：不透明、专名错词同样存在）
+>   ⇒ **引入**。
+> —— **代价**：venv 增约 1.3GB（torch）。**本地一次性安装**，非致命
+>   （ADR-033 代价表已认）；llama.cpp 零 torch 路线降级为「待验证优化项」。
+> —— **落 pyproject 的位置**：`pyproject.toml` 的 `dependencies` 段，
+>   每条依赖上方都写了「用在哪 + 去掉会怎样」⇒ `scripts/check_dependencies.py` 门禁绿。
+> —— **mypy**：funasr / torchaudio / modelscope / kaldiio 无 `py.typed`
+>   ⇒ 已加 mypy override（只放宽导入，自身代码仍 strict，STD-001 §4）。
 
 ## 5. 领域模型与存储
 
@@ -171,7 +208,7 @@ data/archive/<id>/                     # 归档
 
 > A-1 信号集与分级判定框架（四信号 + 硬淘汰/软标记/保留 + 软删除淘汰清单）：[ADR-024](../../docs/adr/024-local-prescreen-signals.md)。
 > A-1 定位 = 粗切段兜底闸门（淘汰率 0% 是健康态，非失效；筛段内废画面归 A-2 续切后；否「收紧阈值」，接进 run_batch.py）：[ADR-032](../../docs/adr/032-prescreen-role-and-granularity.md)。
-> A-2 合并语义（口播主线 + 帧信号约束，拆「讲得好/展示得好」两维度，帧信号字段化进 LLM）：[ADR-025](../../docs/adr/025-merge-semantics-speech-vs-frame.md)。
+> A-2 合并语义（口播主线 + 帧信号约束，拆「讲得好/展示得好」两维度，帧信号字段化进 LLM）：[ADR-025](../../docs/adr/025-merge-semantics-speech-vs-frame.md)。接入方式 funasr 路线（supersede ADR-011 决策 4）：[ADR-033](../../docs/adr/033-asr-integration-method.md)。
 > A-3 切入点选择（句边界选点原语 + 硬约束/钩子性分层 + 多候选排序，与阶段 3 切割点同族复用）：[ADR-026](../../docs/adr/026-entry-point-selection.md)。
 
 **预选 = score 函数**：A-1/A-2 的打分即 score，随时可替换，不固化。
