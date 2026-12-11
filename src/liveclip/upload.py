@@ -349,6 +349,7 @@ def assign_schedule_slots(
     max_per_day: int,
     *,
     now: datetime | None = None,
+    occupied: Sequence[datetime] = (),
 ) -> list[str]:
     """给 N 条视频分配发布时间（ADR-018 决策 4：错峰定时）。
 
@@ -361,10 +362,17 @@ def assign_schedule_slots(
     ⚠️ **起点不排到过去**：若今天已没有未过去的槽位，起点顺延到明天。
     「下一个可用槽位」= 严格晚于 ``now`` 的那个槽位。
 
+    ⚠️ **「每天最多 max_per_day 个」是账号级约束，不是场次级**（2.0 多场批量）：
+    多场各自跑 ``upload_prepare`` 时，若都从 ``now`` 独立起排，会**撞在同一槽位**。
+    ⇒ 传入 ``occupied``（已被占用的时刻）⇒ 本次分配**跳过**这些槽位，
+    并把「同一天已排满」的日期整体跳过。
+
     :param count: 要分配几条
     :param slots: 时刻列表，如 ``("12:00", "20:00")``（``HH:MM``）
     :param max_per_day: 每天最多几条
     :param now: 参照时间（默认当前本地时间）。**测试可注入**
+    :param occupied: **已被占用的时刻**（datetime 列表）—— 多场批量时传入前面几场
+        已排的槽位，避免撞车
     :return: 长度为 ``count`` 的 ISO 8601 时间串列表（带本地时区偏移）
     :raises ValueError: ``slots`` 为空 / 格式非法 / ``max_per_day`` 超过槽位数
 
@@ -414,15 +422,38 @@ def assign_schedule_slots(
     else:
         start_day = today
 
+    # 已被占用的：按 (日期, 槽位时刻) 索引
+    taken: set[tuple[object, tuple[int, int]]] = set()
+    for moment in occupied:
+        taken.add((moment.date(), (moment.hour, moment.minute)))
+
+    # 候选单元序列：**槽位全局交替**，每 ``max_per_day`` 个换一天。
+    # ⇒ unit k ⇒ 槽位 parsed[(start_slot + k) % n]，日期 start_day + k // max_per_day
+    # （无占用时与 1.0 的 `(start_slot + index) % n` + `index // max_per_day` 完全等价）
     out: list[str] = []
-    for index in range(count):
-        day = start_day + timedelta(days=index // max_per_day)
-        slot = parsed[(start_slot + index) % len(parsed)]
-        out.append(
-            datetime(
-                day.year, day.month, day.day, slot[0], slot[1], tzinfo=reference.tzinfo
-            ).isoformat()
+    per_day: dict[object, int] = {}
+    unit = 0
+    max_iterations = count * len(parsed) * 4 + 64
+    while len(out) < count:
+        if unit > max_iterations:
+            raise ValueError(
+                "排期失败：可用槽位不足（occupied 过多，或 max_per_day 与槽位数不匹配）"
+            )
+        slot = parsed[(start_slot + unit) % len(parsed)]
+        day = start_day + timedelta(days=unit // max_per_day)
+        key = (day, slot)
+        used_today = per_day.get(day, 0)
+        if key in taken or used_today >= max_per_day:
+            # 这一单元不可用（被占 / 当天已排满）⇒ 跳到下一个单元
+            unit += 1
+            continue
+        moment = datetime(
+            day.year, day.month, day.day, slot[0], slot[1], tzinfo=reference.tzinfo
         )
+        out.append(moment.isoformat())
+        taken.add(key)
+        per_day[day] = used_today + 1
+        unit += 1
     return out
 
 

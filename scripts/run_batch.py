@@ -34,6 +34,9 @@
     # package 真出片（8 豆/条，不可退）；cover 默认即真跑（15 豆/条）
     uv run python scripts/run_batch.py --root data --session 20261207 --submit
 
+    # 多场批量（2.0）：--session 可给多次，按给定顺序逐场跑
+    uv run python scripts/run_batch.py --root data --session 20261207 --session 20261208
+
 退出码（STD-002 §2，**全局统一**）：
 - 0 = 全流程跑完（或**停在人工关口**——那是有效的停，不是失败）
 - 1 = 硬失败（某步非 0 退出 / 上游产物缺失）
@@ -46,6 +49,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -74,7 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="串流程薄编排（ADR-018 决策 1）")
     parser.add_argument("--root", default="data", type=Path, help="落盘根目录（默认 data）")
     parser.add_argument("--config", default="config.toml", type=Path, help="配置文件")
-    parser.add_argument("--session", required=True, help="场次 ID（如 20261207）")
+    parser.add_argument(
+        "--session",
+        required=True,
+        action="append",
+        help="场次 ID（如 20261207）。**可给多次** = 多场批量（按给定顺序逐场跑，2.0）",
+    )
     parser.add_argument("--replay", default=None, help="回放 ID（download 步用）")
     parser.add_argument("--url", default=None, help="回放直链（download 步用）")
     parser.add_argument("--account", default=None, help="目标账号（上传准备步用）")
@@ -99,7 +108,93 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
-    steps = _build_steps(args)
+    sessions: list[str] = [s.strip() for s in args.session if s.strip()]
+    if not sessions:
+        print("参数错误：--session 不能为空", file=sys.stderr)
+        return EXIT_USAGE
+    if len(set(sessions)) != len(sessions):
+        print(f"参数错误：--session 有重复（{sessions}）", file=sys.stderr)
+        return EXIT_USAGE
+
+    # 多场批量（2.0）：逐场跑。**每场跑到人工关口就停** ——
+    # 人工关口是「放行权在人」（ADR-015 决策 3），不该被批量自动跨过。
+    occupied_path: Path | None = None
+    for index, session in enumerate(sessions):
+        if len(sessions) > 1:
+            print(f"\n{'=' * 60}\n【第 {index + 1}/{len(sessions)} 场】session={session}\n{'=' * 60}")
+        args.session = session
+        code = _run_session(args, session, occupied_path)
+        if code != EXIT_OK:
+            return code
+        # 收集本场已排的发布时间 ⇒ 下一场避开（多场排期不撞车）
+        occupied_path = _write_occupied(args, session, occupied_path)
+        if len(sessions) > 1 and index + 1 < len(sessions):
+            print(f"\n⏸  第 {index + 1} 场停在人工关口 —— 需人工确认后再跑下一场")
+            print(f"   下一场：--resume-from copy --session {sessions[index + 1]}")
+            return EXIT_OK
+
+    print("\n✅ 全流程跑完")
+    return EXIT_OK
+
+
+def _write_occupied(
+    args: argparse.Namespace, session: str, previous: Path | None
+) -> Path | None:
+    """把本场已排的 ``scheduled_at`` 汇总成「已占用清单」，供下一场避开。
+
+    ⚠️ **「每天最多 1 个」是账号级约束** —— 多场各自从 now 起排会撞同一槽位。
+    ⇒ 本场排完后把自己的槽位写进清单，下一场把它当 ``occupied`` 传进去。
+
+    清单落在 ``data/reports/schedule-occupied-<session>.json``（**全局**，
+    不在 session 目录内 —— 它跨场共享）。
+    """
+    root: Path = args.root
+    reports = root / "reports"
+    if not reports.exists():
+        return previous
+    # 本场的 upload-prepare 报告（最新一份）
+    reports_here = sorted(reports.glob("upload-prepare-*.json"))
+    if not reports_here:
+        return previous
+    latest = reports_here[-1]
+    try:
+        payload = json.loads(latest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return previous
+    if not isinstance(payload, dict) or payload.get("session") != session:
+        return previous
+
+    slots: list[str] = []
+    for item in payload.get("items", []):
+        if isinstance(item, dict):
+            when = item.get("scheduled_at")
+            if isinstance(when, str) and when:
+                slots.append(when)
+
+    # 合并前面几场已占的
+    merged: list[str] = []
+    if previous is not None and previous.exists():
+        try:
+            old = json.loads(previous.read_text(encoding="utf-8"))
+            if isinstance(old, list):
+                merged.extend(str(x) for x in old)
+        except (OSError, json.JSONDecodeError):
+            pass
+    merged.extend(slots)
+
+    out: Path = reports / f"schedule-occupied-{session}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if slots:
+        print(f"  📅 本场已排 {len(slots)} 个发布时间，已记入 {out.name}")
+    return out
+
+
+def _run_session(
+    args: argparse.Namespace, session: str, occupied_path: Path | None = None
+) -> int:
+    """跑一场的完整链路。返回退出码。"""
+    steps = _build_steps(args, session, occupied_path)
     names = [name for name, _, _, _ in steps]
     if args.resume_from:
         if args.resume_from not in names:
@@ -132,14 +227,17 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_FAILED
 
         if gate_after:
-            _stop_at_gate(gate_after, args)
+            _stop_at_gate(gate_after, args, session)
             return EXIT_OK
 
-    print("\n✅ 全流程跑完")
     return EXIT_OK
 
 
-def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str], str, list[Path]]]:
+def _build_steps(
+    args: argparse.Namespace,
+    session: str,
+    occupied_path: Path | None = None,
+) -> list[tuple[str, list[str], str, list[Path]]]:
     """造步骤序列 —— **顺序硬编码在这里**（ADR-018 决策 1）。
 
     每项 = ``(步骤名, 命令参数, 跑完后的关口, 上游产物)``。
@@ -147,7 +245,6 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str], str, li
     """
     root = str(args.root)
     config = str(args.config)
-    session = args.session
     # 场次内聚（ADR-018 决策 9 方案 B）：全部落在 data/sessions/<session>/ 下
     session_dir = args.root / "sessions" / session
     segments = session_dir / "segments"
@@ -180,6 +277,9 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str], str, li
     ]
     if args.account:
         upload_argv += ["--account", args.account]
+    # 多场批量：把前面几场已排的槽位传进来，避免撞同一发布时间
+    if occupied_path:
+        upload_argv += ["--occupied", str(occupied_path)]
 
     # package 默认 dry-run（不产 _packaged/ 真成片）⇒ upload_prepare 会卡 needs。
     # --submit 只透传给 package；cover 默认即真跑扣豆，不另加参数。
@@ -335,11 +435,11 @@ def _run(name: str, argv_: list[str]) -> int:
     return proc.returncode
 
 
-def _stop_at_gate(gate: str, args: argparse.Namespace) -> None:
+def _stop_at_gate(gate: str, args: argparse.Namespace, session: str) -> None:
     """人工关口 —— **停下提示**，不代替人决策（ADR-015 决策 3）。"""
     print(f"\n⏸  【人工关口：{gate}】")
     if gate == GATE_PRESELECT:
-        print(f"   请人工确认预选名单：{args.root}/sessions/{args.session}/segments/preselect.json")
+        print(f"   请人工确认预选名单：{args.root}/sessions/{session}/segments/preselect.json")
         print("   确认后重跑：--resume-from copy")
     else:
         print("   请在平台上传并点「发布」（放行权在人）")

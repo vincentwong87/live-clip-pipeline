@@ -124,6 +124,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--occupied",
+        default=None,
+        type=Path,
+        help=(
+            "已占用的发布时间清单（JSON 数组，元素是 ISO 8601 时间串）—— "
+            "**多场批量时传入前面几场已排的槽位**，避免撞同一槽位"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="只规划不烧帧",
@@ -252,11 +261,13 @@ def main(argv: list[str] | None = None) -> int:
     if ready:
         try:
             reference = _parse_now(args.now)
+            occupied = _load_occupied(args.occupied)
             slots = assign_schedule_slots(
                 len(ready),
                 cfg.schedule_slots,
                 cfg.max_per_day,
                 now=reference,
+                occupied=occupied,
             )
         except ValueError as exc:
             print(f"参数错误：错峰定时分配失败 —— {exc}", file=sys.stderr)
@@ -288,6 +299,32 @@ def main(argv: list[str] | None = None) -> int:
 
     _print_summary(payload, plan, report_path)
     return EXIT_OK if payload["summary"]["stopped"] == 0 else EXIT_FAILED
+
+
+def _load_occupied(path: Path | None) -> list[datetime]:
+    """读「已占用的发布时间」清单。
+
+    **多场批量用** —— 「每天最多 1 个」是**账号级**约束，多场各自排期时
+    若都从 now 独立起排会撞车 ⇒ 把前面几场已排的槽位传进来避开。
+
+    文件格式：JSON 数组，元素是 ISO 8601 时间串（如
+    ``["2026-12-11T12:00:00+08:00", ...]``）。
+    """
+    if path is None:
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"已占用清单读取失败 —— {exc}") from exc
+    if not isinstance(payload, list):
+        raise ValueError("已占用清单根节点必须是数组")
+    out: list[datetime] = []
+    for item in payload:
+        try:
+            out.append(datetime.fromisoformat(str(item)))
+        except ValueError as exc:
+            raise ValueError(f"已占用清单里有非法时间串：{item!r}") from exc
+    return out
 
 
 def _parse_now(raw: str | None) -> datetime | None:
