@@ -52,6 +52,7 @@
 | [RES-008](research/008-tiktok-ai-content-policy.md) | TikTok AI 生成内容政策取证 | ✅ **官方一手**（TikTok Shop《AI生成内容限制与要求》+ Academy 披露章节）。**禁止**：改变商品尺寸/颜色/材质/形状、静态商品动态化、场景夸大 ⇒ **商品图转 AI 视频 = 货不对板**。**允许**：风格化 / 画质优化 / 翻译配音字幕 / 文案脚本 / 虚拟场景演示。⚠️ **口径纠正：开启「AI 生成内容」标签不会被限流、不影响分发**；未披露才有删除/账号限制风险 |
 | [RES-010](research/010-prescreen-signal-distribution.md) | A-1 本地预筛的四信号实测分布（真实回放） | ⚠️ **实测淘汰率 0.0%**（11 段全保留）—— **不是阈值调错，是粒度问题**：**gap 检测（环节 2）已把「连续 ≥5s 静止」全吃成 gap** ⇒ 段内只剩合并规则塞回来的零散死画面（静止占比 0–16.7%）；**真实回放 4040 帧里 0 帧暗、0 帧纯色**（最暗 YAVG=60.63、最平对比度 39）⇒ 低信息信号在真实回放上零命中。✅ **「低信息不可替代」的证据**：合成黑屏+噪点 `alls=90` 的运动量 2.39 > 阈值 2.0（gap 抓不到）但 YAVG=20.58 < 30（低信息能抓到）⇒ 两信号正交属实。**粒度要不要改属 02 的活**（三个方向见报告 §6） |
 | [RES-009](research/009-file-input-cdp-injection.md) | 选文件全自动化（CDP setFileInputFiles 注入） | ✅ **实测通过**：CDP `DOM.setFileInputFiles` 直接注入文件路径到隐藏 `<input type="file" accept="video/*">`，绕开 user activation 校验，全自动选文件无需真人。**推翻 RES-005 §3.1**「选文件无法自动化」。三个坑已解：WebSocket 403（`suppress_origin=True` 抑制 Origin 头）、input 隐藏、注入后 input 被销毁（TikTok 已接收的信号）。复用用户已有 9222 端口（非从零自建，已获 2026-12-10 拍板） |
+| [RES-011](research/011-prescreen-gold-data.md) | A-1 预筛的 gold data（含废段样片规格） | ✅ **固化 RES-010 §5.5 实测为可复现测试资产**：纯函数级八种情形（硬淘汰只记一条 / 软标记可累加）直接进 04 单测（无需视频）；端到端级 ps4/ps5 期望（半废只软标记、全废硬淘汰+软删除 `_rejected/`）供 05；§三合成样片生成规格（黑屏+噪点 `alls=90` 的完整 ffmpeg 命令已由 03 补全，含 720x1280/25fps + 音轨要求与 ps4/ps5 的 concat 清单） |
 
 ## adr（决策记录）
 
@@ -88,6 +89,7 @@
 | [029](adr/029-duplicate-exemption-auto-judge.md) | 查重差异豁免自动判定 | ✅ accepted | 源片段不同=源区间身份（replay_id+起止，重叠率阈值）非 hash；形态不同=出片形态计划对比；账号不同=查重分桶边界（跳过非差异项）；min_gap_days 默认 7 天；豁免 append 留痕 video_id 事后回填 |
 | [030](adr/030-multi-account-differentiation.md) | 多账号差异化变量清单 | ✅ accepted | 只动表达层（素材层画面+声音不变）；必改=字幕语言/标题/话题池，建议改=钩子/封面文字/地域词；账号→市场配置映射；LLM 自由生成+术语校验 |
 | [031](adr/031-asr-selection-sensevoice.md) | Q41 ASR 选型 + Q40 视频输入结论 | ✅ accepted | ASR 选**FunASR SenseVoice**（whisper 专名命中 0 出局、Paraformer 不带标点/VAD 落选）；「送锦/花螺/丝巾角落」三家同款=音频内在问题靠词表校正兜底；Q40 口径 `时长×fps×174`、整场 2h 喂视频不划算，维持「文本+帧信号字段化」 |
+| [032](adr/032-prescreen-role-and-granularity.md) | A-1 预筛定位与粒度 | ✅ accepted | 定位从「省 A-2 调用」改为「粗切段兜底闸门」（淘汰率 0% 是健康态）；阈值维持宁漏勿杀不收紧（收紧=误杀段10）；筛段内废画面归 A-2 续切后；接进 run_batch.py（cut 后 chat 前） |
 
 ## 特性文档
 

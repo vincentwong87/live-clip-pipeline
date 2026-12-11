@@ -9,6 +9,7 @@
     run_step.py download
       → run_step.py segment
       → run_step.py cut
+      → run_step.py prescreen     ← A-1 本地预筛（兜底闸门，ADR-032）
       → run_chat_analysis.py
       → merge_chat_analysis.py
       → resegment_by_styles.py
@@ -64,6 +65,7 @@ GATE_PUBLISH = "上传点发布"
 STEP_DOWNLOAD = "download"
 STEP_SEGMENT = "segment"
 STEP_CUT = "cut"
+STEP_PRESCREEN = "prescreen"
 STEP_CHAT_ANALYSIS = "chat_analysis"
 STEP_MERGE = "merge"
 STEP_RESEGMENT = "resegment"
@@ -326,6 +328,21 @@ def _build_steps(
             ],
             "",
             [segments / "plan.json"],
+        ),
+        (
+            STEP_PRESCREEN,
+            [
+                "scripts/run_step.py",
+                "prescreen",
+                "--root",
+                root,
+                "--config",
+                config,
+                "--session",
+                session,
+            ],
+            "",
+            [segments / "plan.json", clips / "_pending"],
         ),
         (
             STEP_CHAT_ANALYSIS,

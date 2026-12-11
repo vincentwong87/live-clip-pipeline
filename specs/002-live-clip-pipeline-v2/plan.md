@@ -170,6 +170,7 @@ data/archive/<id>/                     # 归档
 | A-3 切入点 | 抽检通过率 | **价值第一优先，实施在 A-2 之后**（需转写文本 + 分段） |
 
 > A-1 信号集与分级判定框架（四信号 + 硬淘汰/软标记/保留 + 软删除淘汰清单）：[ADR-024](../../docs/adr/024-local-prescreen-signals.md)。
+> A-1 定位 = 粗切段兜底闸门（淘汰率 0% 是健康态，非失效；筛段内废画面归 A-2 续切后；否「收紧阈值」，接进 run_batch.py）：[ADR-032](../../docs/adr/032-prescreen-role-and-granularity.md)。
 > A-2 合并语义（口播主线 + 帧信号约束，拆「讲得好/展示得好」两维度，帧信号字段化进 LLM）：[ADR-025](../../docs/adr/025-merge-semantics-speech-vs-frame.md)。
 > A-3 切入点选择（句边界选点原语 + 硬约束/钩子性分层 + 多候选排序，与阶段 3 切割点同族复用）：[ADR-026](../../docs/adr/026-entry-point-selection.md)。
 
