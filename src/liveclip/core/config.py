@@ -22,6 +22,7 @@ from typing import Any, TypeVar, get_origin, get_type_hints
 from liveclip.package import TitleOverlay
 
 __all__ = [
+    "AnalyzeConfig",
     "AsrConfig",
     "ConfigError",
     "CopyConfig",
@@ -178,6 +179,13 @@ class AsrConfig:
     :param use_itn: 是否做逆文本正则化（数字归一）
     :param batch_size_s: FunASR 内部批处理窗口（秒）
     :param keep_audio: 是否保留抽出的中间 wav（默认 False —— 抽完即用完即删）
+    :param chunk_seconds: **分片长度（秒）**。整场音频一次性喂模型 ⇒ 特征张量
+        常驻内存，实测 **67 分钟音频被 SIGKILL（退出码 137）** ⇒ 必须分片。
+        180s = 「内存 × 输出质量」的平衡点（实测峰值 4.3GB、输出 4.2–5.6 字/秒）。
+        ⚠️ 600s **不稳**：输出明显退化（1.7–1.8 字/秒、句末标点消失）。
+        ⚠️ **片长必须 > overlap_seconds**
+    :param overlap_seconds: **分片重叠长度（秒）**。分片边界会切碎句子 ⇒
+        相邻片重叠这么多秒，跨界句在两片都出现（靠去重逻辑只留一句）
     :param seed: 随机种子。**SenseVoice 推理含随机 LID 分支**，不固定种子则
         同一音频两次转写可能差 1–2 字、正词命中数在 25/27 间波动
         （见 :mod:`liveclip.asr` 的 docstring）。改这个值等于改转写结果
@@ -190,8 +198,28 @@ class AsrConfig:
     use_itn: bool = True
     batch_size_s: int = 60
     keep_audio: bool = False
+    chunk_seconds: float = 180.0
+    overlap_seconds: float = 15.0
     seed: int = 42
     glossary_path: str = "docs/standards/005-fabric-glossary.md"
+
+
+@dataclass(frozen=True, slots=True)
+class AnalyzeConfig:
+    """A-2b LLM 理解的参数（ADR-034）。
+
+    :param enabled: **特性开关**（Q-3：每个新能力可独立开关）。
+        关掉时步骤直接跳过，不改动任何文件。
+    :param model: 模型 ID。**复用既有 MiniMax 客户端**（不新增依赖，ADR-034 前置）
+    :param max_tokens: 单次调用的输出上限。**必须 ≥8000** —— 实测 3000 时
+        reasoning token 撞上限、content 返回空（ADR-007 代价表）
+    :param max_retry: 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
+    """
+
+    enabled: bool = True
+    model: str = "MiniMax-M4"
+    max_tokens: int = 8000
+    max_retry: int = 1
 
 
 @dataclass(frozen=True, slots=True)

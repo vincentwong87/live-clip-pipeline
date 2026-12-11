@@ -54,6 +54,7 @@
 | [RES-009](research/009-file-input-cdp-injection.md) | 选文件全自动化（CDP setFileInputFiles 注入） | ✅ **实测通过**：CDP `DOM.setFileInputFiles` 直接注入文件路径到隐藏 `<input type="file" accept="video/*">`，绕开 user activation 校验，全自动选文件无需真人。**推翻 RES-005 §3.1**「选文件无法自动化」。三个坑已解：WebSocket 403（`suppress_origin=True` 抑制 Origin 头）、input 隐藏、注入后 input 被销毁（TikTok 已接收的信号）。复用用户已有 9222 端口（非从零自建，已获 2026-12-10 拍板） |
 | [RES-011](research/011-prescreen-gold-data.md) | A-1 预筛的 gold data（含废段样片规格） | ✅ **固化 RES-010 §5.5 实测为可复现测试资产**：纯函数级八种情形（硬淘汰只记一条 / 软标记可累加）直接进 04 单测（无需视频）；端到端级 ps4/ps5 期望（半废只软标记、全废硬淘汰+软删除 `_rejected/`）供 05；§三合成样片生成规格（黑屏+噪点 `alls=90` 的完整 ffmpeg 命令已由 03 补全，含 720x1280/25fps + 音轨要求与 ps4/ps5 的 concat 清单） |
 | [RES-012](research/012-asr-nondeterminism-and-hotword.md) | A-2a 落地补测：SenseVoice 推理不确定性 + hotword 可行性 | ⚠️ **SenseVoice 推理不是确定性的** —— `funasr/models/sense_voice/model.py:844` 有 `if torch.rand(1) > 0.2`（20% 概率丢弃 LID embedding）⇒ 同一音频两次转写差 1–2 字、正词命中在 **25 / 27 / 28** 间波动 ⇒ **必须固定 seed**（默认 42）。✅ **hotword 对 SenseVoice 无效**（model-level 传参被静默忽略；支持 hotword 的是 Paraformer 系的 contextual/seaco，SenseVoice 不在其中）；`postprocess_hotwords`（文本层）有效但**与 STD-005 词表层校正是同一件事** ⇒ **维持词表校正为唯一兜底，不上 hotword**。**验收口径**：共享模型 + seed 42 + 与 ADR-031 同序 ⇒ 正词 **25** / 残留 0 |
+| [RES-013](research/013-asr-chunking-memory.md) | A-2a 分片转写：内存根因与片长实测 | ⚠️ **整场音频一次性喂模型 = SIGKILL** —— 实测 67 分钟音频零输出（退出码 137），根因是特征张量常驻内存、占用与**片长**成正比（不是与总长成正比）。**片长对照**（Apple M1 Pro / 32GB，峰值 RSS 增量 ≈ 17MB/秒片长）：60/120s ≈ 基线、**180s = 4.0GB / cps 4.4（平衡点）**、300s = 6.6GB / cps 3.9、**600s = 13.3GB / cps 1.8（输出被截断、占 32GB 机器四成）** ⇒ 「600s 更稳」是错的。**分片边界必须片内截断**（重叠 15s + 按字符级时间戳切到下一片起点），**事后判重三种判据全部实测失败**（文本/起点/区间交叠）⇒ 会重复或丢一半文本。字符级对齐须用 FunASR 的 `words` 字段（`timestamp` 与 `text` 不对齐：787↔747），需先合并被按字母拆开的英文 |
 
 ## adr（决策记录）
 
@@ -92,6 +93,7 @@
 | [031](adr/031-asr-selection-sensevoice.md) | Q41 ASR 选型 + Q40 视频输入结论 | ✅ accepted | ASR 选**FunASR SenseVoice**（whisper 专名命中 0 出局、Paraformer 不带标点/VAD 落选）；「送锦/花螺/丝巾角落」三家同款=音频内在问题靠词表校正兜底；Q40 口径 `时长×fps×174`、整场 2h 喂视频不划算，维持「文本+帧信号字段化」 |
 | [032](adr/032-prescreen-role-and-granularity.md) | A-1 预筛定位与粒度 | ✅ accepted | 定位从「省 A-2 调用」改为「粗切段兜底闸门」（淘汰率 0% 是健康态）；阈值维持宁漏勿杀不收紧（收紧=误杀段10）；筛段内废画面归 A-2 续切后；接进 run_batch.py（cut 后 chat 前） |
 | [033](adr/033-asr-integration-method.md) | ASR 生产接入方式 | ✅ accepted | **funasr 路线**（funasr+torch+torchaudio，ADR-031 实测已验证 25 正词/29.7x），**supersede ADR-011 决策 4 的 llama.cpp**（llama.cpp 从未实测、q8 量化专名准确率未知，而专名是 N-8 硬门槛）；llama.cpp 降级为待验证优化项 |
+| [034](adr/034-a2b-llm-granularity-and-contract.md) | A-2b LLM 理解调用粒度与契约 | ✅ accepted | **逐段调 LLM**（每粗切段一次，不整场调）；输入=段转写 text_corrected + A-1 帧信号字段（LLM 只消费不重算）；输出 analysis.json（verdict/speech_good/visual_trigger/sub_segments/style_boundaries/dense_ranges）；**款号不进 LLM**（走 match） |
 
 ## 特性文档
 

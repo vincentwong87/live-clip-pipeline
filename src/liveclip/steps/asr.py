@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from liveclip.asr import AsrError, extract_audio, transcribe, write_transcript
+from liveclip.asr import AsrError, extract_audio, transcribe_chunks, write_transcript
 from liveclip.core.config import AsrConfig
 from liveclip.core.errors import HardFailure
 from liveclip.core.outcome import StepOutcome
@@ -73,13 +73,15 @@ def run(ws: Workspace, cfg: AsrConfig, report: ReportWriter) -> StepOutcome:
     # ── ②③ 转写 + 句级切分 + 术语校正 ─────────────────────────────────
     glossary = load_glossary(Path(cfg.glossary_path) if cfg.glossary_path else None)
     try:
-        result = transcribe(
+        result = transcribe_chunks(
             audio,
             model_id=cfg.model_id,
             glossary=glossary,
             use_itn=cfg.use_itn,
             batch_size_s=cfg.batch_size_s,
             seed=cfg.seed,
+            chunk_seconds=cfg.chunk_seconds,
+            overlap_seconds=cfg.overlap_seconds,
         )
     except AsrError as exc:
         raise HardFailure(f"ASR 转写失败：{exc}") from exc
