@@ -392,7 +392,7 @@ ANALYZE_PROMPT_TEMPLATE = """你是直播切片的**内容分析师**（东南�
 
 【时间基准（重要）】
 - 所有 `start` / `end` 一律用**相对本段起点的秒数**（0 = 本段第一秒）。
-- 素材里给的是**全场绝对秒**，你要自己换算成相对秒。
+- 下面「口播转写」每行前面的时间**已经是相对秒**，直接引用，**不要再减一次**。
 - 区间必须落在 `0` 到 `{duration:.1f}` 之间。
 
 【款边界】
@@ -455,12 +455,14 @@ def build_prompt(segment: SegmentInput) -> str:
         lines.append("（本段没有命中术语表里的词）")
 
     lines.append("")
-    lines.append("【口播转写】（每行前面的时间是**全场绝对秒**，请换算成相对秒）")
+    lines.append("【口播转写】（每行前面的时间**已经是相对本段起点的秒数**，直接用，不要再换算）")
     if not segment.sentences:
         lines.append("（本段没有转写内容 —— 这段基本没讲话）")
     else:
         for sentence in segment.sentences:
-            relative = sentence.start - segment.start
+            # ⚠️ 句子可能**跨越段边界**（句首在段起点之前）⇒ 相对秒为负
+            # ⇒ 夹到 [0, duration]，避免模型拿到负数区间。
+            relative = min(max(sentence.start - segment.start, 0.0), segment.duration)
             lines.append(f"[{relative:.1f}s] {sentence.text}")
 
     return "\n".join(lines)
@@ -489,7 +491,13 @@ def make_minimax_client(model_id: str = "MiniMax-M4", max_tokens: int = 8000) ->
     return _client
 
 
-def parse_analysis_response(raw: str, segment_id: int) -> SegmentAnalysis:
+def parse_analysis_response(
+    raw: str,
+    segment_id: int,
+    *,
+    segment_start: float = 0.0,
+    segment_duration: float | None = None,
+) -> SegmentAnalysis:
     """解析模型输出 → :class:`SegmentAnalysis`。
 
     **容错点**（ADR-034 代价表）：
@@ -497,7 +505,11 @@ def parse_analysis_response(raw: str, segment_id: int) -> SegmentAnalysis:
     - 前后有解释文字 → 只抠中间那段 JSON
     - 缺字段 → 填默认值（**不因此失败**）
     - ``style_boundaries`` 写成数字数组或对象数组 → 都接受
+    - **时间基准写成全场绝对秒** → 自动换算成相对段起点秒（见
+      :func:`_normalize_time`）
 
+    :param segment_start: 本段的**全场绝对**起始秒（用于时间基准归一化）
+    :param segment_duration: 本段时长（秒）。``None`` = 不做归一化
     :raises AnalyzeError: 根本不是 JSON
     """
     payload = _extract_json(raw)
@@ -508,7 +520,8 @@ def parse_analysis_response(raw: str, segment_id: int) -> SegmentAnalysis:
     if verdict not in ("keep", "drop"):
         verdict = "keep"
 
-    sub_segments: list[SubSegment] = []
+    # ── 第一遍：原样收集全部时间值 ──────────────────────────────────
+    raw_sub: list[tuple[float, float, str]] = []
     for row in payload.get("sub_segments", []) or []:
         if not isinstance(row, dict):
             continue
@@ -517,15 +530,9 @@ def parse_analysis_response(raw: str, segment_id: int) -> SegmentAnalysis:
             end = float(row.get("end", 0.0) or 0.0)
         except (TypeError, ValueError):
             continue
-        sub_segments.append(
-            SubSegment(
-                start=start,
-                end=end,
-                label=str(row.get("label", "") or ""),
-            )
-        )
+        raw_sub.append((start, end, str(row.get("label", "") or "")))
 
-    boundaries: list[float] = []
+    raw_boundaries: list[float] = []
     for item in payload.get("style_boundaries", []) or []:
         value: float | None = None
         if isinstance(item, dict):
@@ -541,9 +548,9 @@ def parse_analysis_response(raw: str, segment_id: int) -> SegmentAnalysis:
             except ValueError:
                 value = None
         if value is not None:
-            boundaries.append(value)
+            raw_boundaries.append(value)
 
-    dense: list[DenseRange] = []
+    raw_dense: list[tuple[float, float, tuple[str, ...]]] = []
     for row in payload.get("dense_ranges", []) or []:
         if not isinstance(row, dict):
             continue
@@ -556,7 +563,50 @@ def parse_analysis_response(raw: str, segment_id: int) -> SegmentAnalysis:
         if isinstance(raw_points, str):
             raw_points = [raw_points]
         points = tuple(str(p).strip() for p in raw_points if str(p).strip())
-        dense.append(DenseRange(start=start, end=end, selling_points=points))
+        raw_dense.append((start, end, points))
+
+    # ── 第二遍：整段判定时间基准 → 归一化 ───────────────────────────
+    all_times = [
+        value
+        for start, end, _ in raw_sub
+        for value in (start, end)
+    ] + raw_boundaries + [
+        value for start, end, _ in raw_dense for value in (start, end)
+    ]
+    absolute = _detect_absolute_times(
+        all_times, segment_start, segment_duration
+    )
+
+    sub_segments = [
+        SubSegment(
+            start=_normalize_time(
+                start, segment_start, segment_duration, absolute=absolute
+            ),
+            end=_normalize_time(
+                end, segment_start, segment_duration, absolute=absolute
+            ),
+            label=label,
+        )
+        for start, end, label in raw_sub
+    ]
+    boundaries = [
+        _normalize_time(
+            value, segment_start, segment_duration, absolute=absolute
+        )
+        for value in raw_boundaries
+    ]
+    dense = [
+        DenseRange(
+            start=_normalize_time(
+                start, segment_start, segment_duration, absolute=absolute
+            ),
+            end=_normalize_time(
+                end, segment_start, segment_duration, absolute=absolute
+            ),
+            selling_points=points,
+        )
+        for start, end, points in raw_dense
+    ]
 
     return SegmentAnalysis(
         segment_id=int(payload.get("segment_id", segment_id) or segment_id),
@@ -568,6 +618,71 @@ def parse_analysis_response(raw: str, segment_id: int) -> SegmentAnalysis:
         style_boundaries=tuple(boundaries),
         dense_ranges=tuple(dense),
     )
+
+
+def _detect_absolute_times(
+    values: Sequence[float],
+    segment_start: float,
+    segment_duration: float | None,
+) -> bool:
+    """判断模型给的时间是**全场绝对秒**还是**相对段起点秒**。
+
+    **为什么要兜这一层**：契约要求输出相对段起点秒（ADR-034），但模型可能
+    直接抄素材里的绝对秒。段 1 起点为 0 时两者相同（看不出来），段 2 起点
+    401s 时整段偏移 401s ⇒ 全部越界。
+
+    **判据（整段一致，不能单点判）**：
+    - 相对秒必然落在 ``[0, 段时长]``；绝对秒落在 ``[段起点, 段起点+段时长]``
+    - 段起点 > 0 时两区间**可能重叠**（段 2：绝对 [401,914] vs 相对 [0,513]）
+      ⇒ 单点阈值分不开
+    - ⇒ 用**整段一致性**：该段所有时间值都 ``>= 段起点`` ⇒ 判为绝对秒
+      （相对秒里几乎不可能全部落在段起点之后）
+    - 额外判据：所有值都 ``> 段时长`` ⇒ 只可能是绝对秒（相对秒超不出段长）
+
+    :param values: 该段模型给出的全部时间值
+    :param segment_start: 本段全场绝对起始秒
+    :param segment_duration: 本段时长。``None`` = 不判定
+    :return: True = 是绝对秒，应减去段起点
+    """
+    if segment_duration is None or not values or segment_start <= 0:
+        return False
+    # 一致性校验：换算成相对秒后必须**仍落在本段内**
+    shifted = [value - segment_start for value in values]
+    if not all(0.0 <= value <= segment_duration for value in shifted):
+        return False
+    if all(value > segment_duration for value in values):
+        return True
+    if not all(value >= segment_start for value in values):
+        return False
+    # ⚠️ **重叠区歧义**：段起点 < 段时长时，相对秒也可能落在段起点之后
+    # （例：段起点 401、时长 513，相对秒 450 落在 [401,513] 重叠区）。
+    # ⇒ 换算后会变成 49 —— 但如果原值其实是相对秒，这就是错的。
+    # **无法从数值区分** ⇒ 保守：只有当该段给了**多个**时间值且
+    # 全部 ≥ 段起点时，才判绝对秒（多个值一致偏后 ⇒ 更可能是整体偏移）。
+    return len(values) >= 2
+
+
+def _normalize_time(
+    value: float,
+    segment_start: float,
+    segment_duration: float | None,
+    *,
+    absolute: bool = False,
+) -> float:
+    """把模型给的时间归一成**相对段起点秒**（契约要求，ADR-034）。
+
+    :param value: 模型给的时间
+    :param segment_start: 本段全场绝对起始秒
+    :param segment_duration: 本段时长。``None`` = 不做归一化，只夹负数
+    :param absolute: 该值是否被判为**全场绝对秒**（由
+        :func:`_detect_absolute_times` 整段判定）
+    :return: 相对段起点秒
+    """
+    if absolute and segment_duration is not None:
+        value = value - segment_start
+    if segment_duration is None:
+        return max(value, 0.0)
+    return min(max(value, 0.0), segment_duration)
 
 
 def _as_bool(value: Any) -> bool:
@@ -669,7 +784,14 @@ def run_analyze(
                 last_error = f"调用失败：{exc}"
                 continue
             try:
-                results.append(parse_analysis_response(raw, segment.segment_id))
+                results.append(
+                    parse_analysis_response(
+                        raw,
+                        segment.segment_id,
+                        segment_start=segment.start,
+                        segment_duration=segment.duration,
+                    )
+                )
                 last_error = ""
                 break
             except AnalyzeError as exc:
