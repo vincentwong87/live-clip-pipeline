@@ -218,18 +218,20 @@ data/archive/<id>/                     # 归档
 
 ### 6.2 阶段 1 · 素材侧
 
-`粗切段 → A-1 本地预筛(粗筛) → A-2a ASR → A-2b LLM → A-3 切入点`
+`粗切段 → A-1 本地预筛(粗筛) → A-2a ASR → A-2b LLM → A-3 切入点 → 续切`
 
 | 能力 | 判据 | 关键约束 |
 |---|---|---|
 | A-1 本地预筛 | 实际淘汰率（实测，不预设） | 淘汰留痕 + 允许强制保留（N-13） |
 | A-2 ASR+LLM | 抽检通过率 | 通道依赖 Q40/Q41；款号归属走飞书图库匹配，**不塞款号进 LLM** |
 | A-3 切入点 | 抽检通过率 | **价值第一优先，实施在 A-2 之后**（需转写文本 + 分段） |
+| 续切 | 子片段产出率（dense 区间 → 子片段） | 按 `dense_ranges` 精切；切点吸附句边界（N-12）；dense 之外不产出。**实测 41/56 = 73.2%** |
 
 > A-1 信号集与分级判定框架（四信号 + 硬淘汰/软标记/保留 + 软删除淘汰清单）：[ADR-024](../../docs/adr/024-local-prescreen-signals.md)。
 > A-1 定位 = 粗切段兜底闸门（淘汰率 0% 是健康态，非失效；筛段内废画面归 A-2 续切后；否「收紧阈值」，接进 run_batch.py）：[ADR-032](../../docs/adr/032-prescreen-role-and-granularity.md)。
 > A-2 合并语义（口播主线 + 帧信号约束，拆「讲得好/展示得好」两维度，帧信号字段化进 LLM）：[ADR-025](../../docs/adr/025-merge-semantics-speech-vs-frame.md)。接入方式 funasr 路线（supersede ADR-011 决策 4）：[ADR-033](../../docs/adr/033-asr-integration-method.md)。A-2b 调用粒度（逐段调）+ 输出契约（analysis_llm.json）：[ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md)。A-2b 真跑结果与质量评估（11/11 段全通；卖点密集维度可用，段级 `verdict` 无区分度）：[RES-014](../../docs/research/014-a2b-real-run-quality.md)。
 > A-3 切入点选择（句边界选点原语 + 硬约束/钩子性分层 + 多候选排序，与阶段 3 切割点同族复用）：[ADR-026](../../docs/adr/026-entry-point-selection.md)。A-3 真跑结果（56 区间 → 54 有候选 / 101 候选；单字悬空词误杀、0.03s 错位需 0.5s 容差、句均长 9.9s 决定 20s 窗口）：[RES-015](../../docs/research/015-a3-entrypoint-real-run.md)。
+> 续切（按 dense_ranges 精切 + 切点吸附句边界 + dense 之外不产出 = 段内筛除 + verdict 让渡 dense_ranges + 帧级信号落盘）：[ADR-035](../../docs/adr/035-subclip-splitting-and-dense-verdict.md)。续切真跑结果（56 dense → 41 子片段；切点 100% 在句边界、零重叠；帧级信号落盘让 A-3 从 1 分 44 秒降到 0.2 秒；实测推翻「跨段不合并」初版判断）：[RES-016](../../docs/research/016-subclip-real-run.md)。
 
 **预选 = score 函数**：A-1/A-2 的打分即 score，随时可替换，不固化。
 
