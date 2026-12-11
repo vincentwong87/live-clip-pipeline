@@ -28,6 +28,7 @@ __all__ = [
     "CopyConfig",
     "CutConfig",
     "DownloadConfig",
+    "EntrypointConfig",
     "GalleryConfig",
     "GapCompositeConfig",
     "LedgerConfig",
@@ -220,6 +221,97 @@ class AnalyzeConfig:
     model: str = "MiniMax-M4"
     max_tokens: int = 8000
     max_retry: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class EntrypointConfig:
+    """A-3 切入点选择的参数（ADR-026）。
+
+    ⚠️ **词表与权重都是业务判据** —— 改「什么算悬空」「钩子性怎么加权」
+    等于改「什么样的开头算好」，属产品定义（STD-002），必须人审。
+    ⇒ 全部落 ``config.toml`` 的 ``[steps.entrypoint]`` 段。
+
+    :param enabled: **特性开关**（Q-3：每个新能力可独立开关）
+    :param max_candidates: 每个 dense 区间给几个候选（ADR-026 决策 4：2–3 个）
+    :param head_window_seconds: **dense 区间头几秒**算首选选点范围（秒）。
+        A-3 的定位是「dense 区间**头几秒**里选最适合当开头的句」（spec §9.3）。
+
+        ⚠️ **实测依据**（2026-12-11，真实回放 56 个 dense 区间）：
+        ASR 句均长 ≈ 9.9s（407 句 / 4040s）⇒ 窗口太小只跨 1 句，
+        候选数达不到 ADR-026 决策 4 要求的「2–3 个」。
+
+        | 窗口 | 候选数分布（1/2/3 个的区间数） |
+        |---|---|
+        | 10s | 31 / 15 / 9 |
+        | 15s | 19 / 16 / 20 |
+        | **20s** | **13 / 18 / 24** |
+        | 30s | 11 / 11 / 33 |
+
+        ⇒ 默认 20s（覆盖约 2–3 句，且仍在区间头部三分之一内）
+    :param fallback_to_whole_range: 头几秒内一个候选都没有时，是否放宽到整个
+        dense 区间（True）还是留空（False）。**默认 True** —— 宁给候选、
+        不留空（人抽检要看得到备选）
+    :param min_tail_seconds: **候选之后 dense 区间至少要剩多少内容**（秒）。
+        防止选点落在区间末尾 —— 那样切出来是空片。
+        ⚠️ **只作用于放宽路径**（首选范围不受限）—— 首选范围本来就在区间头部
+    :param scan_frames: 是否扫帧做「起始帧非废帧」硬约束。
+        **扫帧要跑一次 ffmpeg 全场扫描（实测 67 分钟视频 1 分 42 秒）**，
+        纯本地零付费，但耗时明显 ⇒ 做成开关
+    :param sample_fps: 扫帧采样帧率（与 A-1 同一量级）
+    :param hanging_openers: **强悬空词表**（句首出现即否决）。
+        句首代词/指示词（ADR-026 决策 2 的硬约束「无语义悬空」）。
+        ⚠️ **只收多字指代词 + 「它」** —— 实测直播口语里单字「那/这」
+        九成是**连接词**（「那我们…」「那么…」「这面料…」），不是指代；
+        收进强表会大量误杀（实测 56 个 dense 区间里误杀 20 条）
+    :param hanging_exceptions: **悬空例外前缀**（句首以此开头则不算悬空）。
+        区分**连词用法**与**指代用法**：「那么在这个基础上…」的「那」是连词
+    :param weak_openers: **弱悬空词表**（句首出现只降独立性得分，不否决）
+    :param address_words: 互动称呼（如「姐妹们」）—— 悬念互动的钩子来源
+    :param min_chars: 句长下界（太短 ⇒ 信息量不足）
+    :param max_chars: 句长上界（太长 ⇒ 不像一个「开头」）
+    :param weight_information: 钩子性 · 信息量权重
+    :param weight_curiosity: 钩子性 · 悬念互动权重
+    :param weight_independence: 钩子性 · 独立性权重
+    """
+
+    enabled: bool = True
+    max_candidates: int = 3
+    head_window_seconds: float = 20.0
+    fallback_to_whole_range: bool = True
+    min_tail_seconds: float = 10.0
+    scan_frames: bool = True
+    sample_fps: float = 1.0
+    hanging_openers: tuple[str, ...] = (
+        "它",
+        "这个",
+        "那个",
+        "这种",
+        "那种",
+        "这样",
+        "那样",
+        "刚才",
+        "刚刚",
+    )
+    hanging_exceptions: tuple[str, ...] = ("那么", "这么", "那我们", "这我们")
+    weak_openers: tuple[str, ...] = (
+        "那",
+        "这",
+        "然后",
+        "所以",
+        "但是",
+        "而且",
+        "因为",
+        "接着",
+        "还有",
+        "就是",
+        "另外",
+    )
+    address_words: tuple[str, ...] = ("姐妹们", "家人们", "宝宝们", "大家")
+    min_chars: int = 8
+    max_chars: int = 60
+    weight_information: float = 0.5
+    weight_curiosity: float = 0.3
+    weight_independence: float = 0.2
 
 
 @dataclass(frozen=True, slots=True)

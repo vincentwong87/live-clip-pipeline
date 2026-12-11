@@ -41,6 +41,7 @@ from liveclip.core.config import (
     AsrConfig,
     CutConfig,
     DownloadConfig,
+    EntrypointConfig,
     GalleryConfig,
     LedgerConfig,
     MatchConfig,
@@ -111,6 +112,12 @@ def _analyze_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcom
     return analyze.run(ws, cfg, report)  # type: ignore[arg-type]
 
 
+def _entrypoint_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import entrypoint
+
+    return entrypoint.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
 #: 步骤注册表 —— 唯一注册点
 STEPS: dict[str, StepFn] = {
     "download": _download_run,
@@ -122,6 +129,7 @@ STEPS: dict[str, StepFn] = {
     "prescreen": _prescreen_run,
     "asr": _asr_run,
     "analyze": _analyze_run,
+    "entrypoint": _entrypoint_run,
 }
 
 
@@ -140,6 +148,7 @@ def step_config_class(step_name: str) -> type[object]:
         "prescreen": PrescreenConfig,
         "asr": AsrConfig,
         "analyze": AnalyzeConfig,
+        "entrypoint": EntrypointConfig,
     }
     if step_name not in mapping:
         raise KeyError(f"未知步骤：{step_name}（已注册：{', '.join(sorted(STEPS))}）")
