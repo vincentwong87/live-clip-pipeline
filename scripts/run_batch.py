@@ -20,6 +20,7 @@
       → 【人工关口：预选确认】—— 停下提示
       → run_copy.py
       → run_package.py
+      → run_step.py cleanup      ← 中间产出清理（出片完成即删，ADR-035 决策 4）
       → run_cover.py
       → run_upload_prepare.py
       → 【人工关口：上传点发布】—— 停下提示
@@ -72,6 +73,7 @@ STEP_PRESCREEN = "prescreen"
 STEP_ASR = "asr"
 STEP_ANALYZE = "analyze"
 STEP_ENTRYPOINT = "entrypoint"
+STEP_CLEANUP = "cleanup"
 STEP_CHAT_ANALYSIS = "chat_analysis"
 STEP_MERGE = "merge"
 STEP_RESEGMENT = "resegment"
@@ -460,6 +462,21 @@ def _build_steps(
             package_argv,
             "",
             [segments / "copy.json"],
+        ),
+        (
+            STEP_CLEANUP,
+            [
+                "scripts/run_step.py",
+                "cleanup",
+                "--root",
+                root,
+                "--config",
+                config,
+                "--session",
+                session,
+            ],
+            "",
+            [packaged],
         ),
         (
             STEP_COVER,

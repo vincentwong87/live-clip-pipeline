@@ -24,6 +24,7 @@ from liveclip.package import TitleOverlay
 __all__ = [
     "AnalyzeConfig",
     "AsrConfig",
+    "CleanupConfig",
     "ConfigError",
     "CopyConfig",
     "CutConfig",
@@ -254,10 +255,16 @@ class EntrypointConfig:
     :param min_tail_seconds: **候选之后 dense 区间至少要剩多少内容**（秒）。
         防止选点落在区间末尾 —— 那样切出来是空片。
         ⚠️ **只作用于放宽路径**（首选范围不受限）—— 首选范围本来就在区间头部
-    :param scan_frames: 是否扫帧做「起始帧非废帧」硬约束。
-        **扫帧要跑一次 ffmpeg 全场扫描（实测 67 分钟视频 1 分 42 秒）**，
-        纯本地零付费，但耗时明显 ⇒ 做成开关
-    :param sample_fps: 扫帧采样帧率（与 A-1 同一量级）
+    :param use_frame_signals: 是否启用「起始帧非废帧」硬约束。
+        ⚠️ **2026-12-11 语义变更**（ADR-035 决策 4，收口 T34）：
+        原名 ``scan_frames``、语义是「A-3 自己扫一遍全场」——
+        实测 67 分钟视频 **1 分 44 秒**，每场都付这个固定成本。
+        现在改成**读 A-1 落盘的 ``segments/frame_signals.json``**
+        （A-1 扫帧时顺手落盘，**零额外扫描**）⇒ **每场省一次全场扫描**。
+        ⚠️ 字段名一并改了（``scan_frames`` → ``use_frame_signals``）——
+        名字不匹配语义会误导后来人。**帧级信号文件不存在 ⇒ 该硬约束跳过**
+        （不是「通过」）
+    :param sample_fps: 采样帧率（读帧级信号时用不到；保留作兼容默认值）
     :param hanging_openers: **强悬空词表**（句首出现即否决）。
         句首代词/指示词（ADR-026 决策 2 的硬约束「无语义悬空」）。
         ⚠️ **只收多字指代词 + 「它」** —— 实测直播口语里单字「那/这」
@@ -279,7 +286,7 @@ class EntrypointConfig:
     head_window_seconds: float = 20.0
     fallback_to_whole_range: bool = True
     min_tail_seconds: float = 10.0
-    scan_frames: bool = True
+    use_frame_signals: bool = True
     sample_fps: float = 1.0
     hanging_openers: tuple[str, ...] = (
         "它",
@@ -313,6 +320,19 @@ class EntrypointConfig:
     weight_curiosity: float = 0.3
     weight_independence: float = 0.2
 
+
+@dataclass(frozen=True, slots=True)
+class CleanupConfig:
+    """中间产出清理的参数（ADR-035 决策 4 的清理纪律）。
+
+    :param enabled: **特性开关**（Q-3）。关掉时不删任何东西
+    :param targets: **删除目标白名单**（相对场次目录的路径）。
+        ⚠️ 白名单式硬编码在配置里，**不扫目录** ——
+        避免「顺手归档/删了交付物」。越出场次目录的路径会被拒绝。
+    """
+
+    enabled: bool = True
+    targets: tuple[str, ...] = ("segments/frame_signals.json",)
 
 @dataclass(frozen=True, slots=True)
 class PreselectConfig:

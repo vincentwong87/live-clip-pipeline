@@ -7,9 +7,10 @@
 ```
 data/sessions/<id>/segments/analysis_llm.json   ← A-2b（dense_ranges，相对段起点秒）
 data/sessions/<id>/segments/transcript.json     ← A-2a（句边界，全场绝对秒）
-data/sessions/<id>/segments/prescreen.json      ← A-1（段级帧信号）
+data/sessions/<id>/segments/prescreen.json      ← A-1（段级帧信号 + 段起点）
+data/sessions/<id>/segments/frame_signals.json  ← A-1（帧级信号，逐帧原值）
   │ ① 把 dense 区间从「相对段起点秒」换算成「全场绝对秒」
-  │ ② 扫帧算「起始帧是否废帧」（可关；关掉则该硬约束跳过）
+  │ ② 读帧级信号判「起始帧是否废帧」（可关；关掉则该硬约束跳过）
   │ ③ 按 dense 区间头几秒选点（句边界选点原语）
   ▼
 data/sessions/<id>/segments/entrypoints.json    ← 本步骤产出
@@ -19,17 +20,21 @@ data/sessions/<id>/segments/entrypoints.json    ← 本步骤产出
 在 6–8 分钟粗切段上零区分度（11/11 全 keep）。从 dense 区间**头**切入
 天然排除闲聊 —— dense 区间本身就是「口播在有效讲卖点」的区间。
 
-**帧信号的粒度问题**（A-3 的已知缺口）：
+**帧信号从哪来**（ADR-035 决策 4，收口 T34）：
 
 A-1 的 ``prescreen.json`` 只落了**段级** ratio，定位不到「某一句的起始帧」。
-⇒ 本步骤**自己扫一次帧**（复用 :mod:`liveclip.lowinfo` 原语 + A-1 的同一套
-阈值），拿到**句级**的低信息窗口位置。
+⇒ A-1 现在把**逐帧原值**顺手落盘到 ``frame_signals.json``（**零额外扫描**），
+本步骤读它替代自扫帧。
 
-⚠️ 扫帧成本实测：67 分钟视频 **1 分 42 秒**（ffmpeg signalstats 全场扫描）。
-纯本地零付费，但耗时明显 ⇒ 做成开关（``[steps.entrypoint] scan_frames``）。
+⚠️ **旧行为已移除**：A-3 原本自己扫一遍全场（实测 67 分钟 **1 分 44 秒**），
+现改成读 A-1 的落盘结果 ⇒ **每场省一次全场扫描**。
+
+⚠️ **「起始帧非废帧」的口径**（与 A-1 刻意不同）：
+A-1 判「整段废掉」⇒ 用**连续时长**；A-3 判「**这一帧**能不能当开头」
+⇒ **单帧黑闪即废** ⇒ 用**逐帧**判定。
 
 ⚠️ **「低头」判不了** —— A-1 的信号里没有「人低头」这个量（只有运动量与亮度）。
-本步骤的「非废帧」= **非黑场/非纯色/非连续低信息**，
+本步骤的「非废帧」= **非黑场/非纯色**，
 「低头」属人工抽检范畴（ADR-026 验证方式就是抽检）。
 """
 
@@ -52,6 +57,7 @@ from liveclip.entrypoint import (
     build_opening_criteria,
     select_entry_points,
 )
+from liveclip.framesignals import FRAME_SIGNALS_NAME, read_frame_signals
 
 __all__ = ["ENTRYPOINTS_NAME", "run"]
 
@@ -111,15 +117,16 @@ def run(
             "（A-2b 若全段判 keep 但没给卖点密集区间，说明该场没挑出可切内容）"
         )
 
-    # ── 扫帧（可关）───────────────────────────────────────────────────
+    # ── 帧级信号判定（可关）───────────────────────────────────────────
     frame_check = None
-    if cfg.scan_frames:
-        frame_check = _make_frame_check(ws, cfg, report)
+    if cfg.use_frame_signals:
+        frame_check = _make_frame_check(ws, report)
     else:
         report.warning(
             "entrypoint",
             "frames",
-            "未扫帧（entrypoint.scan_frames=false）——「起始帧非废帧」硬约束跳过",
+            "未启用帧级信号判定（entrypoint.use_frame_signals=false）"
+            "——「起始帧非废帧」硬约束跳过",
         )
 
     weights = HookWeights(
@@ -380,27 +387,45 @@ def _load_dense_ranges(
 
 def _make_frame_check(
     ws: Workspace,
-    cfg: EntrypointConfig,
     report: ReportWriter,
 ) -> FrameCheck | None:
-    """扫帧 → 造「起始帧是否非废帧」的判定函数。
+    """读帧级信号 → 造「起始帧是否非废帧」的判定函数。
 
-    **复用 A-1 的同一套阈值**：``dark_threshold`` / ``flat_threshold`` /
-    ``dead_min_run_seconds`` 从 ``prescreen.json`` 的 ``thresholds`` 段读
-    （**单一真相** —— 不在 A-3 里另立一套阈值）。
+    **读 A-1 的 ``frame_signals.json``**（ADR-035 决策 4）——
+    **不再自己扫全场**（旧实现实测 67 分钟要 1 分 44 秒）。
 
-    ⚠️ **扫帧失败不阻断** —— 缺该硬约束时**跳过**它（不否决任何候选），
+    **复用 A-1 的同一套阈值**：``dark_threshold`` / ``flat_threshold``
+    从 ``prescreen.json`` 的 ``thresholds`` 段读（**单一真相** ——
+    不在 A-3 里另立一套阈值）。
+
+    ⚠️ **帧级信号不可用时该硬约束跳过**（不否决任何候选），
     但要在报告里说清楚「跳过」不是「通过」。
     """
-    from liveclip.lowinfo import LowInfoError, measure_low_info
-
-    session_id = ws.session_id
-    source = ws.raw / f"{session_id}.mp4"
-    if not source.exists():
+    path = ws.segments / FRAME_SIGNALS_NAME
+    if not path.exists():
         report.warning(
             "entrypoint",
             "frames",
-            f"缺少回放文件 {source} ——「起始帧非废帧」硬约束跳过",
+            f"缺少 {FRAME_SIGNALS_NAME} ——「起始帧非废帧」硬约束跳过"
+            "（跑一次 prescreen 即可落盘；或 prescreen 关了扫帧）",
+        )
+        return None
+
+    try:
+        signals = read_frame_signals(path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        report.warning(
+            "entrypoint",
+            "frames",
+            f"帧级信号读取失败（不阻断，该硬约束跳过）：{exc}",
+        )
+        return None
+
+    if not signals:
+        report.warning(
+            "entrypoint",
+            "frames",
+            f"{FRAME_SIGNALS_NAME} 里没有采样点 ——「起始帧非废帧」硬约束跳过",
         )
         return None
 
@@ -408,42 +433,21 @@ def _make_frame_check(
     dark_threshold = thresholds.get("dark_threshold", 30.0)
     flat_threshold = thresholds.get("flat_threshold", 15.0)
 
-    try:
-        samples = measure_low_info(source, fps=cfg.sample_fps)
-    except LowInfoError as exc:
-        report.warning(
-            "entrypoint",
-            "frames",
-            f"扫帧失败（不阻断，该硬约束跳过）：{exc}",
-        )
-        return None
-
-    # **逐帧**的低信息点（暗帧或纯色帧）—— 「起始帧废帧」的判定粒度
-    #
-    # ⚠️ **与 A-1 的口径刻意不同**：A-1 判「整段废掉」，用**连续时长占比**
-    # （1 帧黑闪与 40s 黑屏意义天不同）；A-3 判「**这一帧**能不能当开头」，
-    # 单帧黑闪就该判废 —— 开头黑一下就是硬伤。
-    # ⇒ A-3 用**逐帧**判定，不套 A-1 的 `dead_min_run_seconds`。
-    dead_times = sorted(
-        {
-            round(frame.time, 3)
-            for frame in samples.frames
-            if frame.y_avg < dark_threshold or frame.contrast < flat_threshold
-        }
-    )
     report.success(
         "entrypoint",
         "frames",
-        f"扫帧完成：{len(samples.frames)} 个采样点，低信息点 {len(dead_times)} 个",
-        frames=len(samples.frames),
-        dead_points=len(dead_times),
+        f"帧级信号已读：{signals.frame_count} 帧（省一次全场扫描）",
+        frames=signals.frame_count,
+        source=FRAME_SIGNALS_NAME,
     )
 
     def frame_check(start: float) -> bool:
-        """该秒的起始帧是不是废帧。"""
-        # 采样点间隔 ≈ 1/fps ⇒ 容差取一个采样步长的一半
-        tolerance = 0.5 / max(cfg.sample_fps, 0.01)
-        return all(abs(time - start) > tolerance for time in dead_times)
+        """该秒的起始帧是不是废帧（逐帧口径）。"""
+        return not signals.is_dead_at(
+            start,
+            dark_threshold=dark_threshold,
+            flat_threshold=flat_threshold,
+        )
 
     return frame_check
 

@@ -39,6 +39,7 @@ from collections.abc import Callable
 from liveclip.core.config import (
     AnalyzeConfig,
     AsrConfig,
+    CleanupConfig,
     CutConfig,
     DownloadConfig,
     EntrypointConfig,
@@ -118,6 +119,12 @@ def _entrypoint_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOut
     return entrypoint.run(ws, cfg, report)  # type: ignore[arg-type]
 
 
+def _cleanup_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import cleanup
+
+    return cleanup.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
 #: 步骤注册表 —— 唯一注册点
 STEPS: dict[str, StepFn] = {
     "download": _download_run,
@@ -130,6 +137,7 @@ STEPS: dict[str, StepFn] = {
     "asr": _asr_run,
     "analyze": _analyze_run,
     "entrypoint": _entrypoint_run,
+    "cleanup": _cleanup_run,
 }
 
 
@@ -149,6 +157,7 @@ def step_config_class(step_name: str) -> type[object]:
         "asr": AsrConfig,
         "analyze": AnalyzeConfig,
         "entrypoint": EntrypointConfig,
+        "cleanup": CleanupConfig,
     }
     if step_name not in mapping:
         raise KeyError(f"未知步骤：{step_name}（已注册：{', '.join(sorted(STEPS))}）")

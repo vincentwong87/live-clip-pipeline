@@ -14,10 +14,17 @@ data/sessions/<id>/segments/plan.json          ← 粗切段（上游）
   │ ④ 硬淘汰段 → 软删除（移 clips/_rejected/）
   ▼
 data/sessions/<id>/segments/prescreen.json      ← 淘汰清单（本步骤产出）
+data/sessions/<id>/segments/frame_signals.json  ← 帧级信号（同一趟扫帧顺手落盘）
 ```
 
 **为什么在 chat 之前**：A-2（ASR + LLM）只对**存活段**跑（ADR-019 决策 2），
 A-1 前置就能省掉对明显废段的调用（ADR-024 背景）。
+
+**帧级信号落盘**（ADR-035 决策 4，收口 T34）：
+A-1 扫完全场 lowinfo 后，把**逐帧原值**顺手落盘（**零额外扫描**），
+A-3 的「起始帧非废帧」硬约束改读这个文件，不再自己扫全场
+（实测自扫全场要 1 分 44 秒 / 67 分钟）。
+⚠️ 落的是**原值不是判定** —— 阈值是业务判据（STD-004 §2），判定留给消费方算。
 
 **输入粒度 = 粗切段**（``plan.json`` 的 ``ledger.segments``）——
 A-1 跑在 chat 分析之前，拿不到款级片段（``dense.json`` 是 chat 之后才有的）。
@@ -39,6 +46,7 @@ from liveclip.core.errors import HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
+from liveclip.framesignals import FRAME_SIGNALS_NAME, write_frame_signals
 from liveclip.lowinfo import LowInfoSamples
 from liveclip.prescreen import (
     LowInfoView,
@@ -145,6 +153,10 @@ def run(ws: Workspace, cfg: PrescreenConfig, report: ReportWriter) -> StepOutcom
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(result.to_json(), encoding="utf-8")
 
+    # ── ⑤ 帧级信号落盘（同一趟扫帧的结果，零额外扫描）────────────────
+    # ADR-035 决策 4：A-3 复用这个文件替代自扫全场（省 1 分 44 秒 / 场）
+    frame_path = _write_frame_signals(ws, low_info, cfg, report)
+
     for item in result.rejected:
         report.success(
             "prescreen",
@@ -167,13 +179,54 @@ def run(ws: Workspace, cfg: PrescreenConfig, report: ReportWriter) -> StepOutcom
     return StepOutcome(
         status="warn" if result.flagged_count else "ok",
         exit_code=0,
-        artifacts=(out_path,),
+        artifacts=(out_path, frame_path) if frame_path else (out_path,),
         message=(
             f"预筛 {result.total_count} 段：保留 {result.kept_count}、"
             f"软标记 {result.flagged_count}、硬淘汰 {result.rejected_count}"
             f"（淘汰率 {result.reject_rate:.1%}，软删除 {moved} 段）"
         ),
     )
+
+
+def _write_frame_signals(
+    ws: Workspace,
+    low_info: LowInfoSamples,
+    cfg: PrescreenConfig,
+    report: ReportWriter,
+) -> Path | None:
+    """落盘帧级信号（ADR-035 决策 4）。
+
+    **零额外扫描** —— 直接序列化 A-1 已经测好的逐帧原值。
+
+    ⚠️ **测帧失败时落一个空文件**（而不是不落）——
+    下游（A-3）据此判定「帧级信号不可用」⇒ 该硬约束 ``skipped``，
+    而不是「读到旧文件」造成假信号。
+
+    :returns: 落盘路径；测帧失败返回 ``None``
+    """
+    if not low_info.frames:
+        report.warning(
+            "prescreen",
+            "frame-signals",
+            f"低信息测量无结果 —— 不落 {FRAME_SIGNALS_NAME}（下游「起始帧非废帧」将跳过）",
+        )
+        return None
+
+    path = ws.segments / FRAME_SIGNALS_NAME
+    write_frame_signals(
+        path,
+        times=[f.time for f in low_info.frames],
+        y_avgs=[f.y_avg for f in low_info.frames],
+        contrasts=[f.contrast for f in low_info.frames],
+        sample_fps=cfg.sample_fps,
+    )
+    report.success(
+        "prescreen",
+        "frame-signals",
+        f"帧级信号落盘：{len(low_info.frames)} 帧 → {FRAME_SIGNALS_NAME}",
+        frames=len(low_info.frames),
+    )
+    return path
 
 
 def _to_core_config(cfg: PrescreenConfig) -> CorePrescreenConfig:
