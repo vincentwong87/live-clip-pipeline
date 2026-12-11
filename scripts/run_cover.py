@@ -75,10 +75,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root)
+    ws = Workspace(root=args.root, session_id=args.session)
 
-    dense_path = ws.segments / args.session / "dense.json"
-    copy_path = ws.segments / args.session / "copy.json"
+    dense_path = ws.segments / "dense.json"
+    copy_path = ws.segments / "copy.json"
     if not dense_path.exists():
         print(f"硬失败：缺少款级清单 {dense_path}", file=sys.stderr)
         return EXIT_FAILED
@@ -125,8 +125,8 @@ def main(argv: list[str] | None = None) -> int:
                 key=key,
                 style=style,
                 copy_item=copy_item,
+                ws=ws,
                 root=args.root,
-                session=args.session,
                 cover_override=args.cover,
                 kaipai_session=args.kaipai_session,
                 dry_run=args.dry_run,
@@ -147,8 +147,8 @@ def _handle_one(
     key: str,
     style: dict[str, Any],
     copy_item: dict[str, Any],
+    ws: Workspace,
     root: Path,
-    session: str,
     cover_override: Path | None,
     kaipai_session: str,
     dry_run: bool,
@@ -180,11 +180,11 @@ def _handle_one(
     if dry_run:
         return
 
-    work_dir = root / "clips" / session / "_cover" / key
+    work_dir = ws.clips / "_cover" / key
     frame = pick_frame(clip, work_dir / "source.jpg")
     print(f"选中帧：{frame}")
 
-    dest = cover_override or (root / "clips" / session / "_packaged" / f"{key}.cover.jpg")
+    dest = cover_override or (ws.clips / "_packaged" / f"{key}.cover.jpg")
     out = generate_cover(
         frame,
         prompt,
@@ -199,7 +199,7 @@ def _resolve_clip(raw_path: str, root: Path) -> Path:
     """把 ``dense.json`` 里的切片路径解析成可用的绝对路径。
 
     ⚠️ ``dense.json`` 里的 path 是**相对仓库根**的（如
-    ``data/clips/20261207/_dense/676-718/clip_06.mp4``），而 ``--root``
+    ``data/sessions/20261207/clips/_dense/676-718/clip_06.mp4``），而 ``--root``
     本身可能就是 ``data`` ⇒ 直接拼 ``root / path`` 会得到 ``data/data/...``。
 
     ⇒ 候选顺序：绝对路径 → 仓库根相对 → root 相对 → root 的父目录相对。

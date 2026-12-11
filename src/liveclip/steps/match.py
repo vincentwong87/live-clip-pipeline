@@ -48,8 +48,8 @@ def run(ws: Workspace, cfg: MatchConfig, report: ReportWriter) -> StepOutcome:
             "embedding 依赖）。当前只支持 off / llm"
         )
 
-    replay_id = _replay_id(ws)
-    plan_path = ws.segments / replay_id / "plan.json"
+    replay_id = ws.session_id
+    plan_path = ws.segments / "plan.json"
     if not plan_path.exists():
         raise HardFailure(f"缺少切分计划 {plan_path}，请先跑 segment 步骤")
 
@@ -279,14 +279,3 @@ def _cleanup(tmp_root: Path) -> None:
 
     if tmp_root.exists():
         shutil.rmtree(tmp_root, ignore_errors=True)
-
-
-def _replay_id(ws: Workspace) -> str:
-    candidates = sorted(ws.segments.glob("*/plan.json")) if ws.segments.exists() else []
-    if not candidates:
-        raise HardFailure(f"{ws.segments} 下没有切分计划，请先跑 segment 步骤")
-    if len(candidates) > 1:
-        raise HardFailure(
-            f"{ws.segments} 下有多个切分计划（{', '.join(p.parent.name for p in candidates)}）"
-        )
-    return candidates[0].parent.name

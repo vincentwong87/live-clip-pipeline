@@ -8,14 +8,14 @@
 流程：
 
 ```
-data/raw/<id>.mp4
+data/sessions/<id>/raw/<id>.mp4
   │ ① 测帧间运动量（gap.py，信号检测器层）
   ▼
   │ ② 检空档段（组合策略层）
   ▼
   │ ③ 空档两端即款边界（切分逻辑层，共用）
   ▼
-segments/<id>/plan.json   ← 本步骤产出
+data/sessions/<id>/segments/plan.json   ← 本步骤产出
 ```
 
 **款号字段为空是正常的**（spec §3.3 环节 2）—— 匹配是后处理（ADR-007），
@@ -44,7 +44,7 @@ def run(ws: Workspace, cfg: SegmentConfig, report: ReportWriter) -> StepOutcome:
     :param cfg: 本步骤配置（阈值全在 config.toml）
     :param report: 报告写入器
     """
-    replay_id = _replay_id(ws)
+    replay_id = ws.session_id
     source = ws.raw / f"{replay_id}.mp4"
     if not source.exists():
         raise HardFailure(f"缺少回放文件 {source}，请先跑 download 步骤")
@@ -85,7 +85,7 @@ def run(ws: Workspace, cfg: SegmentConfig, report: ReportWriter) -> StepOutcome:
     except SegmentError as exc:
         raise HardFailure(f"切分结果校验失败: {exc}") from exc
 
-    out_path = ws.segments / replay_id / "plan.json"
+    out_path = ws.segments / "plan.json"
     save_plan(plan, out_path)
 
     for gap in gaps:
@@ -155,18 +155,6 @@ def _detect(source: Path, cfg: SegmentConfig) -> tuple[Gap, ...]:
         )
     except GapDetectionError as exc:
         raise HardFailure(f"空档检测失败: {exc}") from exc
-
-
-def _replay_id(ws: Workspace) -> str:
-    """从 ``data/raw/`` 里唯一的 mp4 推出回放 ID。"""
-    candidates = sorted(ws.raw.glob("*.mp4")) if ws.raw.exists() else []
-    if not candidates:
-        raise HardFailure(f"{ws.raw} 下没有回放文件，请先跑 download 步骤")
-    if len(candidates) > 1:
-        raise HardFailure(
-            f"{ws.raw} 下有多个回放（{', '.join(p.name for p in candidates)}），请用 --replay 指定"
-        )
-    return candidates[0].stem
 
 
 def _duration_of(source: Path) -> float:

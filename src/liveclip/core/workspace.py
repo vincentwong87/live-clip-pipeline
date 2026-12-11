@@ -10,7 +10,13 @@ STD-004 §1 的三条硬规定：
 
 ADR-003 决策 3 挂载点 1：路径由 ``Workspace`` 对象派生，将来加租户前缀只改一处。
 
-属性名与 plan §5.1 的目录树一一对应。
+**2.0 场次隔离**（ADR-018 决策 9 方案 B / plan §6.1）：``Workspace`` 显式携带
+``session_id``，场次内的中间态与交付态**全部内聚到** ``data/sessions/<id>/``。
+好处：多场并行互不覆盖、归档/删除 = 挪一个目录（原子）、身份显式（不再靠
+「目录里唯一的候选」推断 replay_id）。
+
+**账本不内聚**（plan §6.1 修正了 spec §2.2.1 的原文）：``data/ledger/`` 保持全局 ——
+查重（N-9）/ 上传幂等 / 删除回填（D-3）三个下游全是**跨场**的，按场次内聚会查不全。
 """
 
 from __future__ import annotations
@@ -26,37 +32,46 @@ class Workspace:
     """一次运行的落盘根。
 
     :param root: 数据根目录，如 ``data/``
+    :param session_id: 场次 ID（如 ``20261207``）。**必填** —— 场次内的落点全部
+        内聚在 ``data/sessions/<session_id>/`` 下，不显式给出就没法定位路径。
     :param tenant_id: 租户标识。V1 只有一个使用者，恒为 ``default``；
         字段存在的意义是**将来加租户前缀时不必逐处改路径**（ADR-003 决策 3）。
     """
 
     root: Path
+    session_id: str
     tenant_id: str = "default"
 
-    # ── plan §5.1 目录树，逐项对应 ──────────────────────────────────────────
+    # ── 场次内聚部分（ADR-018 决策 9 方案 B）────────────────────────────
+    @property
+    def session_dir(self) -> Path:
+        """本场次的根目录 —— 归档/删除就是挪这一个目录（原子）。"""
+        return self.root / "sessions" / self.session_id
+
     @property
     def raw(self) -> Path:
         """原始回放目录。"""
-        return self.root / "raw"
+        return self.session_dir / "raw"
 
     @property
     def segments(self) -> Path:
-        """切分计划目录（每场回放一个子目录）。"""
-        return self.root / "segments"
+        """切分计划目录（本场的 plan / analysis / dense / preselect）。"""
+        return self.session_dir / "segments"
 
     @property
     def clips(self) -> Path:
         """切片落盘目录。"""
-        return self.root / "clips"
+        return self.session_dir / "clips"
 
     @property
     def unmatched(self) -> Path:
         """缺口目录 —— 空档期与匹配不上的片段。"""
-        return self.root / "unmatched"
+        return self.session_dir / "unmatched"
 
+    # ── 全局部分（不内聚 —— 跨场共享）────────────────────────────────────
     @property
     def ledger(self) -> Path:
-        """账本目录（append-only）。"""
+        """账本目录（append-only）。**全局**，不按场次拆。"""
         return self.root / "ledger"
 
     @property

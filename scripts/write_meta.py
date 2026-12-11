@@ -4,7 +4,7 @@
 用法::
 
     uv run python scripts/write_meta.py \
-        --clip data/clips/20261207/_packaged/20261207@1153.000.mp4 \
+        --clip data/sessions/20261207/clips/_packaged/20261207@1153.000.mp4 \
         --ledger data/ledger/edited.json
 
 退出码：

@@ -36,7 +36,7 @@ def run(
     replay_id: str | None = None,
     url: str | None = None,
 ) -> StepOutcome:
-    """下载回放到 ``data/raw/<replay_id>.mp4``。
+    """下载回放到 ``data/sessions/<session_id>/raw/<replay_id>.mp4``。
 
     :param replay_id: 平台回放 ID。省略则取环境变量 ``LIVECLIP_REPLAY_ID``
     :param url: 回放直链。省略则取环境变量 ``LIVECLIP_REPLAY_URL``

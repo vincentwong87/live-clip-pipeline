@@ -4,9 +4,9 @@
 
 | 情况 | 落点 |
 |---|---|
-| 已确认款 | ``clips/<id>/<sku>/`` |
-| 待确认（只有候选、无确定款） | ``clips/<id>/_pending/<起>-<止>/`` |
-| 缺口（空档期） | ``unmatched/<id>/`` |
+| 已确认款 | ``sessions/<id>/clips/<sku>/`` |
+| 待确认（只有候选、无确定款） | ``sessions/<id>/clips/_pending/<起>-<止>/`` |
+| 缺口（空档期） | ``sessions/<id>/unmatched/<起>-<止>/`` |
 
 **这是主流程终点 —— 到这一步就该能出可用切片，款号字段为空**（plan §6.3）。
 
@@ -37,12 +37,12 @@ def run(ws: Workspace, cfg: CutConfig, report: ReportWriter) -> StepOutcome:
     :param cfg: 本步骤配置
     :param report: 报告写入器
     """
-    replay_id = _replay_id(ws)
+    replay_id = ws.session_id
     source = ws.raw / f"{replay_id}.mp4"
     if not source.exists():
         raise HardFailure(f"缺少回放文件 {source}，请先跑 download 步骤")
 
-    plan_path = ws.segments / replay_id / "plan.json"
+    plan_path = ws.segments / "plan.json"
     if not plan_path.exists():
         raise HardFailure(f"缺少切分计划 {plan_path}，请先跑 segment 步骤")
 
@@ -60,10 +60,10 @@ def run(ws: Workspace, cfg: CutConfig, report: ReportWriter) -> StepOutcome:
     for index, segment in enumerate(plan.ledger.segments, start=1):
         label = segment.style_code or f"{segment.start:.0f}-{segment.end:.0f}"
         if segment.style_code:
-            dest_dir = ws.clips / replay_id / segment.style_code
+            dest_dir = ws.clips / segment.style_code
         else:
             # 待确认：只有候选、无确定款（ADR-008 决策 3）
-            dest_dir = ws.clips / replay_id / "_pending" / label
+            dest_dir = ws.clips / "_pending" / label
 
         try:
             result = cut_clip(
@@ -95,7 +95,7 @@ def run(ws: Workspace, cfg: CutConfig, report: ReportWriter) -> StepOutcome:
     # ── 2. 缺口（空档期）→ unmatched/<id>/ ─────────────────────────────────
     for start, end in plan.unmatched:
         label = f"{start:.0f}-{end:.0f}"
-        dest_dir = ws.unmatched / replay_id / label
+        dest_dir = ws.unmatched / label
         try:
             result = cut_clip(
                 source,
@@ -136,16 +136,3 @@ def run(ws: Workspace, cfg: CutConfig, report: ReportWriter) -> StepOutcome:
         artifacts=tuple(artifacts),
         message=f"切出 {len(artifacts)} 段（款 {len(plan.ledger.segments)} + 缺口 {len(plan.unmatched)}）",
     )
-
-
-def _replay_id(ws: Workspace) -> str:
-    """从 ``segments/`` 下唯一的计划目录推出回放 ID。"""
-    candidates = sorted(ws.segments.glob("*/plan.json")) if ws.segments.exists() else []
-    if not candidates:
-        raise HardFailure(f"{ws.segments} 下没有切分计划，请先跑 segment 步骤")
-    if len(candidates) > 1:
-        raise HardFailure(
-            f"{ws.segments} 下有多个切分计划（{', '.join(p.parent.name for p in candidates)}），"
-            "请用 --replay 指定"
-        )
-    return candidates[0].parent.name

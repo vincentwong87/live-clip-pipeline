@@ -46,13 +46,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--preselect",
         default=None,
         type=Path,
-        help="预选择清单（默认 data/segments/<session>/preselect.json）",
+        help="预选择清单（默认 data/sessions/<session>/segments/preselect.json）",
     )
     parser.add_argument(
         "--items",
         default=None,
         type=Path,
-        help="款级清单（默认 data/segments/<session>/dense.json）—— 逐条试跑时用",
+        help="款级清单（默认 data/sessions/<session>/segments/dense.json）—— 逐条试跑时用",
     )
     parser.add_argument(
         "--submit",
@@ -110,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--copy",
         default=None,
         type=Path,
-        help="文案索引 JSON（默认 data/segments/<session>/copy.json）—— "
+        help="文案索引 JSON（默认 data/sessions/<session>/segments/copy.json）—— "
         "接进成片元数据（ADR-016 决策 2）",
     )
     parser.add_argument(
@@ -123,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root)
+    ws = Workspace(root=args.root, session_id=args.session)
 
     # ── 人工补 sku（ADR-013 V1 退化方案的落点）────────────────────────
     if args.set_sku:
@@ -155,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         items_path = args.items
         items = _load_items_from_dense(items_path)
     else:
-        items_path = args.preselect or (ws.segments / args.session / "preselect.json")
+        items_path = args.preselect or (ws.segments / "preselect.json")
         items = _load_items(items_path)
     if not items_path.exists():
         print(
@@ -192,14 +192,14 @@ def main(argv: list[str] | None = None) -> int:
         for item in items:
             item["style_code"] = args.sku
 
-    out_dir = ws.clips / args.session / "_packaged"
+    out_dir = ws.clips / "_packaged"
 
     # ── 环节 2.6 文案接线（ADR-016 决策 2）──────────────────────────
     # ⚠️ **文案必须在这里接进 package_many** —— 否则成片 meta 的
     # ``title`` 为空 ⇒ 环节 5 的 ``title 为空即停线`` 判据必然触发。
     # 取不到就留空（**不编造**）—— 由环节 4 记警告。
     copy_index: dict[str, Any] = {}
-    copy_path = args.copy or (ws.segments / args.session / "copy.json")
+    copy_path = args.copy or (ws.segments / "copy.json")
     if copy_path.exists():
         from liveclip.copy import load_copy_index
 

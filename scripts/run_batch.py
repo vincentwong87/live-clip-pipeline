@@ -148,11 +148,22 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str], str, li
     root = str(args.root)
     config = str(args.config)
     session = args.session
-    segments = args.root / "segments" / session
-    clips = args.root / "clips" / session
-    packaged = args.root / "clips" / session / "_packaged"
+    # 场次内聚（ADR-018 决策 9 方案 B）：全部落在 data/sessions/<session>/ 下
+    session_dir = args.root / "sessions" / session
+    segments = session_dir / "segments"
+    clips = session_dir / "clips"
+    packaged = clips / "_packaged"
 
-    download_argv = ["scripts/run_step.py", "download", "--root", root, "--config", config]
+    download_argv = [
+        "scripts/run_step.py",
+        "download",
+        "--root",
+        root,
+        "--config",
+        config,
+        "--session",
+        session,
+    ]
     if args.replay:
         download_argv += ["--replay", args.replay]
     if args.url:
@@ -188,13 +199,31 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str], str, li
         (STEP_DOWNLOAD, download_argv, "", []),
         (
             STEP_SEGMENT,
-            ["scripts/run_step.py", "segment", "--root", root, "--config", config],
+            [
+                "scripts/run_step.py",
+                "segment",
+                "--root",
+                root,
+                "--config",
+                config,
+                "--session",
+                session,
+            ],
             "",
-            [args.root / "raw"],
+            [session_dir / "raw"],
         ),
         (
             STEP_CUT,
-            ["scripts/run_step.py", "cut", "--root", root, "--config", config],
+            [
+                "scripts/run_step.py",
+                "cut",
+                "--root",
+                root,
+                "--config",
+                config,
+                "--session",
+                session,
+            ],
             "",
             [segments / "plan.json"],
         ),
@@ -310,7 +339,7 @@ def _stop_at_gate(gate: str, args: argparse.Namespace) -> None:
     """人工关口 —— **停下提示**，不代替人决策（ADR-015 决策 3）。"""
     print(f"\n⏸  【人工关口：{gate}】")
     if gate == GATE_PRESELECT:
-        print(f"   请人工确认预选名单：{args.root}/segments/{args.session}/preselect.json")
+        print(f"   请人工确认预选名单：{args.root}/sessions/{args.session}/segments/preselect.json")
         print("   确认后重跑：--resume-from copy")
     else:
         print("   请在平台上传并点「发布」（放行权在人）")

@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root)
+    ws = Workspace(root=args.root, session_id=args.session)
 
     try:
         cfg: CopyConfig = load_step_config(args.config, "copy", CopyConfig)

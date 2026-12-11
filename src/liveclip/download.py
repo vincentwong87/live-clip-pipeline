@@ -352,7 +352,7 @@ def fetch_replay(
     """分片下载回放到 ``dest``，支持断点续传与幂等跳过。
 
     :param url: 回放直链（mp4，带签名查询参数）
-    :param dest: 最终落盘路径，如 ``data/raw/<replay_id>.mp4``
+    :param dest: 最终落盘路径，如 ``data/sessions/<id>/raw/<replay_id>.mp4``
     :param chunk_bytes: 分片大小
     :param max_attempts: 单片重试上限（仅对可重试错误）
     :param backoff_base: 指数退避基数
@@ -586,7 +586,7 @@ def fetch_hls(
     分片签名到 2027 年 ⇒ 断点重跑无需重抓 m3u8。
 
     :param m3u8_url: HLS 主清单 URL（含 ``download=true``）
-    :param dest: 最终落盘路径，如 ``data/raw/<replay_id>.mp4``
+    :param dest: 最终落盘路径，如 ``data/sessions/<id>/raw/<replay_id>.mp4``
     :param user_agent: 请求 User-Agent（CDN 可能拒绝库默认 UA）
     :param verify: 落盘前校验回调（如 ffmpeg 完整解码）。为 None 则只查文件存在。
     :param timeout: 单片 HTTP 请求超时秒数
@@ -682,7 +682,7 @@ def fetch_hls(
     # 合并：ffmpeg concat demuxer（复用 run_ffmpeg，不自己 subprocess）
     # ⚠️ concat.txt 里必须写**绝对路径**：concat demuxer 会把相对路径当成
     # 相对 concat.txt 所在目录来解析，写相对路径会被拼成
-    # ``data/raw/xxx.parts/data/raw/xxx.parts/seg_00000.ts``（实测报错）。
+    # ``sessions/<id>/raw/xxx.parts/sessions/<id>/raw/xxx.parts/seg_00000.ts``（实测报错）。
     parts_dir_abs = parts_dir.resolve()
     concat_path = parts_dir / "concat.txt"
     concat_path.write_text(

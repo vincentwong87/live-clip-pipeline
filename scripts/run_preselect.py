@@ -10,7 +10,7 @@ CLI 薄壳：只做参数解析 + 退出码，不含业务逻辑（plan §3.1）
 
     # 指定分析文件与配额
     uv run python scripts/run_preselect.py --root data --session 20261207 \\
-      --analysis data/segments/20261207/analysis.json --quota 5
+      --analysis data/sessions/20261207/segments/analysis.json --quota 5
 
     # 只看会选哪些（不落盘）
     uv run python scripts/run_preselect.py --root data --session 20261207 --dry-run
@@ -53,13 +53,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--analysis",
         default=None,
         type=Path,
-        help="chat 分析 JSON（默认 data/segments/<session>/analysis.json）",
+        help="chat 分析 JSON（默认 data/sessions/<session>/segments/analysis.json）",
     )
     parser.add_argument(
         "--styles",
         default=None,
         type=Path,
-        help="款级片段清单（默认 data/segments/<session>/dense.json）",
+        help="款级片段清单（默认 data/sessions/<session>/segments/dense.json）",
     )
     parser.add_argument("--quota", default=None, type=int, help="配额（覆盖 config）")
     parser.add_argument(
@@ -83,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root)
+    ws = Workspace(root=args.root, session_id=args.session)
 
     try:
         cfg: PreselectConfig = load_step_config(args.config, "preselect", PreselectConfig)
@@ -96,8 +96,8 @@ def main(argv: list[str] | None = None) -> int:
         print("参数错误：--quota 不能为负", file=sys.stderr)
         return EXIT_USAGE
 
-    styles_path = args.styles or (ws.segments / args.session / "dense.json")
-    analysis_path = args.analysis or (ws.segments / args.session / "analysis.json")
+    styles_path = args.styles or (ws.segments / "dense.json")
+    analysis_path = args.analysis or (ws.segments / "analysis.json")
     ledger_path = ws.ledger / "edited.json"
     raw_path = ws.raw / f"{args.session}.mp4"
 
@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         print("\n（dry-run：未落盘）")
         return EXIT_OK
 
-    out_path = ws.segments / args.session / "preselect.json"
+    out_path = ws.segments / "preselect.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(report.to_json(), encoding="utf-8")
     print(f"\n待审清单已写入 {out_path}")

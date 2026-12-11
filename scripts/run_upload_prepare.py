@@ -133,7 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root)
+    ws = Workspace(root=args.root, session_id=args.session)
 
     try:
         cfg: UploadConfig = load_step_config(args.config, "upload", UploadConfig)
@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_USAGE
 
-    packaged_dir = ws.clips / args.session / "_packaged"
+    packaged_dir = ws.clips / "_packaged"
     if not packaged_dir.exists():
         print(f"硬失败：待审目录不存在 {packaged_dir}", file=sys.stderr)
         return EXIT_FAILED

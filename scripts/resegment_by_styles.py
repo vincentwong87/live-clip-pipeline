@@ -52,8 +52,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="只列计划，不切")
     args = parser.parse_args(argv)
 
-    ws = Workspace(root=args.root)
-    seg_dir = ws.segments / args.session
+    ws = Workspace(root=args.root, session_id=args.session)
+    seg_dir = ws.segments
     analysis_path = seg_dir / "analysis.json"
     if not analysis_path.exists():
         print(f"硬失败：缺少 {analysis_path}", file=sys.stderr)
@@ -70,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"硬失败：缺少源回放 {source}", file=sys.stderr)
         return 1
 
-    out_root = ws.clips / args.session / "_dense"
+    out_root = ws.clips / "_dense"
     manifest: list[dict[str, Any]] = []
     failed = 0
 

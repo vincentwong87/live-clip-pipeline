@@ -936,13 +936,13 @@ def run_copy(
     :param ws: 落盘根
     :param cfg: 本步骤配置
     :param report: 报告写入器
-    :param session_id: 场次 ID。空则自动发现（``segments/*/analysis.json``）
+    :param session_id: 场次 ID。空则用 ``ws.session_id``（**场次已显式**，不再目录推断）
     :param smartedit_lang: ``smartedit`` 的 ``lang`` 参数（判定链第 1 级）
     :param client: LLM 客户端。None ⇒ 用 MiniMax 既有客户端
     :param dry_run: True 时**不调 LLM、不落盘**，只打印将要生成什么
     """
-    session = session_id or _discover_session(ws)
-    seg_dir = ws.segments / session
+    session = session_id or ws.session_id
+    seg_dir = ws.segments
     analysis_path = seg_dir / "analysis.json"
     preselect_path = seg_dir / "preselect.json"
 
@@ -1149,20 +1149,6 @@ def load_copy_index(path: Path) -> dict[str, CopyItem]:
             out[item.style_code] = item
         out[str(item.style_index)] = item
     return out
-
-
-def _discover_session(ws: Workspace) -> str:
-    """从 ``segments/*/analysis.json`` 找场次 ID。"""
-    if not ws.segments.exists():
-        raise HardFailure(f"{ws.segments} 不存在")
-    candidates = sorted(p.parent.name for p in ws.segments.glob("*/analysis.json") if p.is_file())
-    if not candidates:
-        raise HardFailure(f"{ws.segments} 下没有 analysis.json，请先跑 chat 分析")
-    if len(candidates) > 1:
-        raise HardFailure(
-            f"{ws.segments} 下有多个场次（{', '.join(candidates)}）—— 请显式指定 --session"
-        )
-    return candidates[0]
 
 
 def _selected_style_indexes(preselect_path: Path) -> list[int]:

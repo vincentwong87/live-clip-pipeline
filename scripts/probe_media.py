@@ -3,8 +3,8 @@
 
 用法::
 
-    uv run python scripts/probe_media.py data/raw/replay.mp4
-    uv run python scripts/probe_media.py data/raw/replay.mp4 --json-only
+    uv run python scripts/probe_media.py data/sessions/<id>/raw/replay.mp4
+    uv run python scripts/probe_media.py data/sessions/<id>/raw/replay.mp4 --json-only
 
 用途：spec §3.3 环节 1 的判据「文件可完整解码 + 时长与平台显示一致（≤2s）」，
 以及环节 3 的「无音轨 = 硬失败」。

@@ -9,12 +9,12 @@
 用法::
 
     # 单跑一步
-    uv run python scripts/run_step.py segment --root data
-    uv run python scripts/run_step.py cut --root data
+    uv run python scripts/run_step.py segment --root data --session 20261207
+    uv run python scripts/run_step.py cut --root data --session 20261207
 
     # 串起来（人是编排器）
-    uv run python scripts/run_step.py segment --root data \\
-      && uv run python scripts/run_step.py cut --root data
+    uv run python scripts/run_step.py segment --root data --session 20261207 \\
+      && uv run python scripts/run_step.py cut --root data --session 20261207
 
     # 看有哪些步骤
     uv run python scripts/run_step.py --list
@@ -57,6 +57,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="配置文件路径（默认 config.toml）",
     )
     parser.add_argument("--report", default=None, type=Path, help="运行报告输出路径")
+    parser.add_argument(
+        "--session",
+        required=True,
+        help="场次 ID（如 20261207）—— 场次内落点全在 data/sessions/<session>/ 下",
+    )
     parser.add_argument("--replay", default=None, help="回放 ID（download 步骤用）")
     parser.add_argument("--url", default=None, help="回放直链（download 步骤用）")
     parser.add_argument(
@@ -75,15 +80,15 @@ def main(argv: list[str] | None = None) -> int:
         for name in sorted(STEPS):
             print(f"  {name}")
         print("\n编排由人做 —— 用 shell && 串：")
-        print("  uv run python scripts/run_step.py segment --root data \\")
-        print("    && uv run python scripts/run_step.py cut --root data")
+        print("  uv run python scripts/run_step.py segment --root data --session <id> \\")
+        print("    && uv run python scripts/run_step.py cut --root data --session <id>")
         return EXIT_OK
 
     if not args.step:
         print("参数错误：未指定步骤名（用 --list 查看）", file=sys.stderr)
         return EXIT_USAGE
 
-    ws = Workspace(root=args.root)
+    ws = Workspace(root=args.root, session_id=args.session)
 
     try:
         config_cls = step_config_class(args.step)
