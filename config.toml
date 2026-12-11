@@ -227,6 +227,38 @@ weight_information = 0.5
 weight_curiosity = 0.3
 weight_independence = 0.2
 
+[steps.subclip]
+# 阶段 1 收尾：续切（按 dense_ranges 精切）（ADR-035）
+# **纯本地 ffmpeg 切分，零模型调用、零云端调用、零付费**
+#
+# 核心语义（ADR-035）：
+#   续切 = 按 dense_ranges 精切，**dense 之外不产出**（段内筛除 = 续切本身）
+#   切点**吸附句边界**（N-12）—— dense 边界实测 36/56 落在句中
+#   verdict **让渡** dense_ranges（续切只读 dense_ranges）
+#   复用 cut_range，产出落 clips/_dense/
+
+# ── 特性开关（Q-3：每个新能力可独立开关）──────────────────────────
+enabled = true
+
+# **最短子片段时长**（秒）。吸附句边界后仍短于此 ⇒ 与相邻 dense 合并或丢弃。
+# ⚠️ 这是业务判据（改「多短的片段算废」= 改产品定义，STD-002）⇒ 人审。
+# ⚠️ 实测依据（真实回放 56 个 dense 区间，吸附后时长）：
+#   min 10.2s / p25 25.5s / 中位 44.0s / max 115.0s
+#   ⇒ **默认 5s 不触发任何丢弃**（0 个区间被丢）。
+#   留这个阈值是防「上游给出一堆 1 句碎片」，不是为了现在砍东西
+min_duration_seconds = 5.0
+
+# 是否合并同段内**重叠**的 dense 区间。
+# ⚠️ 实测重叠率不低：56 个区间里 **14 对**吸附后头尾重叠，最大重叠 **54.5s**
+# ⇒ 不合并会切出重复素材（ADR-035「最可能错的地方」3）
+merge_overlaps = true
+
+# 切分参数（与 [steps.cut] 同口径）
+reencode = true
+preset = "veryfast"
+crf = 20
+audio_codec = "aac"
+
 [steps.cleanup]
 # 中间产出清理（ADR-035 决策 4 的清理纪律）
 #

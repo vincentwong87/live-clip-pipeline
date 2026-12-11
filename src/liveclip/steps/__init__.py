@@ -48,6 +48,7 @@ from liveclip.core.config import (
     MatchConfig,
     PrescreenConfig,
     SegmentConfig,
+    SubclipConfig,
 )
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
@@ -119,6 +120,12 @@ def _entrypoint_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOut
     return entrypoint.run(ws, cfg, report)  # type: ignore[arg-type]
 
 
+def _subclip_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import subclip
+
+    return subclip.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
 def _cleanup_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
     from liveclip.steps import cleanup
 
@@ -137,6 +144,7 @@ STEPS: dict[str, StepFn] = {
     "asr": _asr_run,
     "analyze": _analyze_run,
     "entrypoint": _entrypoint_run,
+    "subclip": _subclip_run,
     "cleanup": _cleanup_run,
 }
 
@@ -157,6 +165,7 @@ def step_config_class(step_name: str) -> type[object]:
         "asr": AsrConfig,
         "analyze": AnalyzeConfig,
         "entrypoint": EntrypointConfig,
+        "subclip": SubclipConfig,
         "cleanup": CleanupConfig,
     }
     if step_name not in mapping:

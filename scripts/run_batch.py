@@ -13,6 +13,7 @@
       → run_step.py asr           ← A-2a 本地 ASR 转写（ADR-033）
       → run_step.py analyze       ← A-2b LLM 理解（ADR-034）
       → run_step.py entrypoint    ← A-3 切入点选择（ADR-026）
+      → run_step.py subclip       ← 续切：按 dense_ranges 精切（ADR-035）
       → run_chat_analysis.py
       → merge_chat_analysis.py
       → resegment_by_styles.py
@@ -73,6 +74,7 @@ STEP_PRESCREEN = "prescreen"
 STEP_ASR = "asr"
 STEP_ANALYZE = "analyze"
 STEP_ENTRYPOINT = "entrypoint"
+STEP_SUBCLIP = "subclip"
 STEP_CLEANUP = "cleanup"
 STEP_CHAT_ANALYSIS = "chat_analysis"
 STEP_MERGE = "merge"
@@ -399,6 +401,25 @@ def _build_steps(
                 segments / "analysis_llm.json",
                 segments / "transcript.json",
                 segments / "prescreen.json",
+            ],
+        ),
+        (
+            STEP_SUBCLIP,
+            [
+                "scripts/run_step.py",
+                "subclip",
+                "--root",
+                root,
+                "--config",
+                config,
+                "--session",
+                session,
+            ],
+            "",
+            [
+                segments / "analysis_llm.json",
+                segments / "transcript.json",
+                segments / "plan.json",
             ],
         ),
         (

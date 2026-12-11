@@ -39,6 +39,7 @@ __all__ = [
     "PreselectConfig",
     "ScanConfig",
     "SegmentConfig",
+    "SubclipConfig",
     "UploadConfig",
     "load_config",
     "load_step_config",
@@ -333,6 +334,41 @@ class CleanupConfig:
 
     enabled: bool = True
     targets: tuple[str, ...] = ("segments/frame_signals.json",)
+
+
+@dataclass(frozen=True, slots=True)
+class SubclipConfig:
+    """阶段 1 收尾：续切（按 dense_ranges 精切）的参数（ADR-035）。
+
+    ⚠️ **最短子片段阈值是业务判据** —— 改「多短的片段算废」等于改
+    「什么样的片段值得出片」，属产品定义（STD-002），必须人审。
+
+    :param enabled: **特性开关**（Q-3：每个新能力可独立开关）。
+        关掉时步骤直接跳过，不改动任何文件
+    :param min_duration_seconds: **最短子片段时长**（秒）。
+        吸附句边界后仍短于此的子片段 ⇒ 与相邻 dense 合并或丢弃（合并优先）。
+
+        ⚠️ **实测依据**（2026-12-11，真实回放 56 个 dense 区间）：
+        吸附句边界后子片段时长 min 10.2s / p25 25.5s / 中位 44.0s / max 115.0s
+        ⇒ **默认 5s 不触发任何丢弃**（0 个区间被丢）。留这个阈值是防
+        「上游给出一堆 1 句碎片」的情况，不是为了现在砍东西
+    :param merge_overlaps: 是否合并同段内**重叠**的 dense 区间。
+        ⚠️ **实测重叠率不低**：56 个区间里 **14 对**吸附后头尾重叠，
+        最大重叠 **54.5s** ⇒ 不合并会切出重复素材（ADR-035「最可能错的地方」3）
+    :param reencode: True = 重编码（切点精确）；False = 流复制（快但受关键帧限制）
+    :param preset: ffmpeg 编码预设
+    :param crf: ffmpeg 质量参数（越小越好）
+    :param audio_codec: 音频编码
+    """
+
+    enabled: bool = True
+    min_duration_seconds: float = 5.0
+    merge_overlaps: bool = True
+    reencode: bool = True
+    preset: str = "veryfast"
+    crf: int = 20
+    audio_codec: str = "aac"
+
 
 @dataclass(frozen=True, slots=True)
 class PreselectConfig:
