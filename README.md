@@ -95,11 +95,15 @@ uv run python scripts/archive_session.py --session <场次ID>
 | 类别 | 路径 | 处置 |
 |---|---|---|
 | **持久** | `data/ledger/` | **本地保留，不入 git**（含真实 video_id / 款号 / 发布记录） |
-| **交付** | `data/clips/<replay_id>/_packaged/`、`data/reports/` | 本地保留 |
-| **中间** | `data/raw/<replay_id>.mp4`、`data/segments/`、`data/clips/<replay_id>/_dense`/`_pending`/`_cover`、`data/unmatched/` | 默认归档，`--purge` 删 |
+| **交付** | `data/sessions/<session_id>/clips/_packaged/`、`data/reports/` | 本地保留 |
+| **中间** | `data/sessions/<session_id>/raw/<replay_id>.mp4`、`segments/`、`clips/_dense`/`_pending`/`_cover`、`unmatched/` | 默认归档，`--purge` 删 |
 | **缓存** | `data/cache/` | 可再生，随时可删 |
 
-**归档**：`scripts/archive_session.py --session <replay_id>` 把中间态挪进 `data/archive/<replay_id>/`，保留 `_packaged` + `ledger` + `reports`。
+**场次内聚**（2.0，ADR-018 决策 9）：一场直播的所有中间态与交付态都在
+`data/sessions/<session_id>/` 下 —— 多场并行互不覆盖，归档/删除 = 挪一个目录。
+**账本 `data/ledger/` 保持全局**（查重 / 上传幂等 / 删除回填都是跨场的）。
+
+**归档**：`scripts/archive_session.py --session <session_id>` 把中间态挪进 `data/archive/<session_id>/`，保留 `_packaged` + `ledger` + `reports`。
 
 **路径约定**：所有 CLI 的 `--root` 默认 `data`，不在仓库根另建数据目录。
 文件命名规则（`<replay_id>.mp4` / `<起>-<止>`）属各步骤业务语义，不由 `Workspace` 派生。

@@ -56,7 +56,7 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 
 - 输入：款号 + `copy.json` 的文案（title/description 提炼钩子）。
 - 调用：开拍 `chat` 出图（RES-006 已实测，15 豆/次），复用既有提示词模板。
-- 输出：`data/clips/<id>/_packaged/<key>.cover.jpg`（`scale=1080:1920`）。
+- 输出：`data/sessions/<id>/clips/_packaged/<key>.cover.jpg`（`scale=1080:1920`）。
 - 提示词遵循 ADR-017 与 RES-006 §7 的合规红线（功效黑名单、纹样寓意松绑边界）。
 
 ### 决策 4：上传错峰定时 = 每天最多 1 个，中午/晚上交替
@@ -112,7 +112,8 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 
 ### 决策 9：session 身份显式传递（方案 A）+ 归档纪律（方案 C）；目录重构（方案 B）留 2.0（2026-12-10 更新）
 
-**问题**（03 发现）：`run_step.py` 没有 `--session` 参数，`segment`/`cut` 的 `replay_id` 靠「目录唯一候选」推断（ADR-006 设计），一旦 `data/raw/` 或 `data/segments/` 同时存在两场就硬失败，而 `run_batch` 明明知道 `--session` 却传不下去。
+**问题**（03 发现，2026-12-10）：`run_step.py` 没有 `--session` 参数，`segment`/`cut` 的 `replay_id` 靠「目录唯一候选」推断（ADR-006 设计），一旦 `data/raw/` 或 `data/segments/` 同时存在两场就硬失败，而 `run_batch` 明明知道 `--session` 却传不下去。
+> **✅ 2.0 已解决**（2026-12-11，commit `64354ba`）：方案 A（显式传参）+ 方案 B（目录内聚）一并落地 —— `run_step.py` 加 `--session`，4 个步骤的目录推断函数全部删除，落点改为 `data/sessions/<id>/`。
 
 | 方案 | 做法 | 定性 |
 |---|---|---|
