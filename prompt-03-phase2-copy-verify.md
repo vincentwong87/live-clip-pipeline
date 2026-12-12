@@ -523,3 +523,46 @@ RES-021 发现 dense 覆盖 −34.5% ⇒ 子片段 41→39、组 16→20（每�
 
 阈值定后，用新值重跑一次 `subcopy`（Flash+low，全量），验证 Top3 覆盖 + 质量，
 更新 RES-021 §4.3 的组数对比（20 组 → 新组数）。
+
+---
+
+## 17. 追加指令（2026-12-12 晚，02 拍板 —— gap=50 + 孤组丢弃+标注）
+
+依据：RES-022 §7/§8（用户 2026-12-12 22:43 拍板）。
+
+### 17.1 定案
+
+- `group_gap_seconds = 50`（**否决 54.5**——它是对单场跳变点的 0.5s 过拟合，证据里
+  `gap=55` 结果完全一样，换场即失效；50 是稳健整档）。
+- 孤组（卖点并集 `< 3`）**丢弃成片 + 卖点词标注进 gate 报告**（**不静默丢**）。
+
+### 17.2 改动清单（先做，纯本地 0 LLM）
+
+1. `config.toml` L441 `group_gap_seconds = 30.0` → `50.0`。
+2. `copy.py` `group_subclips_into_adjacent_groups` 默认 `gap_seconds=30.0` → `50.0`
+   （与 config 保持一致）。
+3. `subcopy.py` `run()`：在 `group_subclips_into_adjacent_groups`（约 L126）之后、
+   `build_style_inputs`（约 L144）之前，加**孤组过滤**：
+   - 判据：`len(group.selling_points) < 3`（**用并集数判定，不依赖 select_top 的兜底抽词**）；
+   - 动作：孤组**不进入** `build_style_inputs`（不产出文案 / 不产出成片）；
+   - 标注：收集每个孤组的 `{style_index, start, end, selling_points}`，落盘进一个
+     **gate 可见的产物**（`copy.json` 加 `orphan_groups` 字段，或单独 `orphan_groups.json`
+     —— 落点由你定，但必须**随产出一起落盘、gate 人工复核可见**，不静默丢）。
+
+### 17.3 重跑验证（改完再跑，Flash+low 全量）
+
+1. 重跑 `subcopy`（Flash+low 全量）。
+2. 预期：**20 组 → 15 组产出**（gap=50 时 16 组 − 1 孤组）。
+3. 验证：每组 Top3 全覆盖（≥3）、孤组清单含「衣服是衬人的」、token/耗时落盘。
+4. 更新 RES-021 §4.3 组数对比（20 → 15）。
+
+### 17.4 测试
+
+- 孤组丢弃是**新增逻辑**，需补测 → 整理成 proposal 交 04，**不自己改测试断言**。
+- 更新 `handoff-04-phase2-text-tests.md` 补测清单。
+
+### 17.5 红线
+
+- 改代码部分 **0 LLM**；重跑才调 LLM（~15 组 Flash+low，量级安全）。
+- 撞 429 立即停、回报 02、**不硬扛**。
+- 分开 commit：代码归代码、文档归文档。
