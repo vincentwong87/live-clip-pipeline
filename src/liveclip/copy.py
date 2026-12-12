@@ -45,7 +45,8 @@ import itertools
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +55,7 @@ from liveclip.core.errors import HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
-from liveclip.glossary import Glossary, default_glossary
+from liveclip.glossary import Glossary, default_glossary, load_cover_forbidden
 from liveclip.match import LLMUsage
 
 __all__ = [
@@ -75,6 +76,7 @@ __all__ = [
     "SubClipSpan",
     "TermFix",
     "UsageClient",
+    "apply_cover_forbidden",
     "apply_term_fixes",
     "build_payloads",
     "build_prompt",
@@ -82,6 +84,7 @@ __all__ = [
     "build_style_prompt",
     "check_style_copy",
     "correct_terms",
+    "default_cover_forbidden",
     "detect_material_language",
     "detect_transcript_language",
     "generate",
@@ -90,11 +93,13 @@ __all__ = [
     "load_copy_index",
     "make_minimax_client",
     "make_usage_client",
+    "merge_cover_flags",
     "parse_style_response",
     "parse_subclip_spans",
     "parse_transcript_sentences",
     "resolve_language",
     "run_copy",
+    "scan_cover_forbidden",
     "scan_risk",
     "select_top_selling_points",
     "validate",
@@ -355,6 +360,8 @@ _RISK_RELIGION_ROYAL = "宗教王室"
 _RISK_ABSOLUTE = "绝对化"
 _RISK_FORTUNE = "寓意变功效"
 _RISK_UNSOURCED = "无源数字"
+#: **封面禁词**（标题层）—— ADR-016 决策 8 / STD-005 §4.5
+_RISK_COVER = "封面禁词"
 
 
 def _latin_pattern(term: str) -> re.Pattern[str]:
@@ -420,6 +427,107 @@ def _match_term(lowered: str, term: str) -> bool:
     if term.isascii():
         return bool(_latin_pattern(term).search(lowered))
     return term in lowered
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 封面禁词（标题层）—— ADR-016 决策 8 / STD-005 §4.5
+# ══════════════════════════════════════════════════════════════════════════
+#
+# ⚠️ **与「素材禁传词」是两回事**（这正是 03 首版搞错的地方）：
+#
+# | 词类 | 作用层 | 处理 |
+# |---|---|---|
+# | 素材禁传（价格 / 供应商 / 工厂…） | 素材层 | 整句剔除，**视频也不能讲**（spec §4.1 隐私红线） |
+# | 封面禁词（供应链 / 爆款 / 姆米…） | **标题层** | 素材**保留**，只机械校验 ``title`` → ``risk_flags`` |
+#
+# ⇒ 视频里能讲（真实工艺描述 / 营销话术），写进封面标题才显 low / 触发审核。
+# ⇒ **只标注、不改写、不硬拦**（ADR-016 决策 6 / 决策 8）。
+# ⇒ **范围 = 只拦 title**（``description`` 不拦）。
+
+
+def scan_cover_forbidden(
+    title: str,
+    forbidden: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """扫**封面禁词**（标题层）—— **只标注不改写、不硬拦**。
+
+    :param title: 标题文本。**只查 title**，``description`` 不查
+    :param forbidden: 禁词表（STD-005 §4.5，由
+        :func:`liveclip.glossary.load_cover_forbidden` 加载）
+    :return: 命中项，形如 ``"封面禁词:爆款"``；无命中返回空元组
+
+    ⚠️ **中文走子串匹配**（无词边界概念）——「爆款」命中「爆款连衣裙」。
+    ⚠️ **与 :func:`scan_risk` 的结果独立** —— STD-005 §4.5 明确
+    「两者独立判断、叠加标注」（例：``30 姆米`` 同时触 §4.2 无源数字 +
+    §4.5 封面禁词）。
+    """
+    if not title or not forbidden:
+        return ()
+    hits: list[str] = []
+    seen: set[str] = set()
+    for word in forbidden:
+        token = word.strip()
+        if not token or token in seen:
+            continue
+        if token in title:
+            seen.add(token)
+            hits.append(f"{_RISK_COVER}:{token}")
+    return tuple(hits)
+
+
+@lru_cache(maxsize=1)
+def default_cover_forbidden() -> tuple[str, ...]:
+    """默认封面禁词表（STD-005 §4.5）—— **带缓存**，IO 只发生一次。
+
+    ⚠️ **给「拿不到配置」的调用点用**（1.0 链路没有 glossary 配置项）。
+    2.0 步骤层**显式加载**（走 ``SubCopyConfig.glossary_path``，同一份文档
+    的 §4.5 小节），不靠这个默认值。
+    """
+    return load_cover_forbidden()
+
+
+def merge_cover_flags(
+    title: str,
+    forbidden: Sequence[str] = (),
+    existing: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """把**封面禁词**命中并入已有的 ``risk_flags``。
+
+    :param title: 标题文本（**只查 title**，``description`` 不查）
+    :param forbidden: 禁词表（STD-005 §4.5）
+    :param existing: 已有标注（``scan_risk`` 的结果等）
+    :return: 合并后的标注元组（**去重、保序**）
+
+    ⚠️ **只标注不改写、不硬拦**（ADR-016 决策 6 / 决策 8）—— 命中不删词、
+    不改标题，交人复核。
+    """
+    merged = list(existing)
+    for hit in scan_cover_forbidden(title, forbidden):
+        if hit not in merged:
+            merged.append(hit)
+    return tuple(merged)
+
+
+def apply_cover_forbidden(
+    item: StyleCopy,
+    forbidden: Sequence[str] = (),
+) -> StyleCopy:
+    """给一条文案补上**封面禁词**标注（**只标注不改写、不硬拦**）。
+
+    ⚠️ **只查 ``title``** —— ``description`` 不查（ADR-016 决策 8：
+    作用层 = 标题层）。
+
+    ⚠️ **与既有的合规词表标注（``scan_risk``）叠加**，两者独立
+    （STD-005 §4.5：「两者独立判断、叠加标注」）。
+
+    :param item: 原文案
+    :param forbidden: 禁词表
+    :return: **新**文案（``risk_flags`` 追加封面禁词命中）；无命中时原样返回
+    """
+    hits = scan_cover_forbidden(item.title, forbidden)
+    if not hits:
+        return item
+    return replace(item, risk_flags=merge_cover_flags(item.title, forbidden, item.risk_flags))
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -590,30 +698,21 @@ _FACT_FORBIDDEN_PATTERNS: tuple[str, ...] = (
     "供应商",
     "货号",
     "代发",
-    # ── 2.0 补充（RES-019 真跑取证发现，原表漏了）──────────────────
-    # ⚠️ **卖点词层也会外传**（Top3 卖点是「模型照抄的原话」）⇒
-    # 禁传词表必须同时覆盖「供应商 / 商业」与「销量」两类。
-    # 供应链：供应商信息（spec §4.1「供应商」）
-    "供应链",
-    "供货",
-    "薄利多销",
-    # 销量 / 爆款：销量信息（spec §4.1「销量」）
-    "爆款",
-    "卖爆",
-    "全部包掉",
 )
 
-#: **无源数字指标**（STYLE 模板规则 8）—— 只用于**卖点词**过滤，
-#: **不用于句子级剔除**（整句剔掉会连带丢掉可用的卖点素材）。
+#: ⚠️ **本表只放「隐私 / 合规红线」词**（spec §4.1）—— 视频也不能讲、素材层
+#: 整句剔除。
 #:
-#: ⚠️ 为什么分开：卖点列表说「只覆盖这几个卖点」，若列表里出现「姆米」，
-#: 模型既被要求覆盖它、又被规则 8 禁止写它 ⇒ 自相矛盾 ⇒ 在词层拦掉。
-_METRIC_FORBIDDEN_PATTERNS: tuple[str, ...] = (
-    "姆米",
-    "克重",
-    "透气率",
-    "抗菌率",
-)
+#: **营销调性词不在此表**（ADR-016 决策 8）：``供应链`` / ``供货`` /
+#: ``薄利多销`` / ``爆款`` / ``卖爆`` / ``全部包掉`` / ``姆米`` / ``克重`` /
+#: ``透气率`` / ``抗菌率`` —— 这些**视频里能讲**（真实工艺描述 / 营销话术），
+#: 只在**封面标题**层禁写 ⇒ 归 STD-005 §4.5「封面禁词」，由
+#: :func:`liveclip.glossary.load_cover_forbidden` 加载，命中只标注
+#: ``risk_flags``（**只标注不改写、不硬拦**）。
+#:
+#: ⚠️ **教训（ADR-016 决策 8）**：03 首版把封面禁词错当素材禁传词写进了
+#: 本表 ⇒ 主播讲「供应链 / 爆款」的素材被整句剔除、组 3 变空组。
+#: 根因 = 没区分「隐私红线」（视频也不能讲）与「营销调性词」（仅封面不能写）。
 
 
 def _fact_is_exposable(summary: str) -> bool:
@@ -1174,6 +1273,9 @@ def run_copy(
         flags = scan_risk(
             f"{generated.title}\n{generated.description}\n{' '.join(generated.hashtags)}"
         )
+        # ⚠️ **封面禁词只查 title**（ADR-016 决策 8 / STD-005 §4.5）——
+        # 与 scan_risk 的结果**叠加**（两者独立判断）。
+        flags = merge_cover_flags(generated.title, default_cover_forbidden(), flags)
         if flags:
             report.warning(
                 "copy",
@@ -1903,16 +2005,16 @@ def select_top_selling_points(
 
     # ── 权重：跨子片段累加出现次数 ─────────────────────────────────
     # ⚠️ **禁传词直接剔除**（spec §4.1）—— 卖点词是「模型照抄的原话」，
-    # 「源头工厂」「自己的供应链」这类词进了卖点列表 ⇒ 模型会直接写进文案
+    # 「源头工厂」「供应商」这类词进了卖点列表 ⇒ 模型会直接写进文案
     # ⇒ 违反「禁外传价格/供应商」。**在词层拦住，不靠 prompt 说别写**。
+    # ⚠️ **只拦隐私红线词**（`_FACT_FORBIDDEN_PATTERNS`）—— 营销调性词
+    # （供应链/爆款/姆米…）**视频能讲**，不拦（ADR-016 决策 8）。
     weights: dict[str, int] = {}
     first_seen: dict[str, float] = {}
     for member in members:
         for word in member.selling_points:
             text = word.strip()
             if not text or not _fact_is_exposable(text):
-                continue
-            if any(pattern in text for pattern in _METRIC_FORBIDDEN_PATTERNS):
                 continue
             weights[text] = weights.get(text, 0) + 1
             if text not in first_seen:

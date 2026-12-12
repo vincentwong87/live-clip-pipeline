@@ -29,12 +29,36 @@ __all__ = [
     "annotate",
     "correct_text",
     "default_glossary",
+    "load_cover_forbidden",
     "load_glossary",
     "normalize_text",
 ]
 
 #: STD-005 文档路径（相对仓库根）
 GLOSSARY_DOC = Path("docs/standards/005-fabric-glossary.md")
+
+#: **封面禁词**内置镜像表（STD-005 §4.5 的兜底，脱离仓库也能用）。
+#:
+#: ⚠️ **与 §2 的「ASR 错词」表是不同用途** —— §2 是「错词 → 正词」映射，
+#: 本表是**禁词表**（只列词，无映射）。别把本表的词喂进 :func:`correct_text`。
+#:
+#: 作用层 = **标题层**（ADR-016 决策 8）：这些词**视频里能讲、封面不能写**。
+#: ⇒ 素材层不拦，只在 title 生成后校验 → ``risk_flags`` 标注。
+_BUILTIN_COVER_FORBIDDEN: tuple[str, ...] = (
+    # 供应链话术（标题写出来像 B2B 招商）
+    "供应链",
+    "供货",
+    # 营销形容词（触发销量 / 夸大审核）
+    "薄利多销",
+    "爆款",
+    "卖爆",
+    "全部包掉",
+    # 面料指标词（触发指标宣称审核）
+    "姆米",
+    "克重",
+    "透气率",
+    "抗菌率",
+)
 
 #: 内置镜像表（**兜底 + 已实测基线**）。
 #:
@@ -158,6 +182,86 @@ def load_glossary(doc_path: Path | None = None) -> Glossary:
 def default_glossary() -> Glossary:
     """内置镜像表（**兜底**）。"""
     return Glossary(terms=dict(_BUILTIN))
+
+
+def load_cover_forbidden(doc_path: Path | None = None) -> tuple[str, ...]:
+    """加载**封面禁词**表（STD-005 §4.5）。
+
+    **作用层 = 标题层**（ADR-016 决策 8）：这些词**视频里能讲、封面不能写**
+    ⇒ 素材层**不拦**（素材照常喂 LLM），只在 ``title`` 生成后机械校验
+    → 命中写 ``risk_flags``（**只标注不改写、不硬拦**）。
+
+    ⚠️ **与 §2 的「ASR 错词」表是不同用途** —— §2 是「错词 → 正词」映射，
+    本表是**禁词表**（只列词，无映射）。**别把本表的词喂进
+    :func:`correct_text`**（那会把「爆款」当成错词换掉）。
+
+    ⚠️ **文档是权威**（与 :func:`load_glossary` 同一原则）：仓库内运行时
+    以 STD-005 §4.5 为准；**只有文档缺失 / 解析不出**时才回退内置镜像表。
+    （禁词表**不取并集** —— 用户从文档里删掉某个词，就是要让它不再被拦。）
+
+    :param doc_path: STD-005 路径。``None`` = 用默认相对路径。
+    :return: 禁词元组（文档顺序，去重）
+    """
+    parsed = _parse_cover_forbidden(doc_path or GLOSSARY_DOC)
+    if parsed:
+        return parsed
+    return _BUILTIN_COVER_FORBIDDEN
+
+
+def _parse_cover_forbidden(path: Path) -> tuple[str, ...]:
+    """解析 STD-005 §4.5「封面禁词」表。
+
+    **只认 §4.5 小节内的表格** —— STD-005 里还有 §2 错词表、§4.1–4.4
+    合规表、§5 已知坑表，混进来会把别的东西当封面禁词。
+
+    ⚠️ **§4.5 的说明文字里有反引号词**（如「`姆米/克重/透气率/抗菌率`
+    若带数字…」）⇒ **只取表格行**（行首是 ``|``），不取正文。
+
+    :return: 禁词元组；解析不出返回空元组（调用方回退内置表）
+    """
+    if not path.exists():
+        return ()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ()
+
+    lines = text.splitlines()
+    # ── 定位 §4.5 小节 ────────────────────────────────────────────
+    start: int | None = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("#") and "4.5" in stripped and "封面禁词" in stripped:
+            start = index
+            break
+    if start is None:
+        return ()
+
+    words: list[str] = []
+    seen: set[str] = set()
+    for line in lines[start + 1 :]:
+        stripped = line.strip()
+        # 下一个标题 ⇒ 小节结束
+        if stripped.startswith("#"):
+            break
+        # ⚠️ **只取表格行** —— §4.5 的说明文字里也有反引号词
+        if not stripped.startswith("|"):
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        # 分隔行
+        if all(c and set(c) <= {"-", ":", " "} for c in cells):
+            continue
+        # 表头行（第一格 = 「封面禁词」）
+        if "封面禁词" in _strip_markup(cells[0]):
+            continue
+        for word in re.findall(r"`([^`]+)`", cells[0]):
+            token = word.strip()
+            if token and token not in seen:
+                seen.add(token)
+                words.append(token)
+    return tuple(words)
 
 
 def _parse_doc(path: Path) -> dict[str, tuple[str, ...]]:

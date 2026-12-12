@@ -48,6 +48,7 @@ from liveclip.copy import (
     StyleCopy,
     TermFix,
     UsageClient,
+    apply_cover_forbidden,
     apply_term_fixes,
     build_style_inputs,
     build_style_prompt,
@@ -58,6 +59,7 @@ from liveclip.copy import (
     parse_subclip_spans,
     parse_transcript_sentences,
     resolve_language,
+    scan_cover_forbidden,
     scan_risk,
 )
 from liveclip.core.config import SubCopyConfig
@@ -65,7 +67,7 @@ from liveclip.core.errors import HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
-from liveclip.glossary import load_glossary
+from liveclip.glossary import load_cover_forbidden, load_glossary
 
 __all__ = ["COPY_NAME", "USAGE_NAME", "run"]
 
@@ -180,13 +182,31 @@ def run(
     glossary = load_glossary(Path(cfg.glossary_path) if cfg.glossary_path else None)
     canonical_terms = glossary.canonical_words()
 
+    # ── 封面禁词表（STD-005 §4.5，标题层）────────────────────────────
+    # ⚠️ **与术语表同一份文档**（STD-005），但是**不同用途**：
+    # §2 = 错词→正词映射；§4.5 = **禁词表**（只列词，无映射）。
+    # ⇒ 绝不能把禁词喂进 `correct_text`（会把「爆款」当错词换掉）。
+    # ⚠️ **同一份文档路径**（`cfg.glossary_path`）—— §4.5 与 §2 在同一个 md 里。
+    cover_forbidden = load_cover_forbidden(
+        Path(cfg.glossary_path) if cfg.glossary_path else None
+    )
+
     if dry_run:
+        # ⚠️ **dry-run 也覆盖封面禁词**（prompt §13.2 第 4 条）——
+        # dry-run 不调 LLM、没有 title 可校验 ⇒ **改为预览「哪些组的卖点
+        # 会带出封面禁词」**（那些词一旦被写进 title 就会被标注）。
+        # 目的 = **花钱前**就知道风险，不必等真跑完才发现。
         for material in materials:
+            hits = scan_cover_forbidden(
+                "、".join(r.word for r in material.point_refs),
+                cover_forbidden,
+            )
+            hint = f"｜⚠️ 卖点含封面禁词（写进 title 会被标注）：{'、'.join(hits)}" if hits else ""
             print(
                 f"[dry-run] 组 {material.style_index} ｜ 段 {material.segment_id} ｜ "
                 f"{material.start:.0f}-{material.end:.0f}s ｜ "
                 f"{len(material.selling_points)} 个卖点（Top{cfg.top_selling_points}）｜ "
-                f"{len(material.sentences)} 句素材"
+                f"{len(material.sentences)} 句素材{hint}"
             )
         return StepOutcome(
             status="ok",
@@ -239,6 +259,23 @@ def run(
         except CopyError:
             done = {}
         if done:
+            # ⚠️ **续跑读回的旧文案也要补封面禁词标注**（ADR-016 决策 8）——
+            # 旧盘上的 ``risk_flags`` 是**加封面禁词之前**写的（缺标注），
+            # 或词表后来又改过 ⇒ **统一重扫一遍 title**，保证两条路径口径一致。
+            rescanned = 0
+            for index, old in list(done.items()):
+                refreshed = apply_cover_forbidden(old, cover_forbidden)
+                if refreshed.risk_flags != old.risk_flags:
+                    done[index] = refreshed
+                    rescanned += 1
+            if rescanned:
+                report.warning(
+                    "subcopy",
+                    "resume",
+                    f"续跑读回的 {rescanned} 条旧文案**补上了封面禁词标注**"
+                    "（旧盘 risk_flags 缺这一层）",
+                    rescanned=rescanned,
+                )
             report.warning(
                 "subcopy",
                 "resume",
@@ -370,6 +407,21 @@ def run(
             continue
 
         flags = scan_risk(f"{item.title}\n{item.description}\n{' '.join(item.hashtags)}")
+        # ⚠️ **封面禁词只查 title**（ADR-016 决策 8 / STD-005 §4.5）——
+        # 素材层与 description 层**不拦**（视频里能讲）。与 scan_risk 的结果
+        # **叠加**（两者独立判断 —— STD-005 §4.5 明确「叠加标注」）。
+        # ⚠️ **在术语纠错之后校验** —— 纠错可能改写 title（姆米等），
+        # 校验对象必须是**最终落盘的 title**。
+        cover_flags = scan_cover_forbidden(item.title, cover_forbidden)
+        if cover_flags:
+            flags = tuple(flags) + tuple(cover_flags)
+            report.warning(
+                "subcopy",
+                f"style_{item.style_index}",
+                f"封面禁词命中 {len(cover_flags)} 项（**标题层，只标注不改写、不硬拦**）："
+                f"{'、'.join(cover_flags)}",
+                cover_risk_flags=list(cover_flags),
+            )
         if flags:
             # ⚠️ **只标注，不改写**（ADR-016 决策 6）
             report.warning(
