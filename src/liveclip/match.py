@@ -9,8 +9,13 @@
 ③ 本地优先缓存；
 ④ 批量一次调用，禁止逐帧/逐候选。
 
-**⚠️ ``max_tokens`` 必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、
-推理被截断、content 返回空（ADR-007 代价表）。
+**⚠️ 输出上限必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、
+推理被截断、content 返回空（ADR-007 代价表）。请求体字段用
+``max_completion_tokens``（``max_tokens`` 已弃用）。
+
+**⚠️ 不传 ``temperature``** —— RES-017：M4 固定 temperature=1，传值**静默失效**。
+**⚠️ ``reasoning_effort`` 是降耗主杠杆** —— 五档 low/medium/high/xhigh/max，
+省略默认 max（最贵）。项目代码一直没传 ⇒ 一直在按 max 烧思考 token。
 
 **数据外传边界**（spec §4.1「业务数据不外传（所有云端服务）」）：
 可外传 = 品类、材质、版型、穿着场景、季节；禁止外传 = 款号、价格、成本、
@@ -36,6 +41,7 @@ from typing import Any
 __all__ = [
     "Confirmed",
     "FrameMatch",
+    "LLMUsage",
     "MatchError",
     "NeedsConfirm",
     "SkuAssignment",
@@ -516,29 +522,100 @@ def _model_config(model_id: str) -> tuple[str, str]:
     raise MatchError(f"模型配置里找不到 {model_id}")
 
 
-def call_llm(
+@dataclass(frozen=True, slots=True)
+class LLMUsage:
+    """一次 LLM 调用的 token 用量。
+
+    **为什么要单独落盘**（ADR-016 2.0 修订决策 3）：没有 usage 就没法量化
+    「降耗」到底降了多少 —— 「调用次数减半」和「token 总量降 80%」是两件事。
+
+    ⚠️ **字段以 API 实际返回为准**（RES-017 探针实测，2026-12-12）：
+
+    - 顶层有 ``prompt_tokens`` / ``completion_tokens`` / ``total_tokens``
+    - ⚠️ **``reasoning_tokens`` 的返回路径有争议 ⇒ 双路径都读**
+      （嵌套 ``usage.completion_tokens_details.reasoning_tokens`` +
+      顶层 ``usage.reasoning_tokens``），**取非零那个**。
+      RES-017 探针说是嵌套；prompt §8 第 3 件（12 日 15:50 修正）说是顶层
+      ⇒ **不猜**，两条都读。prompt §7.2 说「MiniMax 不返回该字段」
+      **不准确** —— 返回了，读顶层恒为 0 ⇒ 降耗统计会失真。
+    - 另有 ``prompt_tokens_details.cached_tokens``（缓存命中）
+
+    ⇒ 这里把 reasoning 提上来做**显式字段**，并在
+    ``to_dict`` 里同时落 ``reasoning_included_in_output=True``
+    说明「reasoning 已含在 completion_tokens 里」（MiniMax 不单独计费输出）。
+
+    :param input_tokens: 输入 token（``prompt_tokens``）
+    :param output_tokens: 输出 token（``completion_tokens``，**含 reasoning**）
+    :param reasoning_tokens: 推理 token（嵌套 / 顶层**双路径取非零**；
+        **已含在** ``output_tokens`` 里，不额外计费）
+    :param cached_tokens: 缓存命中 token（``prompt_tokens_details.cached_tokens``）
+    :param total_tokens: 总量（``total_tokens``）
+    :param finish_reason: 结束原因（``length`` ⇒ 被输出上限截断）
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    finish_reason: str = ""
+
+    def to_dict(self) -> dict[str, int | str | bool]:
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "cached_tokens": self.cached_tokens,
+            "total_tokens": self.total_tokens,
+            "finish_reason": self.finish_reason,
+            # ⚠️ **reasoning 已含在 output_tokens 里** —— 不额外计输出费
+            "reasoning_included_in_output": True,
+        }
+
+
+# ── 合法 reasoning_effort 档位（MiniMax chat/completions 顶层字段）────
+# ⚠️ **省略 = 默认 max**（最贵档）。项目代码一直没传 ⇒ 一直在按 max 烧思考 token。
+# ⚠️ **thinking 不能关闭**（传 `thinking: {type: disabled}` 返回 400），
+#    只能调档。M3 忽略该字段（不报错，但也不生效）。
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def call_llm_with_usage(
     parts: Sequence[dict[str, Any]],
     *,
     model_id: str = "MiniMax-M4",
     max_tokens: int = 8000,
     timeout: float = 300.0,
-) -> str:
-    """调一次 LLM，返回文本内容。
+    reasoning_effort: str | None = None,
+) -> tuple[str, LLMUsage]:
+    """调一次 LLM，返回**文本内容 + token 用量**。
 
-    **只发一次**（ADR-007 决策 5）。``max_tokens`` 默认 8000 ——
-    实测 3000 时 reasoning token 撞上限、content 返回空。
-
+    :param reasoning_effort: 思考档位（``low`` / ``medium`` / ``high`` /
+        ``xhigh`` / ``max``）。``None`` = **不传该字段** = 服务端默认（max）。
+        ⚠️ 这是**降耗主杠杆**（RES-019）：文案是结构化输出，官方建议
+        low / medium。实测 M4 low 的 completion_tokens 269 vs max 363。
     :raises MatchError: 调用失败 / 返回空
     """
     import httpx
 
     url, api_key = _model_config(model_id)
-    body = {
+    body: dict[str, Any] = {
         "model": model_id,
         "messages": [{"role": "user", "content": list(parts)}],
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
+        # ⚠️ `max_tokens` 已弃用 → 用 `max_completion_tokens`（语义相同：
+        #    生成长度上限，**含思考 token**）
+        "max_completion_tokens": max_tokens,
     }
+    # ⚠️ **不传 temperature** —— RES-017：M4 固定 temperature=1，传值**静默失效**。
+    #    之前一直传 0.0，代码以为在做确定性输出，实际全程随机采样。
+    #    确定性诉求改为「effort=low 降随机 + 评测集用语义对比」。
+    if reasoning_effort is not None:
+        if reasoning_effort not in REASONING_EFFORTS:
+            raise MatchError(
+                f"reasoning_effort={reasoning_effort!r} 非法，"
+                f"可选：{'/'.join(REASONING_EFFORTS)}"
+            )
+        body["reasoning_effort"] = reasoning_effort
     try:
         resp = httpx.post(
             url,
@@ -560,15 +637,71 @@ def call_llm(
     except ValueError as exc:
         raise MatchError(f"LLM 响应不是 JSON: {exc}") from exc
 
-    content = (payload.get("choices") or [{}])[0].get("message", {}).get("content", "")
+    choice = (payload.get("choices") or [{}])[0]
+    content = choice.get("message", {}).get("content", "")
+    finish = str(choice.get("finish_reason", "") or "")
+
+    raw_usage = payload.get("usage")
+    usage_dict: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+    # ⚠️ **reasoning 的取值路径有争议 ⇒ 双路径都读，取非零那个**
+    # - RES-017 探针：嵌套在 ``usage.completion_tokens_details.reasoning_tokens``
+    # - prompt §8 第 3 件（12 日 15:50 修正）：MiniMax 实际返回**顶层**
+    #   ``usage.reasoning_tokens``
+    # ⇒ 不猜哪个对，两个都读、**取非零**（都 0 就是 0）。
+    # 真跑实测（RES-019 / copy_usage.json）：嵌套路径能取到非零值 ⇒
+    # MiniMax-M4 至少这一版是嵌套返回。但**不排除**换模型/换版本后变顶层。
+    completion_details = usage_dict.get("completion_tokens_details")
+    completion_details = (
+        completion_details if isinstance(completion_details, dict) else {}
+    )
+    prompt_details = usage_dict.get("prompt_tokens_details")
+    prompt_details = prompt_details if isinstance(prompt_details, dict) else {}
+    reasoning_tokens = int(completion_details.get("reasoning_tokens", 0) or 0)
+    if reasoning_tokens <= 0:
+        reasoning_tokens = int(usage_dict.get("reasoning_tokens", 0) or 0)
+    usage = LLMUsage(
+        input_tokens=int(usage_dict.get("prompt_tokens", 0) or 0),
+        output_tokens=int(usage_dict.get("completion_tokens", 0) or 0),
+        reasoning_tokens=reasoning_tokens,
+        cached_tokens=int(prompt_details.get("cached_tokens", 0) or 0),
+        total_tokens=int(usage_dict.get("total_tokens", 0) or 0),
+        finish_reason=finish,
+    )
+
     if not content:
-        finish = (payload.get("choices") or [{}])[0].get("finish_reason", "")
         raise MatchError(
             f"LLM 返回空内容（finish_reason={finish}）。"
-            "若 finish_reason=length，说明 max_tokens 撞上限 —— "
-            "ADR-007 要求 max_tokens ≥8000"
+            "若 finish_reason=length，说明 max_completion_tokens 撞上限 —— "
+            "ADR-007 要求 ≥8000"
         )
-    return str(content)
+    return str(content), usage
+
+
+def call_llm(
+    parts: Sequence[dict[str, Any]],
+    *,
+    model_id: str = "MiniMax-M4",
+    max_tokens: int = 8000,
+    timeout: float = 300.0,
+    reasoning_effort: str | None = None,
+) -> str:
+    """调一次 LLM，返回文本内容。
+
+    **只发一次**（ADR-007 决策 5）。``max_tokens`` 默认 8000 ——
+    实测 3000 时 reasoning token 撞上限、content 返回空。
+
+    :param reasoning_effort: 思考档位（见 ``call_llm_with_usage``）。
+        ``None`` = 不传 = 服务端默认（max）
+    :raises MatchError: 调用失败 / 返回空
+    """
+    content, _usage = call_llm_with_usage(
+        parts,
+        model_id=model_id,
+        max_tokens=max_tokens,
+        timeout=timeout,
+        reasoning_effort=reasoning_effort,
+    )
+    return content
 
 
 def match_frames(

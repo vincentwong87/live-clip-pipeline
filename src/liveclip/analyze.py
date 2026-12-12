@@ -1,31 +1,34 @@
-"""A-2b：LLM 理解 —— 把「段转写 + A-1 帧信号」合并成「分段 / 款边界 / 卖点密集」。
+"""A-2b：LLM 理解 —— 把「段转写」变成「卖点密集区间」。
 
 **位置**（ADR-025 决策 1、ADR-034 决策 1）：A-2a 转写之后、A-3 切入点之前。
 **逐段调 LLM**（每个粗切段一次），**不整场调**。
 
 ---
 
-## 合并语义 = 分层接棒，不是平行加权（ADR-025 决策 1/2）
+## 瘦契约（ADR-034 / ADR-035「瘦契约修订」，prompt §11）
 
-| 层 | 谁做 | 产出 |
-|---|---|---|
-| **口播主线** | LLM 看转写文本 | `speech_good`（讲得好）—— 「这段口播是不是在有效讲卖点」 |
-| **物理约束** | **本地确定性算**（A-1 已算好） | 款边界重叠 / 段时长 / 低信息 / 静止占比 |
-| **视觉触发** | LLM 看帧信号字段 | `visual_trigger`（展示得好）—— 口播稀疏但画面在动时**独立触发** |
+A-2b 每次调用输出 7 字段，下游**只消费 `dense_ranges`** 1 个
+（``steps/subclip.py`` / ``steps/entrypoint.py`` 都只读它）。
 
-⚠️ **两个维度只作「触发条件与边界识别」，不作独立评分**（ADR-025「最可能错的地方」
-第 1 条）—— 做成两个平行打分器就退回平行加权的老路。
-⇒ 输出里**没有 score 字段**，只有 `keep`/`drop` + 两个布尔维度。
+其余 6 字段（``verdict`` / ``verdict_reason`` / ``speech_good`` /
+``visual_trigger`` / ``sub_segments`` / ``style_boundaries``）
+既下游不消费、又 RES-014 已证段级无区分度（11/11 全 keep）⇒ 是白烧的
+output + reasoning token。
 
-⚠️ **帧信号以确定性字段进 LLM，LLM 只消费不重算**（ADR-025 决策 3）。
-本模块**不抽帧、不传画面**（Q40 已证视频输入不划算，ADR-031）。
+⇒ **输出契约收敛为 1 字段**；连带砍掉**只为 ``visual_trigger`` 服务的帧信号输入**
+（帧信号不参与「口播讲卖点」判定）。
+
+⚠️ **「保留 / 丢弃」的统计口径同步改**：`dense_ranges` 非空 = keep
+（等价关系，ADR-035 决策 3 已定）。⚠️ **下游不消费 verdict 这条不变** ——
+本模块不再产出它。
 
 ---
 
 ## 款号不进 LLM（ADR-034 决策 4）
 
-`style_boundaries` 只标「这里**疑似**换款」，**款号归属仍走 `match.py` 飞书图库**
-（ADR-007）。误标只影响候选数，不污染款号。
+`style_boundaries` **已彻底移除**（本模块不再产出，``copy.py`` 也不再读）——
+数据复查证它是幻影（既漏标又错标：款9横跨 628s 塞 13 卖点）。
+款号归属仍走 ``match.py`` 飞书图库（ADR-007）。
 
 ---
 
@@ -59,10 +62,8 @@ __all__ = [
     "AnalyzeClient",
     "AnalyzeError",
     "DenseRange",
-    "FrameSignals",
     "SegmentAnalysis",
     "SegmentInput",
-    "SubSegment",
     "TranscriptSentence",
     "build_prompt",
     "build_segment_inputs",
@@ -81,63 +82,6 @@ class AnalyzeError(RuntimeError):
 # ══════════════════════════════════════════════════════════════════════════
 # 输入数据结构
 # ══════════════════════════════════════════════════════════════════════════
-
-
-@dataclass(frozen=True, slots=True)
-class FrameSignals:
-    """A-1 落盘的帧信号（**确定性字段，LLM 只消费不重算**，ADR-025 决策 3）。
-
-    ⚠️ **字段名逐字取自 `liveclip/prescreen.py` 的 `signals` dict**（ADR-034
-    「最可能错的地方」第 3 条：不许凭文档臆想字段名）：
-
-    | 键 | 含义 |
-    |---|---|
-    | `duration` | 段时长（秒） |
-    | `static_ratio` | 静止占比（连续静止时长占比） |
-    | `dark_ratio` | 暗帧占比 |
-    | `flat_ratio` | 纯色帧占比 |
-    | `low_info_ratio` | 低信息（暗场/纯色）占比 |
-    | `style_overlap_count` | 与款边界的重叠个数 |
-
-    缺字段 ⇒ 填 0.0 并**不报错**（信号是辅助信息，不该因此让整段分析失败）。
-    """
-
-    duration: float = 0.0
-    static_ratio: float = 0.0
-    dark_ratio: float = 0.0
-    flat_ratio: float = 0.0
-    low_info_ratio: float = 0.0
-    style_overlap_count: float = 0.0
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> FrameSignals:
-        """从 A-1 的 ``signals`` dict 构造。**缺字段填 0.0，不报错**。"""
-        def num(key: str) -> float:
-            value = raw.get(key, 0.0)
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                return 0.0
-
-        return cls(
-            duration=num("duration"),
-            static_ratio=num("static_ratio"),
-            dark_ratio=num("dark_ratio"),
-            flat_ratio=num("flat_ratio"),
-            low_info_ratio=num("low_info_ratio"),
-            style_overlap_count=num("style_overlap_count"),
-        )
-
-    def to_prompt_lines(self) -> list[str]:
-        """转成 prompt 里的确定性字段行。"""
-        return [
-            f"- 段时长：{self.duration:.1f} 秒",
-            f"- 静止占比：{self.static_ratio:.1%}（画面长时间不动的比例）",
-            f"- 暗场占比：{self.dark_ratio:.1%}",
-            f"- 纯色占比：{self.flat_ratio:.1%}",
-            f"- 低信息占比：{self.low_info_ratio:.1%}（黑场/纯色画面比例）",
-            f"- 与已知款边界的重叠数：{self.style_overlap_count:.0f}",
-        ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,10 +105,13 @@ class TranscriptSentence:
 class SegmentInput:
     """送 LLM 的一个粗切段（**已脱敏**：不含款号，ADR-034 决策 4）。
 
+    ⚠️ **没有帧信号字段**（prompt §11.2 第 2/3 点）—— 帧信号只服务
+    ``visual_trigger``，瘦契约后该字段不存在 ⇒ 信号不进 prompt、也不进结构。
+    帧信号本身仍由 A-1 落盘（``frame_signals.json``），别的步骤要用照样能读。
+
     :param segment_id: 粗切段序号（A-1 的 ``index``）
     :param start: 段起始秒（**全场绝对秒**）
     :param end: 段结束秒（全场绝对秒）
-    :param signals: A-1 的帧信号
     :param sentences: 段内的转写句（全场绝对秒）
     :param selling_point_hits: 粗层卖点词命中（STD-005 正词表）
     :param decision: A-1 的判定（``kept`` / ``flagged``）
@@ -174,7 +121,6 @@ class SegmentInput:
     segment_id: int
     start: float
     end: float
-    signals: FrameSignals
     sentences: tuple[TranscriptSentence, ...] = ()
     selling_point_hits: tuple[str, ...] = ()
     decision: str = ""
@@ -188,22 +134,6 @@ class SegmentInput:
     def speech_chars(self) -> int:
         """段内口播字数（粗判「口播稀疏」的输入线索）。"""
         return sum(len(s.text) for s in self.sentences)
-
-
-@dataclass(frozen=True, slots=True)
-class SubSegment:
-    """段内续切（一个粗切段里的多个语义单元）。**相对段起点秒**。"""
-
-    start: float
-    end: float
-    label: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "start": round(self.start, 3),
-            "end": round(self.end, 3),
-            "label": self.label,
-        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,32 +154,28 @@ class DenseRange:
 
 @dataclass(frozen=True, slots=True)
 class SegmentAnalysis:
-    """一个粗切段的分析结果（ADR-034 决策 3 的输出契约）。
+    """一个粗切段的分析结果（**瘦契约**：只有 2 个字段）。
 
     ⚠️ **没有 score 字段** —— 两维度只作触发与边界识别，不作独立评分
     （ADR-025「最可能错的地方」第 1 条）。
+    ⚠️ **没有 verdict / speech_good / visual_trigger / sub_segments /
+    style_boundaries**（prompt §11.2 第 3 点）—— 下游不消费 + 段级无区分度。
+    ⇒ 「保留 / 丢弃」的判据 = **``dense_ranges`` 非空**（ADR-035 决策 3）。
     """
 
     segment_id: int
-    verdict: str = "keep"
-    verdict_reason: str = ""
-    speech_good: bool = False
-    visual_trigger: bool = False
-    sub_segments: tuple[SubSegment, ...] = ()
-    style_boundaries: tuple[float, ...] = ()
     dense_ranges: tuple[DenseRange, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "segment_id": self.segment_id,
-            "verdict": self.verdict,
-            "verdict_reason": self.verdict_reason,
-            "speech_good": self.speech_good,
-            "visual_trigger": self.visual_trigger,
-            "sub_segments": [s.to_dict() for s in self.sub_segments],
-            "style_boundaries": [round(b, 3) for b in self.style_boundaries],
             "dense_ranges": [d.to_dict() for d in self.dense_ranges],
         }
+
+    @property
+    def kept(self) -> bool:
+        """本段是否「保留」= **dense_ranges 非空**（瘦契约后的统计口径）。"""
+        return bool(self.dense_ranges)
 
 
 #: LLM 客户端签名 —— ``(prompt 文本) -> 原始输出文本``
@@ -344,8 +270,6 @@ def build_segment_inputs(
             end = float(row.get("end", 0.0) or 0.0)
         except (TypeError, ValueError):
             continue
-        raw_signals = row.get("signals")
-        signals = FrameSignals.from_dict(raw_signals if isinstance(raw_signals, dict) else {})
 
         in_segment = tuple(s for s in sentences if s.start < end and s.end > start)
         joined = "".join(s.text for s in in_segment)
@@ -359,7 +283,6 @@ def build_segment_inputs(
                 segment_id=int(row.get("index", 0) or 0),
                 start=start,
                 end=end,
-                signals=signals,
                 sentences=in_segment,
                 selling_point_hits=hits,
                 decision=str(row.get("decision", "") or ""),
@@ -376,56 +299,36 @@ def build_segment_inputs(
 ANALYZE_PROMPT_TEMPLATE = """你是直播切片的**内容分析师**（东南亚市场，丝绸 / 宋锦 / 香云纱类目）。
 
 【任务】
-分析下面这一段直播，判断：这段**值不值得继续做切片**，以及在段内做哪些切分。
+分析下面这一段直播，找出**口播在有效讲卖点**的区间。
 
-【判定语义（务必分清）】
-1. `speech_good`（讲得好）= 这段口播**在有效讲卖点**（讲面料、工艺、搭配、穿着场景）。
-   闲聊、欢迎新观众、催单、重复上一句、纯口水话 ⇒ 不是。
-2. `visual_trigger`（展示得好）= **口播稀疏但画面在动** —— 画面有实拍动作
-   （试穿、走动、面料垂坠特写）但主播没在讲，这段**仍然值得保留**，不要因为
-   「没讲什么」就 drop。
-   ⇒ **两个维度是独立的**：口播稀疏 + 画面在动 ⇒ `speech_good=false` 但
-   `visual_trigger=true`，`verdict` 应该是 `keep`。
-3. `verdict` = `keep`（值得继续做切片）/ `drop`（不值得）。
-   **`speech_good` 或 `visual_trigger` 任一为真 ⇒ `keep`**。
-   只有两者都假（口播是废话、画面也基本不动）才 `drop`。
+【判定语义】
+`dense_ranges`：本段内口播**在有效讲卖点**的区间（相对秒）。
+- `selling_points` = 这段里主播讲的具体卖点词（如「薯莨染色」「三蒸三晒」
+  「手工盘扣」），**照抄主播说的词**，不要自己发挥。
+- 「很显白」这种泛泛的话**不算**卖点。
+- 讲的是**价格 / 成本 / 供应商 / 售后** ⇒ 不是卖点。
+- 整段都没有有效卖点 ⇒ 输出空数组 `[]`。
+- ⚠️ **只输出 `dense_ranges`** —— 不要给 keep/drop 结论、不要给理由、
+  不要给「讲得好 / 展示得好」的判断、不要给段内切分、不要给换款点。
 
 【时间基准（重要）】
 - 所有 `start` / `end` 一律用**相对本段起点的秒数**（0 = 本段第一秒）。
 - 下面「口播转写」每行前面的时间**已经是相对秒**，直接引用，**不要再减一次**。
 - 区间必须落在 `0` 到 `{duration:.1f}` 之间。
 
-【款边界】
-- `style_boundaries`：本段内**疑似换款**的时间点（相对秒，可多个）。
-  只标「这里像是在换款」，**不要下结论说换了款**，**更不要写款号**。
-  - 「讲完了 A 款、开始讲 B 款」⇒ 标换款点。
-  - 「把 A 款的一个卖点换个说法再讲」⇒ **不是**换款，不要标。
-
-【卖点密集】
-- `dense_ranges`：口播**在有效讲卖点**的区间（相对秒）。
-  - `selling_points` = 这段里主播讲的具体卖点词（如「薯莨染色」「三蒸三晒」
-    「手工盘扣」），**照抄主播说的词**，不要自己发挥。
-  - 「很显白」这种泛泛的话**不算**卖点。
-  - 整段都没有有效卖点 ⇒ 输出空数组 `[]`。
-
-【续切】
-- `sub_segments`：本段内语义明显不同的子单元（相对秒 + 一句话标签）。
-  整段只有一个话题 ⇒ 输出空数组 `[]`。
-
 【输出】
 **严格输出一个 JSON 对象**，不要任何解释文字、不要 Markdown 代码块、不要前后缀：
-{{"segment_id": {segment_id}, "verdict": "keep", "verdict_reason": "一句话理由",
-  "speech_good": true, "visual_trigger": false,
-  "sub_segments": [{{"start": 0, "end": 0, "label": "子单元标签"}}],
-  "style_boundaries": [],
+{{"segment_id": {segment_id},
   "dense_ranges": [{{"start": 0, "end": 0, "selling_points": ["卖点词"]}}]}}
 """
 
 
 def build_prompt(segment: SegmentInput) -> str:
-    """组装逐段 prompt。
+    """组装逐段 prompt（**瘦契约**：只喂转写 + 粗层线索）。
 
     ⚠️ **素材里没有款号**（ADR-034 决策 4）—— 只说「讲了什么」，不说「生意怎么样」。
+    ⚠️ **不喂帧信号**（prompt §11.2 第 2 点）—— 帧信号只服务已删除的
+    ``visual_trigger``，对「口播讲卖点」判定无用 ⇒ 砍掉即省 input token。
     """
     lines = [
         ANALYZE_PROMPT_TEMPLATE.format(
@@ -442,10 +345,6 @@ def build_prompt(segment: SegmentInput) -> str:
         lines.append(f"- 本地预筛判定：{segment.decision}"
                      + (f"（原因 {', '.join(segment.reasons)}）" if segment.reasons else ""))
     lines.append(f"- 口播字数：{segment.speech_chars}")
-
-    lines.append("")
-    lines.append("【画面物理信号】（本地确定性算出来的，直接用，不要自己重算）")
-    lines.extend(segment.signals.to_prompt_lines())
 
     lines.append("")
     lines.append("【粗层线索：口播里出现过的面料/卖点词】（只是线索，不是结论）")
@@ -473,11 +372,20 @@ def build_prompt(segment: SegmentInput) -> str:
 # ══════════════════════════════════════════════════════════════════════════
 
 
-def make_minimax_client(model_id: str = "MiniMax-M4", max_tokens: int = 8000) -> AnalyzeClient:
+def make_minimax_client(
+    model_id: str = "MiniMax-M4",
+    max_tokens: int = 8000,
+    reasoning_effort: str | None = None,
+) -> AnalyzeClient:
     """造一个复用 ``match.call_llm`` 的客户端（**不新增依赖**）。
 
-    ⚠️ ``max_tokens`` ≥8000 —— 实测 3000 时 reasoning token 撞上限、
+    ⚠️ 输出上限 ≥8000 —— 实测 3000 时 reasoning token 撞上限、
     content 返回空（ADR-007 代价表）。
+
+    :param reasoning_effort: 思考档位。``None`` = 不传 = 服务端默认（max）。
+        ⚠️ **本任务不调它** —— prompt §4 明确「分析阶段降耗不碰」，
+        分析质量（dense_ranges）是整条链路基石。参数留着是为了接口一致，
+        默认值保持「不传」。
     """
     from liveclip.match import call_llm
 
@@ -486,6 +394,7 @@ def make_minimax_client(model_id: str = "MiniMax-M4", max_tokens: int = 8000) ->
             [{"type": "text", "text": prompt}],
             model_id=model_id,
             max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
         )
 
     return _client
@@ -498,15 +407,19 @@ def parse_analysis_response(
     segment_start: float = 0.0,
     segment_duration: float | None = None,
 ) -> SegmentAnalysis:
-    """解析模型输出 → :class:`SegmentAnalysis`。
+    """解析模型输出 → :class:`SegmentAnalysis`（**瘦契约：只解析 dense_ranges**）。
 
     **容错点**（ADR-034 代价表）：
     - ```json 代码块包裹 → 剥掉
     - 前后有解释文字 → 只抠中间那段 JSON
     - 缺字段 → 填默认值（**不因此失败**）
-    - ``style_boundaries`` 写成数字数组或对象数组 → 都接受
     - **时间基准写成全场绝对秒** → 自动换算成相对段起点秒（见
       :func:`_normalize_time`）
+
+    ⚠️ **只解析 ``dense_ranges``**（prompt §11.2 第 4 点）—— 其余 6 字段
+    已从契约删除，模型若仍返回也**忽略**（不报错、不落盘）。
+    ⚠️ **时间基准整段判定的样本只剩 dense 的时间值** —— dense 为空 ⇒
+    不判基准（无值可换算）。
 
     :param segment_start: 本段的**全场绝对**起始秒（用于时间基准归一化）
     :param segment_duration: 本段时长（秒）。``None`` = 不做归一化
@@ -515,40 +428,6 @@ def parse_analysis_response(
     payload = _extract_json(raw)
     if payload is None:
         raise AnalyzeError(f"模型输出无法解析为 JSON：{raw[:200]}")
-
-    verdict = str(payload.get("verdict", "keep") or "keep").strip().lower()
-    if verdict not in ("keep", "drop"):
-        verdict = "keep"
-
-    # ── 第一遍：原样收集全部时间值 ──────────────────────────────────
-    raw_sub: list[tuple[float, float, str]] = []
-    for row in payload.get("sub_segments", []) or []:
-        if not isinstance(row, dict):
-            continue
-        try:
-            start = float(row.get("start", 0.0) or 0.0)
-            end = float(row.get("end", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            continue
-        raw_sub.append((start, end, str(row.get("label", "") or "")))
-
-    raw_boundaries: list[float] = []
-    for item in payload.get("style_boundaries", []) or []:
-        value: float | None = None
-        if isinstance(item, dict):
-            try:
-                value = float(item.get("start", 0.0) or 0.0)
-            except (TypeError, ValueError):
-                value = None
-        elif isinstance(item, (int, float)):
-            value = float(item)
-        elif isinstance(item, str):
-            try:
-                value = float(item)
-            except ValueError:
-                value = None
-        if value is not None:
-            raw_boundaries.append(value)
 
     raw_dense: list[tuple[float, float, tuple[str, ...]]] = []
     for row in payload.get("dense_ranges", []) or []:
@@ -565,36 +444,12 @@ def parse_analysis_response(
         points = tuple(str(p).strip() for p in raw_points if str(p).strip())
         raw_dense.append((start, end, points))
 
-    # ── 第二遍：整段判定时间基准 → 归一化 ───────────────────────────
-    all_times = [
-        value
-        for start, end, _ in raw_sub
-        for value in (start, end)
-    ] + raw_boundaries + [
-        value for start, end, _ in raw_dense for value in (start, end)
-    ]
+    # ── 整段判定时间基准 → 归一化（**只收集 dense 的时间值**）────────
+    all_times = [value for start, end, _ in raw_dense for value in (start, end)]
     absolute = _detect_absolute_times(
         all_times, segment_start, segment_duration
     )
 
-    sub_segments = [
-        SubSegment(
-            start=_normalize_time(
-                start, segment_start, segment_duration, absolute=absolute
-            ),
-            end=_normalize_time(
-                end, segment_start, segment_duration, absolute=absolute
-            ),
-            label=label,
-        )
-        for start, end, label in raw_sub
-    ]
-    boundaries = [
-        _normalize_time(
-            value, segment_start, segment_duration, absolute=absolute
-        )
-        for value in raw_boundaries
-    ]
     dense = [
         DenseRange(
             start=_normalize_time(
@@ -610,12 +465,6 @@ def parse_analysis_response(
 
     return SegmentAnalysis(
         segment_id=int(payload.get("segment_id", segment_id) or segment_id),
-        verdict=verdict,
-        verdict_reason=str(payload.get("verdict_reason", "") or "").strip(),
-        speech_good=_as_bool(payload.get("speech_good")),
-        visual_trigger=_as_bool(payload.get("visual_trigger")),
-        sub_segments=tuple(sub_segments),
-        style_boundaries=tuple(boundaries),
         dense_ranges=tuple(dense),
     )
 
@@ -683,17 +532,6 @@ def _normalize_time(
     if segment_duration is None:
         return max(value, 0.0)
     return min(max(value, 0.0), segment_duration)
-
-
-def _as_bool(value: Any) -> bool:
-    """LLM 可能返回 ``true`` / ``"true"`` / ``"是"`` / ``1`` —— 都认。"""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value != 0
-    if isinstance(value, str):
-        return value.strip().lower() in ("true", "yes", "是", "1")
-    return False
 
 
 def _extract_json(raw: str) -> dict[str, Any] | None:
@@ -770,7 +608,13 @@ def run_analyze(
             message=f"（dry-run）{len(segments)} 段待分析",
         )
 
-    llm = client or make_minimax_client(cfg.model, cfg.max_tokens)
+    # ⚠️ **effort 默认不传** —— 分析阶段降耗本任务不碰（prompt §4），
+    # 但字段留着：配了才生效，不配就是服务端默认（max）。
+    llm = client or make_minimax_client(
+        cfg.model,
+        cfg.max_tokens,
+        reasoning_effort=cfg.reasoning_effort or None,
+    )
 
     results: list[SegmentAnalysis] = []
     failed = 0
@@ -810,14 +654,10 @@ def run_analyze(
         report.success(
             "analyze",
             f"segment_{segment.segment_id}",
-            f"{result.verdict}（{result.verdict_reason}）"
-            f"｜讲得好 {result.speech_good}、展示得好 {result.visual_trigger}"
-            f"｜卖点密集 {len(result.dense_ranges)} 段、换款候选 {len(result.style_boundaries)} 个",
-            verdict=result.verdict,
-            speech_good=result.speech_good,
-            visual_trigger=result.visual_trigger,
+            f"卖点密集 {len(result.dense_ranges)} 段"
+            f"（{'保留' if result.kept else '丢弃'}）",
+            kept=result.kept,
             dense_count=len(result.dense_ranges),
-            style_boundary_count=len(result.style_boundaries),
         )
 
     out_path = seg_dir / "analysis_llm.json"
@@ -831,7 +671,8 @@ def run_analyze(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
-    kept = sum(1 for item in results if item.verdict == "keep")
+    # ⚠️ **统计口径 = dense_ranges 非空 = keep**（瘦契约后没有 verdict）
+    kept = sum(1 for item in results if item.kept)
     return StepOutcome(
         status="warn" if failed else "ok",
         exit_code=0,

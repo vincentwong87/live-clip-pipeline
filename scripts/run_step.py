@@ -65,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--replay", default=None, help="回放 ID（download 步骤用）")
     parser.add_argument("--url", default=None, help="回放直链（download 步骤用）")
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只打印将要做什么，不调 LLM、不落盘（仅支持标注 dry_run 的步骤）",
+    )
+    parser.add_argument(
         "--list",
         action="store_true",
         help="列出已注册步骤后退出",
@@ -134,6 +139,13 @@ def _dispatch(
         assert isinstance(cfg, DownloadConfig)  # 类型收窄，非运行时校验
         return download.run(ws, cfg, report, replay_id=args.replay, url=args.url)
     fn = STEPS[args.step]
+    if args.dry_run:
+        # ⚠️ 只有支持 dry_run 的步骤才有「不调 LLM、不落盘」的语义 ——
+        # 其余步骤忽略该开关（它们本来就是纯本地步骤）。
+        from liveclip.steps import subcopy
+
+        if args.step == "subcopy":
+            return subcopy.run(ws, cfg, report, dry_run=True)  # type: ignore[arg-type]
     return fn(ws, cfg, report)
 
 

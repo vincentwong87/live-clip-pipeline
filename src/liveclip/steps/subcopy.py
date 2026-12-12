@@ -1,0 +1,608 @@
+"""步骤：阶段 2 · 文字侧 · **相邻卖点组级**文案 + 术语词表层纠错 + token 用量落盘。
+
+**位置**（ADR-035 续切之后、包装之前）：续切产出子片段 → gap 聚类成组 → 每组一条文案。
+
+流程：
+
+```
+data/sessions/<id>/segments/subclips.json      ← 续切产出（上游，子片段级）
+data/sessions/<id>/segments/transcript.json     ← A-2a 转写（上游，逐句）
+data/sessions/<id>/segments/plan.json           ← 分段计划（上游，粗切段起点）
+  │ ① 子片段 → **相邻卖点组聚类**（gap ≤ 30s，**宁拆不并**）
+  │ ② 组装素材（**脱敏**：含价格/供应商的句子整句剔除；**L3 精简**：只留 dense 区间内）
+  │ ③ 逐组调 LLM（MiniMax，文本输入，max_tokens 可配；**卖点只喂 Top3**）
+  │ ④ **词表层术语纠错**（ADR-027）—— 纠错 + 留痕
+  │ ⑤ 机械校验（basis 落在组区间 + 能在素材里找到对应句）
+  │ ⑥ **usage 逐次落盘**（降耗对比的前提）
+  ▼
+data/sessions/<id>/segments/copy.json           ← 组级文案
+data/sessions/<id>/segments/copy_usage.json     ← 逐次 token 用量
+```
+
+**粒度 = 相邻卖点组级**（prompt §3.1 / §12.1）：
+⚠️ **不再读 `analysis_llm.json` 的 `style_boundaries`** —— 它已被数据复查证伪
+（既漏标又错标：款9横跨 628s 塞 13 卖点），是**幻影**。
+⇒ 改按 **gap ≤ 30s** 聚类（gap 阈值可配），只依赖已验证的 dense 区间。
+
+**降耗四杠杆**（prompt §9）：`reasoning_effort` 可配（**主杠杆**，
+省略 = 服务端默认 max 档）、`max_tokens` 可配（实测不截断取最小）、
+模型 ID 可换（轻模型）、**usage 逐次落盘**（否则无从量化降了多少），
+外加 **L1 模板静态化**（修 prompt caching）+ **L3 facts 精简** +
+**L4 Top-N 卖点**。
+
+**术语纠错只做词表层**（ADR-027 决策 1/2）：机械查表，不做语义判断。
+**规则层（LLM 预判 + 人确认）后置** —— 本期不实现，记为 gap。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+from liveclip.copy import (
+    BasisRef,
+    CopyError,
+    RateLimitError,
+    StyleCopy,
+    TermFix,
+    UsageClient,
+    apply_term_fixes,
+    build_style_inputs,
+    build_style_prompt,
+    check_style_copy,
+    detect_material_language,
+    group_subclips_into_adjacent_groups,
+    parse_style_response,
+    parse_subclip_spans,
+    parse_transcript_sentences,
+    resolve_language,
+    scan_risk,
+)
+from liveclip.core.config import SubCopyConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
+from liveclip.glossary import load_glossary
+
+__all__ = ["COPY_NAME", "USAGE_NAME", "run"]
+
+#: 文案落盘文件名（场次内 ``segments/`` 下）
+COPY_NAME = "copy.json"
+#: token 用量落盘文件名（场次内 ``segments/`` 下）
+USAGE_NAME = "copy_usage.json"
+
+
+def run(
+    ws: Workspace,
+    cfg: SubCopyConfig,
+    report: ReportWriter,
+    *,
+    client: UsageClient | None = None,
+    dry_run: bool = False,
+) -> StepOutcome:
+    """跑一遍**相邻组级**文案生成（阶段 2 · 文字侧）。
+
+    :param ws: 落盘根（场次内聚）
+    :param cfg: 本步骤配置
+    :param report: 报告写入器
+    :param client: LLM 客户端（``(prompt) -> (文本, usage)``）。
+        ``None`` ⇒ 用 MiniMax 既有客户端。**注入口**——供离线验证与测试使用。
+    :param dry_run: True 时**不调 LLM、不落盘**，只打印将要生成什么
+    """
+    seg_dir = ws.segments
+    subclips_path = seg_dir / "subclips.json"
+    transcript_path = seg_dir / "transcript.json"
+    plan_path = seg_dir / "plan.json"
+
+    if not subclips_path.exists():
+        raise HardFailure(
+            f"缺少续切结果 {subclips_path}。请先跑 subclip 步骤（ADR-035）"
+        )
+    if not transcript_path.exists():
+        raise HardFailure(f"缺少转写结果 {transcript_path}。请先跑 asr 步骤")
+    if not plan_path.exists():
+        raise HardFailure(f"缺少分段计划 {plan_path}。请先跑 segment 步骤")
+
+    try:
+        spans = parse_subclip_spans(_read_json(subclips_path))
+        sentences = parse_transcript_sentences(_read_json(transcript_path))
+        plan = _read_json(plan_path)
+    except CopyError as exc:
+        raise HardFailure(str(exc)) from exc
+
+    if not spans:
+        raise HardFailure(f"{subclips_path} 里没有子片段 —— 无需生成文案")
+
+    segment_starts = _load_segment_starts(plan)
+
+    # ── 相邻卖点组聚类（gap ≤ 阈值，宁拆不并）────────────────────────
+    # ⚠️ **不再读 `analysis_llm.json`** —— `style_boundaries` 已证是幻影
+    # （既漏标又错标），瘦契约后该字段也不存在了（prompt §3.1 / §12.1）。
+    groups = group_subclips_into_adjacent_groups(
+        spans,
+        gap_seconds=cfg.group_gap_seconds,
+        segment_starts=segment_starts,
+    )
+    if not groups:
+        raise HardFailure("子片段聚类后没有相邻组 —— 无法生成文案")
+
+    report.warning(
+        "subcopy",
+        "grouping",
+        f"相邻组聚类：{len(spans)} 个子片段 → **{len(groups)} 个组**"
+        f"（gap ≤ {cfg.group_gap_seconds:g}s，**宁拆不并**）",
+        subclip_count=len(spans),
+        group_count=len(groups),
+        gap_seconds=cfg.group_gap_seconds,
+    )
+
+    materials, empty = build_style_inputs(
+        groups,
+        sentences,
+        spans,
+        top_n=cfg.top_selling_points,
+    )
+    if empty:
+        report.warning(
+            "subcopy",
+            "materials",
+            f"{len(empty)} 个组没有可用素材（区间内无句或命中禁传内容）：{list(empty)[:10]}",
+            skipped=len(empty),
+        )
+    if not materials:
+        raise HardFailure("所有组都没有可用素材 —— 无法生成文案")
+
+    # ── 语言判定（ADR-016 决策 3b 四级链复用）─────────────────────────
+    # ⚠️ 2.0 没有 ``analysis._source``（那是开拍 chat 的字段），第 2 级落空 ⇒
+    # 第 3 级（转写文本本身）是主力。
+    try:
+        language, language_source = resolve_language(
+            smartedit_lang=cfg.smartedit_lang,
+            analysis_language="",
+            config_language=cfg.language,
+            transcript_language=detect_material_language(sentences),
+        )
+    except CopyError as exc:
+        # ⚠️ **判不出语言 ⇒ 停该场，不猜**（ADR-016 决策 3b）。
+        # 语言是**场次属性**，不是组属性 ⇒ 一判不出，全场停。
+        raise HardFailure(str(exc)) from exc
+    report.warning(
+        "subcopy",
+        "language",
+        f"文案语言 = {language}（判定来源：{language_source}）",
+        language=language,
+        language_source=language_source,
+    )
+
+    glossary = load_glossary(Path(cfg.glossary_path) if cfg.glossary_path else None)
+    canonical_terms = glossary.canonical_words()
+
+    if dry_run:
+        for material in materials:
+            print(
+                f"[dry-run] 组 {material.style_index} ｜ 段 {material.segment_id} ｜ "
+                f"{material.start:.0f}-{material.end:.0f}s ｜ "
+                f"{len(material.selling_points)} 个卖点（Top{cfg.top_selling_points}）｜ "
+                f"{len(material.sentences)} 句素材"
+            )
+        return StepOutcome(
+            status="ok",
+            exit_code=0,
+            message=f"（dry-run）{len(materials)} 个组待生成，语言 {language}",
+        )
+
+    llm = client or _make_client(cfg.model, cfg.max_tokens, cfg.reasoning_effort)
+
+    out_path = seg_dir / COPY_NAME
+    usage_path = seg_dir / USAGE_NAME
+
+    # ── 续跑：跳过已成功的组 ──────────────────────────────────────────
+    # ⚠️ **一次 LLM 调用是真金白银** —— 限流后重跑全量等于重复付费。
+    done: dict[int, StyleCopy] = {}
+    if cfg.resume and out_path.exists():
+        try:
+            for row in _read_json_list(out_path):
+                index = int(row.get("style_index", 0) or 0)
+                done[index] = StyleCopy(
+                    style_index=index,
+                    style_code=str(row.get("style_code", "") or ""),
+                    segment_id=int(row.get("segment_id", 0) or 0),
+                    start=float(row.get("start", 0.0) or 0.0),
+                    end=float(row.get("end", 0.0) or 0.0),
+                    title=str(row.get("title", "") or ""),
+                    description=str(row.get("description", "") or ""),
+                    hashtags=tuple(str(t) for t in row.get("hashtags", []) or []),
+                    basis=tuple(
+                        BasisRef(
+                            start=float(b.get("start", 0.0) or 0.0),
+                            end=float(b.get("end", 0.0) or 0.0),
+                            claim=str(b.get("claim", "") or ""),
+                        )
+                        for b in row.get("basis", []) or []
+                        if isinstance(b, dict)
+                    ),
+                    risk_flags=tuple(str(x) for x in row.get("risk_flags", []) or []),
+                    term_fixes=tuple(
+                        TermFix(
+                            field=str(f.get("field", "")),
+                            wrong=str(f.get("wrong", "")),
+                            right=str(f.get("right", "")),
+                            count=int(f.get("count", 1) or 1),
+                        )
+                        for f in row.get("term_fixes", []) or []
+                        if isinstance(f, dict)
+                    ),
+                )
+        except CopyError:
+            done = {}
+        if done:
+            report.warning(
+                "subcopy",
+                "resume",
+                f"续跑：跳过已成功的 {len(done)} 个组，只补缺的",
+                skipped=len(done),
+            )
+            materials = tuple(m for m in materials if m.style_index not in done)
+
+    results: list[StyleCopy] = []
+    failed = 0
+    calls = 0
+    usages: list[dict[str, Any]] = []
+    started = time.monotonic()
+
+    for material in materials:
+        prompt = build_style_prompt(
+            material,
+            language=language,
+            canonical_terms=canonical_terms,
+            title_max_chars=cfg.title_max_chars,
+            hashtag_min=cfg.hashtag_min,
+            hashtag_max=cfg.hashtag_max,
+            hashtag_extra_languages=cfg.hashtag_extra_languages,
+        )
+
+        generated: StyleCopy | None = None
+        last_error = ""
+        for attempt in range(cfg.max_retry + 1):
+            calls += 1
+            try:
+                raw, usage = llm(prompt)
+            except RateLimitError as exc:
+                # ⚠️ **限流 ⇒ 退避，不立刻重试** —— 立刻重试只是再吃一个 429。
+                last_error = f"限流：{exc}"
+                if attempt < cfg.max_retry:
+                    delay = cfg.rate_limit_backoff_seconds * (attempt + 1)
+                    report.warning(
+                        "subcopy",
+                        f"style_{material.style_index}",
+                        f"触发限流，退避 {delay:.0f}s 后重试（第 {attempt + 1} 次）",
+                        delay_s=delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                break
+            except Exception as exc:
+                last_error = f"调用失败：{exc}"
+                continue
+            usages.append(
+                {
+                    "style_index": material.style_index,
+                    "model": cfg.model,
+                    "reasoning_effort": cfg.reasoning_effort or "max(默认)",
+                    "max_tokens": cfg.max_tokens,
+                    **usage.to_dict(),
+                }
+            )
+            _write_usage_checkpoint(usage_path, cfg, usages)
+            if usage.finish_reason == "length":
+                # ⚠️ **被 max_tokens 截断** —— 降耗杠杆的判据（ADR-007 教训：
+                # 拍低了会截断，必须实测，不拍脑袋）
+                report.warning(
+                    "subcopy",
+                    f"style_{material.style_index}",
+                    f"输出被上限 {cfg.max_tokens} 截断（finish_reason=length）"
+                    " —— 该值偏小",
+                    finish_reason=usage.finish_reason,
+                    max_tokens=cfg.max_tokens,
+                    reasoning_effort=cfg.reasoning_effort or "max(默认)",
+                )
+            try:
+                generated = parse_style_response(raw, material.style_index)
+                last_error = ""
+                break
+            except CopyError as exc:
+                last_error = str(exc)
+
+        if generated is None:
+            failed += 1
+            report.local_failure(
+                "subcopy",
+                f"style_{material.style_index}",
+                f"文案生成失败（已重试 {cfg.max_retry} 次）：{last_error}",
+            )
+            continue
+
+        # ── 词表层术语纠错（ADR-027）—— 纠错 + 留痕 ────────────────────
+        corrected, fixes = apply_term_fixes(
+            {
+                "title": generated.title,
+                "description": generated.description,
+            },
+            glossary,
+        )
+        # ⚠️ **hashtags 逐个纠错** —— 不整串拼起来纠再拆回去，
+        # 否则一个标签里的错词可能被换到隔壁标签上。
+        fixed_tags: list[str] = []
+        for tag in generated.hashtags:
+            fixed_tag, tag_hits = apply_term_fixes({"hashtag": tag}, glossary)
+            fixed_tags.append(fixed_tag["hashtag"])
+            fixes = fixes + tag_hits
+
+        item = StyleCopy(
+            style_index=material.style_index,
+            segment_id=material.segment_id,
+            start=material.start,
+            end=material.end,
+            title=corrected["title"],
+            description=corrected["description"],
+            hashtags=tuple(fixed_tags),
+            basis=generated.basis,
+            term_fixes=tuple(fixes),
+        )
+
+        ok, reason = check_style_copy(
+            item,
+            material,
+            title_max_chars=cfg.title_max_chars,
+            hashtag_min=cfg.hashtag_min,
+            hashtag_max=cfg.hashtag_max,
+        )
+        if not ok:
+            failed += 1
+            report.local_failure(
+                "subcopy",
+                f"style_{material.style_index}",
+                f"文案校验不通过：{reason}",
+            )
+            continue
+
+        flags = scan_risk(f"{item.title}\n{item.description}\n{' '.join(item.hashtags)}")
+        if flags:
+            # ⚠️ **只标注，不改写**（ADR-016 决策 6）
+            report.warning(
+                "subcopy",
+                f"style_{item.style_index}",
+                f"合规词表命中 {len(flags)} 项（**只标注，不改写**）：{'、'.join(flags)}",
+                risk_flags=list(flags),
+            )
+        if item.term_fixes:
+            # ⚠️ **纠错留痕**（N-13：不静默改）
+            detail = "、".join(f"{f.wrong}→{f.right}({f.field})" for f in item.term_fixes)
+            report.warning(
+                "subcopy",
+                f"style_{item.style_index}",
+                f"术语词表层纠错 {len(item.term_fixes)} 处：{detail}",
+                term_fixes=[f.to_dict() for f in item.term_fixes],
+            )
+
+        results.append(
+            StyleCopy(
+                style_index=item.style_index,
+                segment_id=item.segment_id,
+                start=item.start,
+                end=item.end,
+                title=item.title,
+                description=item.description,
+                hashtags=item.hashtags,
+                basis=item.basis,
+                risk_flags=flags,
+                term_fixes=item.term_fixes,
+            )
+        )
+
+        # ⚠️ **每成功一组就增量落盘** —— 实测教训：一次跑 19 组要 30 分钟，
+        # 进程被环境杀掉 ⇒ 末尾统一落盘会**丢掉全部已完成的工作**
+        # （真金白银的 LLM 调用）。增量落盘 ⇒ 续跑能接上。
+        _write_checkpoint(out_path, done, results)
+
+    elapsed = time.monotonic() - started
+
+    # ── 落盘 ──────────────────────────────────────────────────────────
+    # ⚠️ **续跑时合并已有结果** —— 否则只补了缺的会把已成功的冲掉。
+    merged = sorted(
+        {**done, **{item.style_index: item for item in results}}.values(),
+        key=lambda x: x.style_index,
+    )
+    _write_checkpoint(out_path, done, results)
+
+    # ── usage 落盘（降耗对比的前提）─────────────────────────────────
+    totals = _sum_usage(usages)
+    usage_path.write_text(
+        json.dumps(
+            {
+                "model": cfg.model,
+                "reasoning_effort": cfg.reasoning_effort or "max(默认)",
+                "max_tokens": cfg.max_tokens,
+                "calls": calls,
+                "elapsed_s": round(elapsed, 1),
+                "totals": totals,
+                "usages": usages,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for item in results:
+        report.success(
+            "subcopy",
+            f"style_{item.style_index}",
+            f"文案已生成（title {len(item.title)} 字符，hashtags {len(item.hashtags)} 个，"
+            f"basis {len(item.basis)} 条）",
+            segment_id=item.segment_id,
+            start=item.start,
+            end=item.end,
+            basis_count=len(item.basis),
+            risk_flags=list(item.risk_flags),
+            term_fix_count=len(item.term_fixes),
+        )
+
+    report.warning(
+        "subcopy",
+        "summary",
+        f"LLM 调用 {calls} 次、耗时 {elapsed:.1f}s、"
+        f"token 总量 {totals.get('total_tokens', 0)}"
+        f"（输入 {totals.get('input_tokens', 0)} / 输出 {totals.get('output_tokens', 0)}）",
+        calls=calls,
+        elapsed_s=round(elapsed, 1),
+        model=cfg.model,
+        reasoning_effort=cfg.reasoning_effort or "max(默认)",
+        max_tokens=cfg.max_tokens,
+        **totals,
+    )
+
+    return StepOutcome(
+        status="warn" if failed else "ok",
+        exit_code=0,
+        artifacts=(out_path, usage_path),
+        message=(
+            f"文案 {len(merged)} 条（相邻组级）写入 {out_path}"
+            f"（本轮新增 {len(results)} 条｜失败 {failed} 个｜"
+            f"LLM 调用 {calls} 次、耗时 {elapsed:.1f}s、token {totals.get('total_tokens', 0)}）"
+        ),
+    )
+
+
+def _write_checkpoint(
+    path: Path,
+    done: dict[int, StyleCopy],
+    results: list[StyleCopy],
+) -> None:
+    """增量落盘文案（合并续跑已有的 + 本轮已成功的）。
+
+    ⚠️ **每成功一组就调一次** —— 长跑被 kill 时，已完成的部分仍在盘上。
+    """
+    merged = sorted(
+        {**done, **{item.style_index: item for item in results}}.values(),
+        key=lambda x: x.style_index,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps([item.to_dict() for item in merged], ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _write_usage_checkpoint(
+    path: Path,
+    cfg: SubCopyConfig,
+    usages: list[dict[str, Any]],
+) -> None:
+    """增量落盘 token 用量（用法同上）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "model": cfg.model,
+                "reasoning_effort": cfg.reasoning_effort or "max(默认)",
+                "max_tokens": cfg.max_tokens,
+                "calls": len(usages),
+                "totals": _sum_usage(usages),
+                "usages": usages,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def _sum_usage(usages: list[dict[str, Any]]) -> dict[str, int]:
+    """汇总 token 用量。缺失字段按 0（**不猜**）。"""
+    totals = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "total_tokens": 0,
+    }
+    for row in usages:
+        for key in totals:
+            totals[key] += int(row.get(key, 0) or 0)
+    return totals
+
+
+def _load_segment_starts(plan: dict[str, Any]) -> dict[int, float]:
+    """从 ``plan.json`` 取每段的起始绝对秒。
+
+    **段序号 = ``ledger.segments[]`` 数组下标 + 1**（与 ``prescreen.json``
+    的 index 对齐，RES-016 已实测一致）。
+    """
+    ledger = plan.get("ledger")
+    rows = ledger.get("segments") if isinstance(ledger, dict) else None
+    if not isinstance(rows, list):
+        raise CopyError("plan.json 缺 ledger.segments 数组")
+    out: dict[int, float] = {}
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            continue
+        try:
+            out[index] = float(row["start"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not out:
+        raise CopyError("plan.json 的 ledger.segments 里没有可用的 start")
+    return out
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    """读 JSON 对象。失败 ⇒ :class:`CopyError`。"""
+    if not path.exists():
+        raise CopyError(f"文件不存在：{path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CopyError(f"JSON 读取失败：{path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise CopyError(f"JSON 根节点必须是对象：{path}")
+    return payload
+
+
+def _read_json_list(path: Path) -> list[dict[str, Any]]:
+    """读 JSON 数组（``copy.json``）。失败 ⇒ :class:`CopyError`。"""
+    if not path.exists():
+        raise CopyError(f"文件不存在：{path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CopyError(f"JSON 读取失败：{path}: {exc}") from exc
+    if not isinstance(payload, list):
+        raise CopyError(f"JSON 根节点必须是数组：{path}")
+    return [row for row in payload if isinstance(row, dict)]
+
+
+def _make_client(
+    model_id: str,
+    max_tokens: int,
+    reasoning_effort: str = "",
+) -> UsageClient:
+    """造 MiniMax 客户端（复用 1.0 的既有通道，**不新增依赖**）。
+
+    ⚠️ **返回 ``(文本, usage)``** —— usage 逐次落盘是降耗对比的前提
+    （ADR-016 2.0 修订决策 3）。
+    """
+    from liveclip.copy import make_usage_client
+
+    # ⚠️ **空串 = 不传** —— 服务端默认 max 档。
+    # 传 "max" 与不传等价，但显式写出来更利于读 usage 记录。
+    return make_usage_client(
+        model_id,
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort or None,
+    )

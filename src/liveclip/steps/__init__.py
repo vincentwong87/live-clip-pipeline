@@ -49,6 +49,7 @@ from liveclip.core.config import (
     PrescreenConfig,
     SegmentConfig,
     SubclipConfig,
+    SubCopyConfig,
 )
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
@@ -132,6 +133,12 @@ def _cleanup_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcom
     return cleanup.run(ws, cfg, report)  # type: ignore[arg-type]
 
 
+def _subcopy_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import subcopy
+
+    return subcopy.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
 #: 步骤注册表 —— 唯一注册点
 STEPS: dict[str, StepFn] = {
     "download": _download_run,
@@ -146,6 +153,7 @@ STEPS: dict[str, StepFn] = {
     "entrypoint": _entrypoint_run,
     "subclip": _subclip_run,
     "cleanup": _cleanup_run,
+    "subcopy": _subcopy_run,
 }
 
 
@@ -167,6 +175,7 @@ def step_config_class(step_name: str) -> type[object]:
         "entrypoint": EntrypointConfig,
         "subclip": SubclipConfig,
         "cleanup": CleanupConfig,
+        "subcopy": SubCopyConfig,
     }
     if step_name not in mapping:
         raise KeyError(f"未知步骤：{step_name}（已注册：{', '.join(sorted(STEPS))}）")

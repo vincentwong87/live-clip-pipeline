@@ -6,18 +6,21 @@
 
 ```
 data/sessions/<id>/segments/transcript.json     ← A-2a 转写（上游）
-data/sessions/<id>/segments/prescreen.json       ← A-1 帧信号（上游）
-  │ ① 装配逐段输入（转写句 + 帧信号字段 + 粗层卖点词命中）
+data/sessions/<id>/segments/prescreen.json       ← A-1 预筛（上游）
+  │ ① 装配逐段输入（转写句 + 粗层卖点词命中）
   │ ② 逐段调 LLM（MiniMax-M4，文本输入）
-  │ ③ 解析 ADR-034 契约（JSON 容错 + 重试）
+  │ ③ 解析瘦契约（JSON 容错 + 重试）—— **只产出 dense_ranges**
   ▼
 data/sessions/<id>/segments/analysis_llm.json    ← 本步骤产出
 ```
 
 **逐段调不整场调**（ADR-034 决策 1）—— 成本可控 + 失败隔离（单段失败不影响其他段）。
 
-**帧信号字段化，不抽帧画面给 LLM**（ADR-025 决策 3）——
-Q40 已证视频输入不划算（ADR-031）。
+**瘦契约（prompt §11 / ADR-034·035 修订）** —— 输出**只有**
+``segment_id`` + ``dense_ranges``；原 7 字段里的 verdict / verdict_reason /
+speech_good / visual_trigger / sub_segments / style_boundaries **全部删除**
+（下游不消费 + 段级无区分度 = 白烧 token）。
+⚠️ **帧信号也不再进 prompt**（只服务已删除的 visual_trigger）。
 
 **款号不进 LLM**（ADR-034 决策 4）—— 款号归属走 `match.py` 飞书图库（ADR-007）。
 """

@@ -39,6 +39,7 @@ __all__ = [
     "PreselectConfig",
     "ScanConfig",
     "SegmentConfig",
+    "SubCopyConfig",
     "SubclipConfig",
     "UploadConfig",
     "load_config",
@@ -217,12 +218,16 @@ class AnalyzeConfig:
     :param max_tokens: 单次调用的输出上限。**必须 ≥8000** —— 实测 3000 时
         reasoning token 撞上限、content 返回空（ADR-007 代价表）
     :param max_retry: 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
+    :param reasoning_effort: 思考档位。``""`` = **不传** = 服务端默认（max）。
+        ⚠️ **本任务不动分析阶段**（prompt §4：分析质量是整条链路基石），
+        字段留着只为接口一致
     """
 
     enabled: bool = True
     model: str = "MiniMax-M4"
     max_tokens: int = 8000
     max_retry: int = 1
+    reasoning_effort: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,6 +453,10 @@ class CopyConfig:
         如需英文 tag 提高搜索覆盖，届时填，不默认开
     :param model: 模型 ID。复用既有 MiniMax 客户端，**不新增依赖**
     :param max_retry: 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
+    :param reasoning_effort: 思考档位（``low`` / ``medium`` / ``high`` /
+        ``xhigh`` / ``max``）。``""`` = **不传** = 服务端默认（max）。
+        ⚠️ **降耗主杠杆**（RES-019 实测：MiniMax M4 的 low 档
+        completion_tokens 269 vs max 档 363，约省 26%）
     """
 
     language: str = "auto"
@@ -457,6 +466,63 @@ class CopyConfig:
     hashtag_extra_languages: tuple[str, ...] = ()
     model: str = "MiniMax-M4"
     max_retry: int = 1
+    reasoning_effort: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SubCopyConfig:
+    """阶段 2 · 文字侧：子片段级文案生成（ADR-016 的 2.0 版 + ADR-027）。
+
+    :param enabled: **特性开关**（Q-3）。关掉时步骤直接跳过，不改动任何文件
+    :param language: 语言判定。``auto`` = 走判定链（smartedit lang →
+        **转写文本本身** → 本项）。⚠️ **没有兜底语言** —— 全落空即停该场
+        （ADR-016 决策 3b）
+    :param smartedit_lang: ``smartedit`` 的 ``lang`` 参数（判定链第 1 级）。
+        2.0 没有开拍 chat，默认空
+    :param title_max_chars: 标题字符上限（同 1.0）
+    :param hashtag_min: 话题标签数量下限
+    :param hashtag_max: 话题标签数量上限
+    :param hashtag_extra_languages: 额外语言的话题标签。**默认空**
+    :param model: 模型 ID。复用既有 MiniMax 客户端，**不新增依赖**。
+        可换轻模型（降耗杠杆之一）
+    :param max_tokens: 输出 token 上限。⚠️ **必须实测不截断的最小值** ——
+        ADR-007 教训：拍低了 reasoning 撞上限、content 返回空。
+        文案是结构化输出，不需要分析任务那 8000 的 reasoning 余量
+    :param max_retry: 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
+    :param glossary_path: 术语表文档路径（STD-005）。``""`` = 用内置基线表
+    :param resume: **续跑开关**。True 时读已有 ``copy.json``，跳过已成功的
+        子片段，只补缺的。⚠️ **不重做已成功的** —— 一次 LLM 调用是真金白银，
+        限流后重跑全量等于重复付费
+    :param rate_limit_backoff_seconds: 限流（HTTP 429）后的退避秒数。
+        第 n 次重试等 ``n × 本值``。⚠️ **限流不是内容错误** ——
+        立刻重试只会再吃一个 429（实测 RES-018）
+    :param reasoning_effort: 思考档位（``low`` / ``medium`` / ``high`` /
+        ``xhigh`` / ``max``）。``""`` = **不传** = 服务端默认（max）。
+        ⚠️ **降耗主杠杆**（RES-019 实测：MiniMax M4 的 low 档
+        completion_tokens 269 vs max 档 363，约省 26%）
+    :param group_gap_seconds: **相邻卖点组的 gap 阈值**（秒）。gap ≤ 本值
+        归一组，> 本值断开（**宁拆不并**）。prompt §3.1 默认 30s。
+        ⚠️ **可配置**（prompt §10）—— 中间态口径，异常时回报 02 不自己拍板
+    :param top_selling_points: 每组喂给 LLM 的**卖点个数**（Top-N）。
+        prompt §12.3 / §9 L4 默认 3。⚠️ **可配置**（prompt §10）
+    """
+
+    enabled: bool = True
+    resume: bool = True
+    rate_limit_backoff_seconds: float = 60.0
+    language: str = "auto"
+    smartedit_lang: str = ""
+    title_max_chars: int = 40
+    hashtag_min: int = 2
+    hashtag_max: int = 5
+    hashtag_extra_languages: tuple[str, ...] = ()
+    model: str = "MiniMax-M4"
+    max_tokens: int = 8000
+    max_retry: int = 1
+    reasoning_effort: str = ""
+    glossary_path: str = "docs/standards/005-fabric-glossary.md"
+    group_gap_seconds: float = 30.0
+    top_selling_points: int = 3
 
 
 @dataclass(frozen=True, slots=True)

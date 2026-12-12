@@ -1,5 +1,17 @@
 """环节 2.6 文案生成（ADR-016）。
 
+**两个世代并存**（2.0 绞杀者约束，plan §3.5：新实现先并行跑通，旧实现逐步下线）：
+
+| | 1.0（本模块上半段） | 2.0（本模块下半段「2.0 相邻组级」） |
+|---|---|---|
+| 粒度 | **款级**（``style_index``） | **相邻卖点组级**（``style_index`` = 组序号）—— **已改** |
+| 数据源 | ``preselect.json``（款级现成）+ ``analysis.json`` | ``subclips.json``（+ ``transcript.json``）—— **不再读 ``analysis_llm.json``** |
+| 分组依据 | 款边界（``style_boundaries``） | **gap ≤ 30s 聚类**（``style_boundaries`` 已证是幻影） |
+| 素材 | 开拍 chat 的段级 summary | A-2a 逐句转写（``text_corrected``），**只喂 Top3 卖点 + dense 区间内的句** |
+| 编排 | ``run_copy``（本模块内） | ``liveclip.steps.subcopy``（步骤层） |
+| 术语纠错 | ❌ 无（**gap**） | ✅ 词表层（ADR-027 决策 1/2） |
+| token 用量 | ❌ 未落盘 | ✅ 逐次落盘 ``copy_usage.json``（降耗对比的前提） |
+
 **位置**：预选择之后、包装之前（ADR-016 决策 1）。先选后写 —— 只为入选款
 生成，调用数减半；且晚于包装就要回改已落盘的 meta（spec §3.5）。
 
@@ -29,6 +41,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -41,8 +54,11 @@ from liveclip.core.errors import HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
+from liveclip.glossary import Glossary, default_glossary
+from liveclip.match import LLMUsage
 
 __all__ = [
+    "AdjacentGroup",
     "BasisRef",
     "CopyAnalysis",
     "CopyClient",
@@ -50,23 +66,52 @@ __all__ = [
     "CopyFact",
     "CopyItem",
     "CopyStyle",
-    "StyleCopyInput",
+    "DenseSpan",
+    "MaterialSentence",
+    "RateLimitError",
+    "SellingPointRef",
+    "StyleCopy",
+    "StyleMaterial",
+    "SubClipSpan",
+    "TermFix",
+    "UsageClient",
+    "apply_term_fixes",
     "build_payloads",
     "build_prompt",
+    "build_style_inputs",
+    "build_style_prompt",
+    "check_style_copy",
+    "correct_terms",
+    "detect_material_language",
     "detect_transcript_language",
     "generate",
+    "group_subclips_into_adjacent_groups",
     "load_copy_analysis",
     "load_copy_index",
     "make_minimax_client",
+    "make_usage_client",
+    "parse_style_response",
+    "parse_subclip_spans",
+    "parse_transcript_sentences",
     "resolve_language",
     "run_copy",
     "scan_risk",
+    "select_top_selling_points",
     "validate",
 ]
 
 
 class CopyError(RuntimeError):
     """文案生成失败（调用失败 / 输出无法解析 / 校验不通过）。"""
+
+
+class RateLimitError(CopyError):
+    """LLM 调用被限流 / 用量上限（HTTP 429）。
+
+    ⚠️ **与普通调用失败区分开** —— 429 不是「这次内容不对」，
+    而是「现在不能再调了」。⇒ 调用方应**退避后重试**，
+    而不是立刻重试（重试也只会再吃一个 429）。
+    """
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -203,8 +248,15 @@ class CopyItem:
         }
 
 
-#: LLM 客户端签名 —— ``(prompt 文本) -> 原始输出文本``。
+#: LLM 客户端签名（1.0）—— ``(prompt 文本) -> 原始输出文本``。
 CopyClient = Callable[[str], str]
+
+#: LLM 客户端签名（2.0）—— **返回 ``(文本, usage)``**。
+#:
+#: ⚠️ 2.0 单独一个类型，**不改 1.0 的** —— 1.0 的调用方（``generate`` /
+#: ``run_copy``）不读 usage，改了会牵连一片。
+#: usage 逐次落盘是降耗对比的前提（ADR-016 2.0 修订决策 3）。
+UsageClient = Callable[[str], tuple[str, LLMUsage]]
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -385,18 +437,20 @@ COPY_PROMPT_TEMPLATE = """你是跨境女装短视频的文案写手（东南亚
    （例：花型是织出来的，不是印染的）。不要写「国家级非遗」这类背书。
 2. **每一条主张都必须能在【素材】里找到依据**，并写进 basis。
    basis 的 start / end 必须**直接抄素材里给出的起止秒**，不许自己编。
-3. 纹样寓意**可以写**（例：「鲤鱼跃龙门」象征上进、适合考试或毕业场合），
+3. **一条视频 = 一个款 = 多个卖点** —— 描述要**覆盖这一款的多个卖点**
+   （不要只写一个卖点就收尾），卖点之间用自然语串起来。
+4. 纹样寓意**可以写**（例：「鲤鱼跃龙门」象征上进、适合考试或毕业场合），
    前提是主播本场确实讲过，且必须带 basis 引用主播原话。
    ⚠️ 寓意**不得**延伸成效果承诺：不许写改运 / 招财 / 辟邪 / 治病 / 保平安 / 转运。
-4. **禁止**宗教与王室相关表述：sacred / royal / temple / blessed / holy / divine /
+5. **禁止**宗教与王室相关表述：sacred / royal / temple / blessed / holy / divine /
    王室 / 皇室 / 神圣 / 寺庙 / 佛堂。
-5. **禁止**功效宣称：cooling / quick-dry / antibacterial / UPF / skincare / ice-feel /
+6. **禁止**功效宣称：cooling / quick-dry / antibacterial / UPF / skincare / ice-feel /
    hypoallergenic，以及「凉感 / 速干 / 抗菌 / 防晒 / 护肤」等同义宣称。
    「透气」「凉爽」只能作为**手感描述**，不得延伸为功能承诺。
-6. **禁止**绝对化用语：only / No.1 / leading / the finest / best，以及「唯一 / 第一 / 顶级 / 最好」。
-7. **禁止**无源数字：不许写透气率、抗菌率、姆米、克重等没有检测支撑的指标数字。
-8. **禁止**出现款号、价格、销量、账号、供应商等业务信息。
-9. 标题要短、要具体，不堆砌形容词。
+7. **禁止**绝对化用语：only / No.1 / leading / the finest / best，以及「唯一 / 第一 / 顶级 / 最好」。
+8. **禁止**无源数字：不许写透气率、抗菌率、姆米、克重等没有检测支撑的指标数字。
+9. **禁止**出现款号、价格、销量、账号、供应商等业务信息。
+10. 标题要短、要具体，不堆砌形容词。
 
 【语言】
 文案与话题标签都用**{language_label}**写。话题标签与文案同语言。
@@ -536,6 +590,29 @@ _FACT_FORBIDDEN_PATTERNS: tuple[str, ...] = (
     "供应商",
     "货号",
     "代发",
+    # ── 2.0 补充（RES-019 真跑取证发现，原表漏了）──────────────────
+    # ⚠️ **卖点词层也会外传**（Top3 卖点是「模型照抄的原话」）⇒
+    # 禁传词表必须同时覆盖「供应商 / 商业」与「销量」两类。
+    # 供应链：供应商信息（spec §4.1「供应商」）
+    "供应链",
+    "供货",
+    "薄利多销",
+    # 销量 / 爆款：销量信息（spec §4.1「销量」）
+    "爆款",
+    "卖爆",
+    "全部包掉",
+)
+
+#: **无源数字指标**（STYLE 模板规则 8）—— 只用于**卖点词**过滤，
+#: **不用于句子级剔除**（整句剔掉会连带丢掉可用的卖点素材）。
+#:
+#: ⚠️ 为什么分开：卖点列表说「只覆盖这几个卖点」，若列表里出现「姆米」，
+#: 模型既被要求覆盖它、又被规则 8 禁止写它 ⇒ 自相矛盾 ⇒ 在词层拦掉。
+_METRIC_FORBIDDEN_PATTERNS: tuple[str, ...] = (
+    "姆米",
+    "克重",
+    "透气率",
+    "抗菌率",
 )
 
 
@@ -731,20 +808,79 @@ def detect_transcript_language(analysis: CopyAnalysis) -> str:
 # ══════════════════════════════════════════════════════════════════════════
 
 
-def make_minimax_client(model_id: str = "MiniMax-M4") -> CopyClient:
+def make_minimax_client(
+    model_id: str = "MiniMax-M4",
+    *,
+    max_tokens: int = 8000,
+    reasoning_effort: str | None = None,
+) -> CopyClient:
     """造一个复用 ``match.call_llm`` 的客户端（**不新增依赖**，ADR-016 决策 3）。
 
-    ⚠️ ``max_tokens`` 固定 ≥8000 —— 实测 3000 时 reasoning token 撞上限、
-    推理被截断、content 返回空（ADR-007 代价表）。
+    :param model_id: 模型 ID
+    :param max_tokens: 输出 token 上限。⚠️ **必须实测不截断的最小值** ——
+        ADR-007 教训：拍低了 reasoning 撞上限、content 返回空
+    :param reasoning_effort: 思考档位（``low`` / ``medium`` / ``high`` /
+        ``xhigh`` / ``max``）。``None`` = 不传 = 服务端默认（max）。
+        ⚠️ **降耗主杠杆**（RES-019 实测：M4 low 的 completion_tokens 269 vs
+        max 363，约省 26%）
+
+    :return: 客户端，签名 ``(prompt) -> 文本``（1.0 用法）
+
+    ⚠️ **429 单独识别** —— 限流要退避，不能当成内容错误立刻重试。
+    实测（RES-018）：一次跑 41 个子片段，跑到第 16 个开始连吃 429
+    （MiniMax Token Plan 用量上限），立即重试只是再吃更多 429。
     """
-    from liveclip.match import call_llm
+    from liveclip.match import MatchError, call_llm
 
     def _client(prompt: str) -> str:
-        return call_llm(
-            [{"type": "text", "text": prompt}],
-            model_id=model_id,
-            max_tokens=8000,
-        )
+        try:
+            return call_llm(
+                [{"type": "text", "text": prompt}],
+                model_id=model_id,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
+        except MatchError as exc:
+            if "429" in str(exc):
+                raise RateLimitError(str(exc)) from exc
+            raise
+
+    return _client
+
+
+def make_usage_client(
+    model_id: str = "MiniMax-M4",
+    *,
+    max_tokens: int = 8000,
+    reasoning_effort: str | None = None,
+) -> UsageClient:
+    """造一个**带 usage** 的客户端（2.0 用，**不新增依赖**）。
+
+    :param model_id: 模型 ID。可换轻模型（降耗杠杆之一）
+    :param max_tokens: 输出 token 上限。⚠️ **必须实测不截断的最小值** ——
+        ADR-007 教训：拍低了 reasoning 撞上限、content 返回空。
+        文案是结构化输出（title + desc + hashtags），不需要 8000 的分析余量
+    :param reasoning_effort: 思考档位。``None`` = 不传 = 服务端默认（max）。
+        ⚠️ **降耗主杠杆**（RES-019）
+
+    :return: 客户端，签名 ``(prompt) -> (文本, usage)``
+
+    ⚠️ **429 单独识别** —— 限流要退避，不能当成内容错误立刻重试。
+    """
+    from liveclip.match import MatchError, call_llm_with_usage
+
+    def _client(prompt: str) -> tuple[str, LLMUsage]:
+        try:
+            return call_llm_with_usage(
+                [{"type": "text", "text": prompt}],
+                model_id=model_id,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
+        except MatchError as exc:
+            if "429" in str(exc):
+                raise RateLimitError(str(exc)) from exc
+            raise
 
     return _client
 
@@ -1229,3 +1365,1082 @@ def _ledger_skus(ledger_path: Path) -> dict[str, str]:
         if sku:
             out[str(key)] = sku
     return out
+
+
+#: 相邻卖点组级人设 + 硬约束（2.0）。与 1.0 的差异 = 数据源 + **多卖点** + 术语正词表注入。
+#:
+#: ⚠️ **模板必须完全静态**（§9 L1 修缓存）：**不能出现随组变化的数字**
+#: （组序号、组区间…）。写死任何随组变化的值 ⇒ 每组模板前缀不同 ⇒
+#: MiniMax prompt caching 全部落空（实测模板 ~500 token 里 409 靠缓存白拿）。
+#: ⇒ 组序号统一在**模板之外**的组装段给出；输出里的 ``style_index`` 固定填 0，
+#: **真实组序号由代码回填**（见 :func:`parse_style_response`）。
+STYLE_PROMPT_TEMPLATE = """你是跨境女装短视频的文案写手（东南亚市场，丝绸 / 宋锦 / 香云纱类目）。
+
+【任务】
+为下面这一**组**卖点（同一条口播里连续讲到的一组卖点），写一条 TikTok 短视频的**发布文案**：标题、描述、话题标签。
+
+【写作原则】
+1. 优先写「**可验证的产品差异**」—— 买家能摸到、能对比、能看出来的差别
+   （例：花型是织出来的，不是印染的）。不要写「国家级非遗」这类背书。
+2. **每一条主张都必须能在【素材】里找到依据**，并写进 basis。
+   basis 的 start / end 必须**直接抄素材里给出的起止秒**，不许自己编。
+   只能引用**同一句**素材 —— 跨句拼接时间戳视为编造。
+3. **只覆盖【本组卖点】里列出的卖点** —— 卖点词后面的括号是该卖点在原话里的
+   起止秒区间，是这条卖点的依据位置。
+4. 纹样寓意**可以写**（例：「鲤鱼跃龙门」象征上进、适合考试或毕业场合），
+   前提是主播本场确实讲过，且必须带 basis 引用主播原话。
+   ⚠️ 寓意**不得**延伸成效果承诺：不许写改运 / 招财 / 辟邪 / 治病 / 保平安 / 转运。
+5. **禁止**宗教与王室相关表述：sacred / royal / temple / blessed / holy / divine /
+   王室 / 皇室 / 神圣 / 寺庙 / 佛堂。
+6. **禁止**功效宣称：cooling / quick-dry / antibacterial / UPF / skincare / ice-feel /
+   hypoallergenic，以及「凉感 / 速干 / 抗菌 / 防晒 / 护肤」等同义宣称。
+   「透气」「凉爽」只能作为**手感描述**，不得延伸为功能承诺。
+7. **禁止**绝对化用语：only / No.1 / leading / the finest / best，以及「唯一 / 第一 / 顶级 / 最好」。
+8. **禁止**无源数字：不许写透气率、抗菌率、姆米、克重等没有检测支撑的指标数字。
+9. **禁止**出现款号、价格、销量、账号、供应商等业务信息。
+10. 标题要短、要具体，不堆砌形容词。
+
+【语言】
+文案与话题标签都用**{language_label}**写。话题标签与文案同语言。
+
+【标题长度】
+不超过 {title_max_chars} 个字符。
+
+【话题标签】
+{hashtag_min} 到 {hashtag_max} 个；每个都**不带 # 前缀**、**不含空格**。
+{extra_languages_hint}
+
+【输出】
+**严格输出 JSON 数组**，不要任何解释文字、不要 Markdown 代码块：
+[{{"style_index": 0, "title": "...", "description": "...",
+  "hashtags": ["...", "..."],
+  "basis": [{{"start": 0, "end": 0, "claim": "这条主张对应的素材原话要点"}}]}}]
+
+（``style_index`` **固定填 0** —— 真实组序号由系统回填，不要自己编号。）
+"""
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 2.0 相邻卖点组级（阶段 2 · 文字侧）—— 取代「子片段级」与「款级」两版
+# ══════════════════════════════════════════════════════════════════════════
+#
+# ⚠️ **粒度两轮纠偏**：
+# 1. 初版 prompt 把文案粒度写成「子片段级」（41 次调用）⇒ 撞 MiniMax 配额。
+# 2. 改「款级」后，款级分组依据 ``style_boundaries`` **被数据复查证伪**
+#    （既漏标又错标：款9横跨 628s 塞 13 卖点）⇒ 是**幻影**。
+#
+# ⇒ **最终口径 = 相邻卖点组**（prompt §3.1 / §12.1）：
+#   按子片段起止秒排序，**gap ≤ 30s 归一组**（宁拆不并），**不再读任何款边界**。
+#   实测 67 分钟场次 41 子片段 ⇒ **16 组** ⇒ 16 次 LLM 调用。
+#
+# 2.0 没有 `preselect.json`（款级现成）⇒ 组从 `subclips.json` 重新聚类。
+# ⚠️ **本段不再读 `analysis_llm.json`**（瘦契约后它只有 `dense_ranges`，
+# 且不含逐 dense 的卖点词归属 —— 卖点词随子片段的 `dense_bounds` 落盘）。
+#
+# | 1.0 字段 | 2.0 对应 | 说明 |
+# |---|---|---|
+# | ``style_index``（款） | ``style_index``（组序号） | **语义已换**（落盘契约不变） |
+# | ``summary``（开拍事实句） | 该组多个子片段的 ``text_corrected`` | basis 来源 |
+# | ``dense_range`` | 该组区间（子片段并集的起止） | basis 校验区间 |
+# | ``analysis._source`` 语言标记 | 转写文本本身判定 | ADR-016 决策 3b 四级链复用 |
+#
+# 本段全部是**纯函数**（零 IO、零网络）—— IO 与 MiniMax 调用在步骤层。
+
+
+
+@dataclass(frozen=True, slots=True)
+class AdjacentGroup:
+    """一个**相邻卖点组**（gap 聚类的结果）—— 一个组 = 一条文案 = 一个发布单位。
+
+    ⚠️ **语义已从「款组」改为「相邻卖点组」**（prompt §12.1）：款级分组依据
+    ``style_boundaries`` 已证是幻影（既漏标又错标）⇒ 改按 **gap ≤ 30s** 聚类。
+    **字段结构沿用款级那版**（不新增字段），只换语义与命名。
+
+    :param style_index: 组序号（本地索引，**不是款号** —— 款号走飞书图库）。
+        ⚠️ 字段名沿用 ``style_index``（落盘契约不变），语义 = **组序号**
+    :param segment_id: 时间主体粗切段序号
+    :param group_index: 该段内的组序号
+    :param start: 组区间起始秒（**全场绝对秒**）
+    :param end: 组区间结束秒
+    :param selling_points: 该组**多个**卖点的并集（去重，保首次出现序）
+    :param subclip_indices: 归入该组的子片段序号
+    :param cross_segment: 该组是否横跨多个粗切段
+    """
+
+    style_index: int
+    segment_id: int
+    group_index: int
+    start: float
+    end: float
+    selling_points: tuple[str, ...] = ()
+    subclip_indices: tuple[int, ...] = ()
+    cross_segment: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TermFix:
+    """一次术语纠错的留痕（N-13：被改的东西必须看得见）。
+
+    :param field: 被纠错的字段（``title`` / ``description`` / ``hashtags``）
+    :param wrong: 错词
+    :param right: 正词
+    :param count: 出现次数
+    """
+
+    field: str
+    wrong: str
+    right: str
+    count: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "field": self.field,
+            "wrong": self.wrong,
+            "right": self.right,
+            "count": self.count,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class MaterialSentence:
+    """一条**可外传**的口播素材（全场绝对秒）。
+
+    :param start: 句起始秒（**全场绝对秒**）
+    :param end: 句结束秒
+    :param text: 句文本（**已过 glossary 校正**，见 ``transcript.text_corrected``）
+    """
+
+    start: float
+    end: float
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class DenseSpan:
+    """一个 **dense 区间**（LLM 判定的卖点密集段，**全场绝对秒**）+ 它带的卖点词。
+
+    ⚠️ **来自 ``subclips.json`` 的 ``dense_bounds``** —— 不是 ``analysis_llm.json``
+    （瘦契约后那里只有 ``dense_ranges``，不含逐 dense 的卖点词归属；
+    且款级已废，dense 区间随子片段落盘即可）。
+
+    :param start: dense 起点秒（全场绝对秒）
+    :param end: dense 终点秒
+    :param selling_points: 这个 dense 区间里主播讲的卖点词
+    """
+
+    start: float
+    end: float
+    selling_points: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SubClipSpan:
+    """一个续切子片段的区间与卖点词（``subclips.json`` 的一行）。
+
+    :param index: 子片段序号（``subclips.json`` 里的 ``index``）
+    :param segment_id: 来源粗切段序号
+    :param start: 起始秒（**全场绝对秒**，dense 吸附后的切点）
+    :param end: 结束秒
+    :param selling_points: 卖点词（A-2b 从主播原话提取）
+    :param segment_ids: 覆盖的粗切段序号（跨段时 >1 个）
+    :param dense_spans: 该子片段覆盖的 dense 区间（**L3 的「dense 区间内」判据**）
+    """
+
+    index: int
+    segment_id: int
+    start: float
+    end: float
+    selling_points: tuple[str, ...] = ()
+    segment_ids: tuple[int, ...] = ()
+    dense_spans: tuple[DenseSpan, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SellingPointRef:
+    """一个卖点词在组内的定位（**Top3 卖点**用）。
+
+    :param word: 卖点词（主播原话里的词，**照抄不发挥**）
+    :param start: 该卖点所在 dense 区间的起始秒（**全场绝对秒**）
+    :param end: 该卖点所在 dense 区间的结束秒
+    :param weight: 权重 = 该词在组内各子片段 ``selling_points`` 里的
+        **出现次数（跨子片段累加）**（prompt §12.3）
+    """
+
+    word: str
+    start: float
+    end: float
+    weight: int = 1
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "word": self.word,
+            "start": round(self.start, 3),
+            "end": round(self.end, 3),
+            "weight": self.weight,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StyleMaterial:
+    """一个**相邻组**的生成素材（已脱敏，可直接送 LLM）。
+
+    ⚠️ **不含款号 / 价格 / 供应商**（ADR-016 决策 5 + spec §4.1）：
+    含商业内容的句子在组装时就被整句剔除，模型**根本看不到**。
+
+    ⚠️ **卖点只留 Top3**（prompt §12.3 / §9 L4）—— 一组卖点可能十几个
+    （实测款级最密 13 个），全喂会把 input 撑爆且文案覆盖失焦。
+
+    :param style_index: 组序号（本地索引，**不是款号**）
+    :param segment_id: 时间主体粗切段序号
+    :param start: 组区间起始秒
+    :param end: 组区间结束秒
+    :param selling_points: 该组的 **Top3 卖点词**（权重降序）
+    :param point_refs: Top3 卖点各自的定位（词 + dense 区间起止 + 权重）
+    :param sentences: 该组区间内、**且落在 dense 区间内**的口播素材句（L3 精简）
+    """
+
+    style_index: int
+    segment_id: int
+    start: float
+    end: float
+    selling_points: tuple[str, ...]
+    sentences: tuple[MaterialSentence, ...]
+    point_refs: tuple[SellingPointRef, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StyleCopy:
+    """一条款级文案。
+
+    :param style_index: 款序号（**本地索引**，不是款号）
+    :param style_code: 款号。**本地按台账绑定** —— 模型不接触款号
+        （ADR-016 决策 5）
+    :param segment_id: 来源粗切段序号
+    :param start: 款区间起始秒（basis 校验区间）
+    :param end: 款区间结束秒
+    :param title: 标题。**非空是硬要求**
+    :param description: 描述
+    :param hashtags: 话题标签（2–5 个，不带 ``#``）
+    :param basis: 依据列表。**非空是硬要求**
+    :param risk_flags: 合规命中标注（**只标注，不改写**）
+    :param term_fixes: 术语纠错留痕
+    """
+
+    style_index: int
+    style_code: str = ""
+    segment_id: int = 0
+    start: float = 0.0
+    end: float = 0.0
+    title: str = ""
+    description: str = ""
+    hashtags: tuple[str, ...] = ()
+    basis: tuple[BasisRef, ...] = ()
+    risk_flags: tuple[str, ...] = ()
+    term_fixes: tuple[TermFix, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "style_index": self.style_index,
+            "style_code": self.style_code,
+            "segment_id": self.segment_id,
+            "start": round(self.start, 3),
+            "end": round(self.end, 3),
+            "title": self.title,
+            "description": self.description,
+            "hashtags": list(self.hashtags),
+            "basis": [b.to_dict() for b in self.basis],
+            "risk_flags": list(self.risk_flags),
+            "term_fixes": [f.to_dict() for f in self.term_fixes],
+        }
+
+
+def parse_subclip_spans(payload: Mapping[str, Any]) -> tuple[SubClipSpan, ...]:
+    """从 ``subclips.json`` 的**已解析**内容取子片段区间。
+
+    ⚠️ **同时取 ``dense_bounds``**（L3 的判据依赖它）—— 每个 dense 区间带
+    自己的卖点词。⚠️ **没有** ``dense_bounds`` 时退化为「子片段自身区间当 dense」。
+
+    :param payload: ``subclips.json`` 的根对象
+    :raises CopyError: 结构不对
+    """
+    rows = payload.get("subclips")
+    if not isinstance(rows, list):
+        raise CopyError("subclips.json 缺 subclips 数组")
+    out: list[SubClipSpan] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            index = int(row["index"])
+            start = float(row["start"])
+            end = float(row["end"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CopyError(f"subclips.json 里的子片段结构不完整：{exc}") from exc
+        segment_id = int(row.get("segment_id", 0) or 0)
+        raw_ids = row.get("segment_ids") or []
+        segment_ids = tuple(int(x) for x in raw_ids) if isinstance(raw_ids, list) else ()
+        points = row.get("selling_points") or []
+        if not isinstance(points, list):
+            points = []
+        dense_spans = _parse_dense_spans(row.get("dense_bounds"))
+        if not dense_spans:
+            # ⚠️ **兜底**：没有 dense 归属时，子片段自身区间就是「dense 区间」。
+            # （否则 L3 会把该子片段的素材全过滤掉 ⇒ 该组直接消失。）
+            dense_spans = (
+                DenseSpan(start=start, end=end, selling_points=tuple(
+                    str(p) for p in points if str(p).strip()
+                )),
+            )
+        out.append(
+            SubClipSpan(
+                index=index,
+                segment_id=segment_id,
+                start=start,
+                end=end,
+                selling_points=tuple(str(p) for p in points if str(p).strip()),
+                segment_ids=segment_ids or (segment_id,),
+                dense_spans=dense_spans,
+            )
+        )
+    return tuple(out)
+
+
+def _parse_dense_spans(raw: Any) -> tuple[DenseSpan, ...]:
+    """解析 ``subclips.json`` 的 ``dense_bounds``（**全场绝对秒**）。
+
+    ⚠️ **绝对秒，不是相对段起点秒** —— ``dense_bounds[].start/end`` 已是绝对值
+    （``relative_start/relative_end`` 才是相对秒）。用错会让素材区间整体偏移
+    一个段起点 ⇒ 素材全被 L3 过滤掉。
+    """
+    if not isinstance(raw, list):
+        return ()
+    out: list[DenseSpan] = []
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        try:
+            start = float(row["start"])
+            end = float(row["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        points = row.get("selling_points") or []
+        if not isinstance(points, list):
+            points = []
+        out.append(
+            DenseSpan(
+                start=start,
+                end=end,
+                selling_points=tuple(str(p) for p in points if str(p).strip()),
+            )
+        )
+    return tuple(out)
+
+
+def group_subclips_into_adjacent_groups(
+    spans: Sequence[SubClipSpan],
+    *,
+    gap_seconds: float = 30.0,
+    segment_starts: Mapping[int, float] | None = None,
+) -> tuple[AdjacentGroup, ...]:
+    """**子片段 → 相邻卖点组**（gap 聚类，**宁拆不并**）。
+
+    做法（prompt §3.1）：
+    - 按子片段起止秒**全局排序**；
+    - 相邻间隔 ``gap ≤ gap_seconds`` 归一组，``gap > gap_seconds`` **断开**；
+    - **不读** ``style_boundaries``（已证幻影：既漏标又错标）—— 分组只依赖
+      已验证的 dense 区间 + 一个 gap 参数。
+
+    :param spans: 子片段区间
+    :param gap_seconds: gap 阈值（秒）。**可配置**（prompt §10）
+    :param segment_starts: ``{段号: 段起始绝对秒}`` —— 用于「跨粗切段的子片段
+        按时间主体归属」。``None`` ⇒ 全部按 ``segment_id`` 归属
+    :return: 相邻卖点组（按时间升序，``style_index`` 从 1 开始）
+
+    ⚠️ **组可以跨粗切段**（粗切段是视频切片边界，不是款边界）——
+    ``cross_segment`` 标记这种情况，``segment_id`` 取**组内时间主体**。
+    """
+    ordered = sorted(spans, key=lambda s: (s.start, s.end, s.index))
+    if not ordered:
+        return ()
+
+    homes = _dominant_segments(ordered, segment_starts)
+
+    clusters: list[list[SubClipSpan]] = []
+    current: list[SubClipSpan] = [ordered[0]]
+    for previous, span in itertools.pairwise(ordered):
+        gap = span.start - previous.end
+        if gap <= gap_seconds:
+            current.append(span)
+        else:
+            clusters.append(current)
+            current = [span]
+    clusters.append(current)
+
+    # 每个段内的组序号
+    per_segment: dict[int, int] = {}
+    groups: list[AdjacentGroup] = []
+    for members in clusters:
+        member_homes = [homes[span.index] for span in members]
+        counts: dict[int, int] = {}
+        for home in member_homes:
+            counts[home] = counts.get(home, 0) + 1
+        # ⚠️ **时间主体** = 成员数最多的段；并列取段号小的（确定性）
+        segment_id = min(counts, key=lambda seg: (-counts[seg], seg))
+        group_index = per_segment.get(segment_id, 0) + 1
+        per_segment[segment_id] = group_index
+
+        merged_points: list[str] = []
+        for member in members:
+            for point in member.selling_points:
+                if point not in merged_points:
+                    merged_points.append(point)
+
+        groups.append(
+            AdjacentGroup(
+                style_index=len(groups) + 1,
+                segment_id=segment_id,
+                group_index=group_index,
+                start=min(m.start for m in members),
+                end=max(m.end for m in members),
+                selling_points=tuple(merged_points),
+                subclip_indices=tuple(m.index for m in members),
+                cross_segment=len(set(member_homes)) > 1,
+            )
+        )
+    return tuple(groups)
+
+
+def _dominant_segments(
+    spans: Sequence[SubClipSpan],
+    segment_starts: Mapping[int, float] | None,
+) -> dict[int, int]:
+    """每个子片段的**时间主体段**（``{子片段序号: 段号}``）。
+
+    ⚠️ **按时间中点判**（不是按 ``segment_ids[0]``）—— 跨段子片段的中点落在
+    哪一段，就算哪一段的（prompt §3.1「跨粗切段的子片段按时间主体归属」）。
+    """
+    if not segment_starts:
+        return {span.index: span.segment_id for span in spans}
+
+    ordered = sorted(segment_starts.items())
+    segment_ends: dict[int, float] = {}
+    for position, (segment_id, _start) in enumerate(ordered):
+        segment_ends[segment_id] = (
+            ordered[position + 1][1] if position + 1 < len(ordered) else float("inf")
+        )
+
+    out: dict[int, int] = {}
+    for span in spans:
+        middle = (span.start + span.end) / 2.0
+        home: int | None = None
+        for segment_id in span.segment_ids or (span.segment_id,):
+            if segment_starts.get(segment_id, 0.0) <= middle < segment_ends.get(segment_id, 0.0):
+                home = segment_id
+                break
+        if home is None:
+            home = span.segment_ids[0] if span.segment_ids else span.segment_id
+        out[span.index] = home
+    return out
+
+
+
+def parse_transcript_sentences(payload: Mapping[str, Any]) -> tuple[MaterialSentence, ...]:
+    """从 ``transcript.json`` 的**已解析**内容取逐句转写。
+
+    **用 ``text_corrected``**（已过 glossary 词表层校正）⇒ 送进 LLM 的素材
+    本身就是正词，模型抄错的机会少一层。
+
+    :raises CopyError: 结构不对
+    """
+    rows = payload.get("sentences")
+    if not isinstance(rows, list):
+        raise CopyError("transcript.json 缺 sentences 数组")
+    out: list[MaterialSentence] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        text = str(row.get("text_corrected") or row.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            start = float(row["start"])
+            end = float(row["end"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CopyError(f"transcript.json 里的句子结构不完整：{exc}") from exc
+        out.append(MaterialSentence(start=start, end=end, text=text))
+    return tuple(out)
+
+
+def select_top_selling_points(
+    spans: Sequence[SubClipSpan],
+    group: AdjacentGroup,
+    *,
+    top_n: int = 3,
+    fallback_sentences: Sequence[MaterialSentence] = (),
+) -> tuple[SellingPointRef, ...]:
+    """组内 **Top3 卖点**（prompt §12.3 口径 / §9 L4 降耗杠杆）。
+
+    口径（**照此实现，不回来问**）：
+    - 权重 = 卖点词在组内**各子片段** ``selling_points`` 里的**出现次数**
+      （跨子片段累加）；
+    - 按权重**降序**取前 ``top_n``（默认 3）；
+    - **并列按首现时间先后**（先讲到的排前面）；
+    - 组内不足 ``top_n`` 个 ⇒ 全取；
+    - 组内**无任何卖点词**（dense 全空）⇒ 从该组转写文本抽 ``top_n`` 个
+      **高频词**兜底（:func:`_fallback_top_terms`）。
+
+    :param spans: 全部子片段（用 ``group.subclip_indices`` 找组成员）
+    :param group: 目标相邻组
+    :param top_n: 取前几个。**可配置**（prompt §10）
+    :param fallback_sentences: 组内转写句（兜底抽词用）
+    :return: Top3 卖点（权重降序）；**空元组** = 无卖点且无兜底
+
+    ⚠️ **定位区间取自 dense**（不是子片段区间）—— 卖点词的依据位置是
+    dense 区间（``dense_bounds``），模型 basis 要引用这里给的起止秒。
+    """
+    members = [span for span in spans if span.index in set(group.subclip_indices)]
+    members.sort(key=lambda s: (s.start, s.index))
+
+    # ── 权重：跨子片段累加出现次数 ─────────────────────────────────
+    # ⚠️ **禁传词直接剔除**（spec §4.1）—— 卖点词是「模型照抄的原话」，
+    # 「源头工厂」「自己的供应链」这类词进了卖点列表 ⇒ 模型会直接写进文案
+    # ⇒ 违反「禁外传价格/供应商」。**在词层拦住，不靠 prompt 说别写**。
+    weights: dict[str, int] = {}
+    first_seen: dict[str, float] = {}
+    for member in members:
+        for word in member.selling_points:
+            text = word.strip()
+            if not text or not _fact_is_exposable(text):
+                continue
+            if any(pattern in text for pattern in _METRIC_FORBIDDEN_PATTERNS):
+                continue
+            weights[text] = weights.get(text, 0) + 1
+            if text not in first_seen:
+                first_seen[text] = member.start
+
+    # ── 定位：组内所有含该词的 dense 区间（并集起止）────────────────
+    locations: dict[str, tuple[float, float]] = {}
+    for member in members:
+        for dense in member.dense_spans:
+            for word in dense.selling_points:
+                text = word.strip()
+                if not text:
+                    continue
+                start, end = locations.get(text, (dense.start, dense.end))
+                locations[text] = (min(start, dense.start), max(end, dense.end))
+
+    ranked = sorted(weights, key=lambda w: (-weights[w], first_seen.get(w, 0.0)))
+    top = ranked[: max(top_n, 0)]
+
+    refs: list[SellingPointRef] = []
+    for word in top:
+        start, end = locations.get(word, (group.start, group.end))
+        refs.append(
+            SellingPointRef(
+                word=word,
+                start=start,
+                end=end,
+                weight=weights[word],
+            )
+        )
+
+    if refs:
+        return tuple(refs)
+
+    # ── 兜底：组内无任何卖点词 ⇒ 从转写文本抽高频词 ────────────────
+    return _fallback_top_terms(fallback_sentences, top_n=top_n)
+
+
+def _fallback_top_terms(
+    sentences: Sequence[MaterialSentence],
+    *,
+    top_n: int = 3,
+) -> tuple[SellingPointRef, ...]:
+    """组内**无卖点词**时的兜底：从转写文本抽高频词（prompt §12.3）。
+
+    ⚠️ **优先用术语表正词**（STD-005 正词表 = 卖点词表）—— 命中即为
+    真实卖点词，比 n-gram 可靠；不够 ``top_n`` 个才用中文 n-gram 补。
+
+    ⚠️ n-gram 兜底是**粗口径**（无分词器）—— 只保证 prompt 里有东西可写，
+    不保证词质量。真跑质量对比在配额恢复后做（§12.5「等配额」项）。
+    """
+    if top_n <= 0 or not sentences:
+        return ()
+
+    joined = "".join(sentence.text for sentence in sentences)
+    counts: dict[str, int] = {}
+    order: dict[str, int] = {}
+    for word in default_glossary().canonical_words():
+        hits = joined.count(word)
+        if hits > 0:
+            counts[word] = hits
+            order[word] = joined.find(word)
+
+    if len(counts) < top_n:
+        for term in _cjk_ngrams(joined):
+            if term in counts:
+                continue
+            counts[term] = 1
+            order[term] = joined.find(term)
+
+    ranked = sorted(counts, key=lambda w: (-counts[w], order.get(w, 0)))
+    chosen = ranked[:top_n]
+    if not chosen:
+        return ()
+
+    out: list[SellingPointRef] = []
+    for word in chosen:
+        start = min(
+            (s.start for s in sentences if word in s.text),
+            default=min(s.start for s in sentences),
+        )
+        end = max(
+            (s.end for s in sentences if word in s.text),
+            default=max(s.end for s in sentences),
+        )
+        out.append(SellingPointRef(word=word, start=start, end=end, weight=1))
+    return tuple(out)
+
+
+#: 兜底抽词时用的停用词（高频但无卖点价值的词）
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "我们",
+        "你们",
+        "他们",
+        "这个",
+        "那个",
+        "就是",
+        "然后",
+        "所以",
+        "因为",
+        "可以",
+        "一个",
+        "今天",
+        "姐妹",
+        "宝宝",
+        "家人",
+        "喜欢",
+        "真的",
+        "非常",
+        "大家",
+        "现在",
+        "已经",
+        "如果",
+        "或者",
+        "而且",
+        "这样",
+        "什么",
+        "怎么",
+        "自己",
+        "知道",
+        "觉得",
+    }
+)
+
+
+def _cjk_ngrams(text: str, *, min_len: int = 2, max_len: int = 4) -> list[str]:
+    """中文 2–4 字 n-gram（**无分词器的粗口径兜底**）。
+
+    ⚠️ **只用于卖点词全空时的兜底** —— 会切出无意义的碎片
+    （「这个」「然后」），所以先用术语表正词，n-gram 只补位。
+    """
+    out: list[str] = []
+    run = ""
+    for char in text:
+        if "一" <= char <= "鿿":
+            run += char
+            continue
+        if len(run) >= min_len:
+            for size in range(min_len, max_len + 1):
+                for i in range(len(run) - size + 1):
+                    gram = run[i : i + size]
+                    if gram not in _STOPWORDS:
+                        out.append(gram)
+        run = ""
+    if len(run) >= min_len:
+        for size in range(min_len, max_len + 1):
+            for i in range(len(run) - size + 1):
+                gram = run[i : i + size]
+                if gram not in _STOPWORDS:
+                    out.append(gram)
+    return out
+
+
+def build_style_inputs(
+    groups: Sequence[AdjacentGroup],
+    sentences: Sequence[MaterialSentence],
+    spans: Sequence[SubClipSpan] = (),
+    *,
+    top_n: int = 3,
+) -> tuple[tuple[StyleMaterial, ...], tuple[int, ...]]:
+    """组装待生成文案的**相邻组**素材（**已脱敏** + **已精简**）。
+
+    :param groups: 相邻卖点组
+    :param sentences: 全场逐句转写
+    :param spans: 全部子片段（算 Top3 卖点用）
+    :param top_n: 每组喂几个卖点（**可配置**，prompt §10）
+    :return: ``(素材列表, 无可用素材的组序号)``
+
+    ⚠️ **只取与组区间有重叠的句** —— 素材越界，模型越容易串组。
+    ⚠️ **含价格 / 成本 / 供应商的句子整句剔除**（spec §4.1 / ADR-016 决策 5）
+    ⇒ 被剔除的句子不会成为 basis 的可选来源，模型无从引用它。
+
+    ⚠️ **L3 精简（§9）**：只保留**落在 dense 区间内**的句子 —— dense 之外
+    不喂。⚠️ 2.0 的素材是**转写句**（不是 1.0 的 ``category``/``summary``
+    事实段）⇒ 「去 category 前缀 / 压缩 summary」这两步在 2.0 **不适用**，
+    本函数只做「只留 dense 区间内」这一条。
+
+    ⚠️ **L4 Top-N（§9）**：卖点只留 Top3（:func:`select_top_selling_points`）
+    ⇒ 卖点列表从「组内全并集」缩到 3 个，input token 大头（素材 facts）
+    随之下降。
+    """
+    out: list[StyleMaterial] = []
+    empty: list[int] = []
+    for group in groups:
+        inside = tuple(
+            sentence
+            for sentence in sentences
+            if min(sentence.end, group.end) - max(sentence.start, group.start) > 0.0
+            and _fact_is_exposable(sentence.text)
+        )
+        if not inside:
+            empty.append(group.style_index)
+            continue
+
+        # ── L3：只留 dense 区间内的句（dense 之外不喂）────────────────
+        dense_ranges = _group_dense_ranges(spans, group)
+        if dense_ranges:
+            trimmed = tuple(
+                sentence
+                for sentence in inside
+                if any(
+                    min(sentence.end, d_end) - max(sentence.start, d_start) > 0.0
+                    for d_start, d_end in dense_ranges
+                )
+            )
+        else:
+            # ⚠️ **没有 dense 归属** ⇒ 不裁剪（否则整组素材被清空）
+            trimmed = inside
+        if not trimmed:
+            trimmed = inside
+
+        refs = select_top_selling_points(
+            spans,
+            group,
+            top_n=top_n,
+            fallback_sentences=trimmed,
+        )
+
+        out.append(
+            StyleMaterial(
+                style_index=group.style_index,
+                segment_id=group.segment_id,
+                start=group.start,
+                end=group.end,
+                selling_points=tuple(ref.word for ref in refs),
+                sentences=trimmed,
+                point_refs=refs,
+            )
+        )
+    return tuple(out), tuple(empty)
+
+
+def _group_dense_ranges(
+    spans: Sequence[SubClipSpan],
+    group: AdjacentGroup,
+) -> tuple[tuple[float, float], ...]:
+    """组内所有 dense 区间（**全场绝对秒**）—— L3 的判据来源。"""
+    wanted = set(group.subclip_indices)
+    out: list[tuple[float, float]] = []
+    for span in spans:
+        if span.index not in wanted:
+            continue
+        for dense in span.dense_spans:
+            out.append((dense.start, dense.end))
+    return tuple(out)
+
+
+def correct_terms(
+    text: str,
+    glossary: Glossary | None = None,
+) -> tuple[str, tuple[tuple[str, str, int], ...]]:
+    """**词表层**术语纠错（ADR-027 决策 1/2）—— 错词 → 正词。
+
+    :param text: 待纠错文本
+    :param glossary: 术语表。``None`` = 内置基线表
+    :return: ``(校正后文本, ((错词, 正词, 次数), ...))`` —— 留痕用
+
+    ⚠️ **不做语义判断** —— 表里没有的一律不换（同 :func:`liveclip.glossary.correct_text`）。
+
+    ⚠️ **本函数不去空白**（与 ``glossary.correct_text`` 的差异）：那份是给
+    **中文 ASR** 用的（去掉字间空格才能匹配子串），而文案可能是**英文**
+    （东南亚市场）—— 去空格会把 "hand woven" 粘成 "handwoven"，**改坏文案**。
+    ⇒ 这里只做「表里列了这个错词 → 换成正词」，不动空白。
+    """
+    table = glossary or default_glossary()
+    out = text
+    fixes: list[tuple[str, str, int]] = []
+    for wrong, right in table.wrong_to_right():
+        count = out.count(wrong)
+        if count <= 0:
+            continue
+        out = out.replace(wrong, right)
+        fixes.append((wrong, right, count))
+    return out, tuple(fixes)
+
+
+def apply_term_fixes(
+    fields: Mapping[str, str],
+    glossary: Glossary | None = None,
+) -> tuple[dict[str, str], tuple[TermFix, ...]]:
+    """对多个字段逐个过词表层纠错，返回纠正结果与**留痕**。
+
+    :param fields: ``{字段名: 文本}``
+    :return: ``(纠正后的字段字典, (TermFix, ...))``
+
+    ⚠️ **不静默改**（N-13）—— 每处纠正都留一条 :class:`TermFix`，
+    由步骤层写进 ``copy.json`` 与运行报告。
+    """
+    out: dict[str, str] = {}
+    fixes: list[TermFix] = []
+    for name, value in fields.items():
+        corrected, hits = correct_terms(value, glossary)
+        out[name] = corrected
+        for wrong, right, count in hits:
+            fixes.append(TermFix(field=name, wrong=wrong, right=right, count=count))
+    return out, tuple(fixes)
+
+
+def detect_material_language(sentences: Sequence[MaterialSentence]) -> str:
+    """从**转写文本本身**判定口播语言（ADR-016 决策 3b 第 3 级）。
+
+    含中文字符的句占多数 ⇒ ``zh``，一个都没有 ⇒ ``en``。
+
+    :return: ``"zh"`` / ``"en"``；**判不出返回空串**（不是默认英文）
+
+    ⚠️ 2.0 素材是**逐句**转写（1.0 是开拍的段级 summary），没有「闲聊段」
+    可排除 ⇒ 判据退化为「整体文本」。逐句更细，但闲聊句仍是模板话 ——
+    这是本判据的已知弱点，等多账号阶段（阶段 3）再细化。
+    """
+    if not sentences:
+        return ""
+    cjk = re.compile(r"[\u4e00-\u9fff]")
+    zh = sum(1 for sentence in sentences if cjk.search(sentence.text))
+    if zh * 2 >= len(sentences):
+        return "zh"
+    if zh == 0:
+        return "en"
+    return ""
+
+
+def build_style_prompt(
+    material: StyleMaterial,
+    *,
+    language: str = "en",
+    canonical_terms: Sequence[str] = (),
+    title_max_chars: int = 40,
+    hashtag_min: int = 2,
+    hashtag_max: int = 5,
+    hashtag_extra_languages: Sequence[str] = (),
+) -> str:
+    """组装**相邻组级** prompt（人设 + 硬约束 + 本组 **Top3 卖点** + 术语正词表）。
+
+    ⚠️ **素材里没有款号**（ADR-016 决策 5）：组序号是本地序号，
+    款号归属走飞书图库（ADR-007）。
+
+    ⚠️ **术语正词表进 prompt** —— 「精度靠查表校验兜底，不靠限制 LLM 怎么写」
+    （spec §9.1.1）⇒ **提示词给正词 + 事后机械查表兜底**两头都做。
+
+    ⚠️ **模板在组装段之前、且完全静态**（§9 L1 修缓存）—— 模板里的每个
+    占位符值（语言 / 长度 / 标签数）都是**配置常量**，组间一致 ⇒
+    MiniMax prompt caching 的前缀命中。**组序号与组区间只在模板之后给出**。
+    """
+    extra_hint = ""
+    if hashtag_extra_languages:
+        names = "、".join(language_label(x) for x in hashtag_extra_languages)
+        extra_hint = f"另外补 1 个{names}话题标签（可被平台识别为多语言标签）。"
+
+    terms = "、".join(canonical_terms) if canonical_terms else "（术语表为空）"
+
+    if material.point_refs:
+        point_lines = []
+        for ref in material.point_refs:
+            point_lines.append(
+                f"- {ref.word}（{ref.start:.1f}-{ref.end:.1f} 秒"
+                f"，主播讲了 {ref.weight} 次）"
+            )
+        points_block = "\n".join(point_lines)
+    else:
+        points_block = "（本组没有可用卖点词）"
+
+    lines = [
+        STYLE_PROMPT_TEMPLATE.format(
+            language_label=language_label(language),
+            title_max_chars=title_max_chars,
+            hashtag_min=hashtag_min,
+            hashtag_max=hashtag_max,
+            extra_languages_hint=extra_hint,
+        ),
+        "【这一组】",
+        f"组序号：{material.style_index}",
+        f"时间区间：{material.start:.1f}-{material.end:.1f} 秒",
+        "",
+        "【本组卖点】（**只覆盖下面这几个卖点**，其余卖点不要写）",
+        points_block,
+        "",
+        "【术语正词表】⚠️ 文案里提到面料 / 工艺 / 纹样时，"
+        "**只能用下列正词**，不得用错词、不得自造：",
+        terms,
+        "",
+        "【素材】（主播口播的原话转写；start/end 是**全场绝对秒**，"
+        "写进 basis 时必须**原样抄这里的数值**）",
+    ]
+    for index, sentence in enumerate(material.sentences, start=1):
+        # ⚠️ **秒数给 1 位小数** —— 取整（337.05 → 337）会让 basis 校验
+        # 因 0.5s 容差判不过（0.87s 的舍入误差 > 容差）。1 位小数误差 ≤0.05s。
+        lines.append(f"{index}. [{sentence.start:.1f}-{sentence.end:.1f}] {sentence.text}")
+    return "\n".join(lines)
+
+
+def parse_style_response(raw: str, style_index: int) -> StyleCopy:
+    """解析模型输出 → :class:`StyleCopy`。
+
+    ⚠️ **模板要求 ``style_index`` 固定填 0**（§9 L1 修缓存：模板不能含随组
+    变化的数字）⇒ **真实组序号由本函数回填**，不读模型给的 0。
+
+    :param style_index: **真实组序号**（回填用）
+    :raises CopyError: 输出不是 JSON 数组 / 找不到本组 / 字段结构不对
+    """
+    payload = _extract_json_array(raw)
+    if payload is None:
+        raise CopyError(f"模型输出无法解析为 JSON 数组：{raw[:200]}")
+
+    entry: dict[str, Any] | None = None
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        if int(row.get("style_index", -1) or -1) == style_index:
+            entry = row
+            break
+    if entry is None and len(payload) == 1 and isinstance(payload[0], dict):
+        entry = payload[0]
+    if entry is None:
+        raise CopyError(f"模型输出里没有款序号 {style_index}")
+
+    basis = tuple(
+        BasisRef(
+            start=float(row.get("start", 0.0) or 0.0),
+            end=float(row.get("end", 0.0) or 0.0),
+            claim=str(row.get("claim", "") or ""),
+        )
+        for row in entry.get("basis", []) or []
+        if isinstance(row, dict)
+    )
+
+    raw_hashtags = entry.get("hashtags", []) or []
+    if isinstance(raw_hashtags, str):
+        raw_hashtags = [raw_hashtags]
+    hashtags = tuple(str(tag).strip() for tag in raw_hashtags if str(tag).strip())
+
+    return StyleCopy(
+        # ⚠️ **回填真实组序号** —— 模型填的 0 只是一枚占位符
+        style_index=style_index,
+        title=str(entry.get("title", "") or "").strip(),
+        description=str(entry.get("description", "") or "").strip(),
+        hashtags=hashtags,
+        basis=basis,
+        # ⚠️ **risk_flags 只用本地词表的结果** —— 模型的自我标注不可靠
+        risk_flags=(),
+    )
+
+
+def check_style_copy(
+    item: StyleCopy,
+    material: StyleMaterial,
+    *,
+    title_max_chars: int = 40,
+    hashtag_min: int = 2,
+    hashtag_max: int = 5,
+    tolerance: float = 0.5,
+) -> tuple[bool, str]:
+    """校验一条**相邻组级**文案（ADR-016 决策 4）。
+
+    | 校验 | 不通过 |
+    |---|---|
+    | ``basis`` 非空，每条 ``start/end`` 落在**组区间**内 | 判失败 |
+    | 每条 basis 的时间**能在素材句里找到对应**（不许编区间） | 判失败 |
+    | ``title`` 非空、长度 ≤ 上限 | 判失败 |
+    | ``hashtags`` 2–5 个、无 ``#`` 前缀、无空格 | 判失败 |
+
+    :param material: 该组的素材（**依据只能从这里来**）
+    :return: ``(是否通过, 失败原因)``；通过时原因为空串
+    """
+    if not item.basis:
+        return False, "basis 为空（每条主张必须有依据）"
+
+    for basis in item.basis:
+        if basis.end <= basis.start:
+            return False, f"basis 时间非法（{basis.start}-{basis.end}）"
+        if basis.start < material.start - tolerance or basis.end > material.end + tolerance:
+            return False, (
+                f"basis 时间 {basis.start:.0f}-{basis.end:.0f}s 不在组区间 "
+                f"{material.start:.0f}-{material.end:.0f}s 内"
+            )
+        if not basis.claim.strip():
+            return False, f"basis 缺 claim（{basis.start:.0f}-{basis.end:.0f}s）"
+        if not _basis_matches_material(basis, material, tolerance):
+            return False, (
+                f"basis 时间 {basis.start:.0f}-{basis.end:.0f}s 在素材里找不到对应句"
+                "（不许编区间）"
+            )
+
+    if not item.title.strip():
+        return False, "title 为空"
+    if len(item.title) > title_max_chars:
+        return False, f"title 超过 {title_max_chars} 字符（实际 {len(item.title)}）"
+
+    if not (hashtag_min <= len(item.hashtags) <= hashtag_max):
+        return False, f"hashtags 数量 {len(item.hashtags)} 不在 {hashtag_min}-{hashtag_max} 之间"
+    for tag in item.hashtags:
+        if tag.startswith("#"):
+            return False, f"hashtag 不能带 # 前缀：{tag}"
+        if any(ch.isspace() for ch in tag):
+            return False, f"hashtag 不能含空格：{tag}"
+
+    return True, ""
+
+
+def _basis_matches_material(
+    basis: BasisRef,
+    material: StyleMaterial,
+    tolerance: float,
+) -> bool:
+    """basis 的时间区间能否在素材句里找到对应（**不许编区间**）。
+
+    ⚠️ **允许合并多句** —— 模型可能引用一句跨越两句素材的主张
+    （例：讲「织造 + 纹样」两句合并成一条 basis）⇒ 判定放宽为
+    「存在**连续几句**素材句，其并集覆盖 basis 区间」。
+    但**不能是编的** —— 落在两句素材之间的空隙 ⇒ 判失败。
+
+    ⚠️ 容差 0.5s —— 模型常把秒数取整（337.05 → 337），0.5s 容差取自
+    A-3 实测的「dense 起点与句首错位中位 0.03s」量级，不是拍脑袋的数。
+    """
+    sentences = sorted(material.sentences, key=lambda x: x.start)
+    for i, first in enumerate(sentences):
+        if abs(basis.start - first.start) > tolerance:
+            continue
+        # ⚠️ **先判「这一句自己就够不够」** —— 再考虑往后并。
+        # （顺序反了会漏判：句 1 明明已覆盖 basis.end，却因为先并了句 2
+        #   而把 reach 推远，反倒判不中。实测踩过。）
+        reach = first.end
+        if abs(basis.end - reach) <= tolerance:
+            return True
+        # 从第 i 句起连续往后扩，看并集能否覆盖 basis.end
+        for nxt in sentences[i + 1 :]:
+            if nxt.start > reach + tolerance:
+                break  # 有空隙 ⇒ 断链
+            reach = max(reach, nxt.end)
+            if abs(basis.end - reach) <= tolerance:
+                return True
+    return False
