@@ -89,9 +89,12 @@ $ grep -rln "liveclip.copy\|liveclip.analyze\|subcopy" tests/
 
 ### C. `src/liveclip/steps/subcopy.py`
 
-- **不再读 `analysis_llm.json`** ⇒ 该文件不存在时**不应**报错（之前会 `HardFailure`）。
-  ⚠️ 这条是「删依赖」的回归点，最容易漏。
+- ⚠️ **2026-12-13 晚已改（§25 dense-first）—— 下面这条作废，改为反向断言**：
+  - ~~**不再读 `analysis_llm.json`** ⇒ 该文件不存在时**不应**报错~~
+  - ✅ **现在读 `analysis_llm.json`**（只读 `dense_ranges`）⇒ 该文件不存在时**必须** `HardFailure`
+    （提示先跑 analyze 步骤）。**不再读 `subclips.json`**。
 - 日志文案「款粗分组」→「相邻组聚类」。
+- 聚类报告新增字段 `unit_count` / `max_group_duration`（旧字段 `subclip_count` 已删）。
 
 ### D. `src/liveclip/match.py`
 
@@ -436,6 +439,129 @@ ASR 句是**语义块**（实测 5–16s）不是声学边界 ⇒「句间长停
 | T-S23-21 | `[steps.trim]` 含未知字段 | 抛 `ConfigError`（现有 `_build` 行为，自动覆盖） |
 
 ---
+
+## 九、2026-12-13 晚新增：**dense-first 切组 + N=60 时长闸门**（prompt §25，RES-028）
+
+> ⚠️ **本节是 03 交 04 的补测 proposal。03 未碰 `tests/`。**
+> 契约变更**覆盖**了前面 §二 B/C 的部分旧断言 —— 以本节为准。
+
+### W. 新符号（`src/liveclip/copy.py`）
+
+| 符号 | 签名 | 说明 |
+|---|---|---|
+| `DenseUnit` | dataclass：`index` / `segment_id` / `start` / `end` / `selling_points` / `source_indices` | **dense 话题单元**（合并真重叠后的 dense 区间，全场绝对秒）—— 成片语义最小单位 |
+| `parse_dense_units` | `(payload: Mapping, *, segment_starts: Mapping[int, float] | None = None) -> tuple[DenseUnit, ...]` | 从 `analysis_llm.json` 的 `dense_ranges` 取权威源（**相对段起点秒 → 全场绝对秒**） |
+| `merge_dense_units` | `(raw: Sequence[tuple[int, int, float, float, tuple[str, ...]]]) -> tuple[DenseUnit, ...]` | 只合并**真重叠**；返回时**重新编号（0 起）** |
+| `group_dense_units_into_adjacent_groups` | `(units, *, gap_seconds=50.0, max_group_duration=60.0, segment_starts=None) -> tuple[AdjacentGroup, ...]` | **dense-first 切组入口**（双约束 AND） |
+| `_dominant_unit_segments` | 私有 | 单元的时间主体段（按中点判） |
+
+### X. 契约变更（相对 §二 B 的旧契约）
+
+| 项 | 旧（子片段粒度） | **新（dense 粒度）** |
+|---|---|---|
+| 切组入口 | `group_subclips_into_adjacent_groups(spans, *, gap_seconds, segment_starts)` | **`group_dense_units_into_adjacent_groups(units, *, gap_seconds, max_group_duration, segment_starts)`** |
+| 成员记在 | `AdjacentGroup.subclip_indices` | **`AdjacentGroup.dense_indices`**（新增字段；`subclip_indices` 保留但 dense 路径为空） |
+| 单元数 | `len(group.subclip_indices)` | **`group.unit_count`**（新增 property：dense 优先，回落 subclip） |
+| `select_top_selling_points` | `(spans, group, *, top_n=3, fallback_sentences=())` | **`(units, group, *, top_n=3, fallback_sentences=())`** —— 第三参类型变了 |
+| `build_style_inputs` | `(groups, sentences, spans=(), *, top_n=3)` | **`(groups, sentences, units=(), *, top_n=3)`** —— 第三参类型变了 |
+| `OrphanGroup.subclip_count` | 字段存在 | **改名 `unit_count`**（json key 同步改；`orphan_groups.json` 无程序消费者，安全） |
+| `SubCopyConfig` | `group_gap_seconds` / `top_selling_points` | **新增 `max_group_duration: float = 60.0`** |
+| `config.toml` | `[steps.subcopy]` | **新增 `max_group_duration = 60.0`**（与 dataclass 默认值一致 —— 要测） |
+| `orphan_groups.json` | 记 `group_gap_seconds` | **增记 `max_group_duration`** |
+
+### Y. 建议测试点（**纯函数、零 IO，最好测**）
+
+**Y-1 `parse_dense_units`（时间基准，最容易错）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S25-1 | dense 区间是**相对段起点秒** | 加 `segment_starts[segment_id]` 换算成**全场绝对秒** |
+| T-S25-2 | `segment_starts=None` | 按 0 起算（**不抛异常**） |
+| T-S25-3 | `rel_end <= rel_start` 的畸形 dense | **跳过**（不产生零长/负长单元） |
+| T-S25-4 | `selling_points` 是字符串而非数组 | 当作单元素数组处理（**不抛异常**） |
+| T-S25-5 | `payload` 缺 `segments` 数组 | 抛 `CopyError` |
+| T-S25-6 | `dense_ranges` 里**没有** `selling_points` | 单元 `selling_points` 为空元组（**不报错**） |
+
+**Y-2 `merge_dense_units`（真重叠 vs 相接 —— 最容易写错的一条）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S25-7 | **真重叠** `[0,10)` + `[5,8)` | **合并**成 1 个单元 `[0,10)`，`source_indices=(0,1)`，卖点取并集 |
+| T-S25-8 | **相接** `[0,10)` + `[10,20)` | **不合并**（`a == prev_end` 不算重叠）⇒ 2 个单元 |
+| T-S25-9 | 合并后单元序号 | **重新编号，0 起**（不是原始 dense 序号） |
+| T-S25-10 | 合并后卖点词 | **并集去重、保首次出现序** |
+| T-S25-11 | 输入乱序 | 先按 `(start, end, 序号)` 排序再合并 |
+
+⚠️ **T-S25-7/8 是整个 dense-first 路径的命门** —— 用 `a <= prev_end` 判重叠会把
+「主播换了个说法」的两个话题单元揉成一段（实测：47 组 vs 正确的 45 组）。
+
+**Y-3 `group_dense_units_into_adjacent_groups`（双约束 AND）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S25-12 | gap ≤ 50 且时长和 ≤ 60 | **同组** |
+| T-S25-13 | gap > 50（但时长够） | **断开**（切大闲聊间隙） |
+| T-S25-14 | gap ≤ 50 但**时长和超 60** | **断开**（硬上限优先） |
+| T-S25-15 | 两个约束**同时**触发 | **只断一次**（开一个新组，不丢单元） |
+| T-S25-16 | **单单元本身 > 60** | **单独成组**（不切单元）；实测本场 0 例 |
+| T-S25-17 | `max_group_duration` 可配 | 传 30 ⇒ 组数变多、每组更短 |
+| T-S25-18 | `gap_seconds` 可配 | 传 10 ⇒ 组数变多 |
+| T-S25-19 | **unit 口径不是区间跨度** | 组时长 = 单元时长**和**；组内单元间的 gap **不计入**（成片是硬切拼接） |
+| T-S25-20 | 跨粗切段的单元 | `cross_segment=True`、`segment_id` 取**时间主体段**（按中点判） |
+| T-S25-21 | `style_index` | 从 1 开始、按时间升序、**不重排** |
+| T-S25-22 | **零单元** | 返回空元组（**不抛异常**） |
+
+⚠️ **T-S25-19 是最容易写错的** —— 用 `end - start`（跨度）代替单元时长和会让
+组提前封组（实测 47 组 vs 45 组）。
+
+**Y-4 `select_top_selling_points`（dense 粒度）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S25-23 | 成员 = `group.dense_indices` 对应的单元 | **不是** `subclip_indices` |
+| T-S25-24 | 权重 = 词在组内**各单元** `selling_points` 里的出现次数 | 跨单元累加 |
+| T-S25-25 | 同权重 | 按**首现时间**先后 |
+| T-S25-26 | 同一单元里的两个词 | **只取词频高的那个**（按 dense 去重口径未变） |
+| T-S25-27 | 不足 `top_n` | 就取不足的数（**不用同单元的词补足**） |
+| T-S25-28 | 组内无卖点词 | 从转写文本抽高频词兜底（**不返回空元组**） |
+| T-S25-29 | 禁传词 | 红线词被剔除、营销调性词**保留**（口径见 §二 B 第 2 条，**未变**） |
+
+**Y-5 `build_style_inputs`（L3 判据同粒度）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S25-30 | L3 裁剪依据 | 用**话题单元**区间（`_group_dense_ranges(units, group)`）⇒ 与切组同粒度 |
+| T-S25-31 | 单元区间外的句子 | **不进** `material.sentences` |
+| T-S25-32 | 组内无可用句 | 进 `empty` 列表（**不静默丢**） |
+
+**Y-6 `split_orphan_groups`（判据不变，字段名变）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S25-33 | 卖点并集 < 3 | 判为**孤组**（组粒度，**不是单元粒度**） |
+| T-S25-34 | 孤组记录 | `unit_count` 字段（**旧名 `subclip_count` 已删**） |
+| T-S25-35 | 保留组的 `style_index` | **不重排**（丢弃后仍用聚类时的原始序号） |
+
+**Y-7 config 段**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S25-36 | `load_step_config(config.toml, "subcopy", SubCopyConfig)` | 读出 `max_group_duration = 60.0` |
+| T-S25-37 | `[steps.subcopy]` 缺 `max_group_duration` | 用 dataclass 默认值 60.0（**不报错**） |
+| T-S25-38 | **dataclass 默认值 == config.toml 值** | 三处默认（dataclass / toml / 函数签名）**同步，防漂移** |
+
+### Z. 新脚本 `scripts/run_recut_candidates.py`（§25.3/§25.4）
+
+- 纯编排 + ffmpeg IO；**质检判据分三档**（❌ 技术淘汰 / ⚠️ 需人看 / ✅ 自动放行）。
+- ⚠️ **只分档 + 标注，不自动淘汰、不自动改** —— 放行条件定义权在人（ADR-035 决策 8.4）。
+- 建议测：
+  - T-S25-39 `detect_black_frames` 解析 `blackdetect` 输出 ⇒ 命中区间数正确。
+  - T-S25-40 `detect_long_silences` 解析 `silencedetect` 输出 ⇒
+    ⚠️ **ffmpeg 的 `silence_start`/`silence_end` 分两行输出** ⇒ 单条正则匹配不到
+    ⇒ 必须分两步处理（与 T-S23-14 同坑）。
+  - T-S25-41 分档逻辑：三档判据**互斥优先级**（技术淘汰 > 需人看 > 自动放行）。
+  - T-S25-42 **零自动淘汰**回归点：清单里**不得**出现「被删掉的条目」——
+    三档都要留在 `checklist` 里。
 
 ## 八、边界
 
