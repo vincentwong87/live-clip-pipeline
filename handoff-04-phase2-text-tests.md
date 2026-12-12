@@ -341,7 +341,103 @@ STD-002「默认值只写在 dataclass 定义处」+ 函数默认是纯函数测
 
 ---
 
-## 七、边界
+## 七、2026-12-13 凌晨新增：**剪辑原语 `trim_silence`**（prompt §23.2，RES-026）
+
+> **来源**：03 会话，执行 `prompt-03-phase2-copy-verify.md` §23.2（正式化剪辑原语）。
+> **性质**：**新增模块 + 新增 config 段，零测试覆盖** —— 与前六节同款。
+> **零豆零 LLM**：纯本地 ffmpeg ⇒ 大部分可测。
+
+### S. 新模块 `src/liveclip/trim_silence.py`
+
+| 符号 | 说明 |
+|---|---|
+| `SilenceSpan(start, end, sentence_gap)` | 一段静音（**相对单元起点**）；`sentence_gap` **仅留痕**，不作默认判据 |
+| `SnapBounds(start, end, start_snapped, end_snapped, expanded)` | 句边界吸附结果；`expanded` = 终点**向外扩**（e 落在句内） |
+| `SilenceParams(noise_db, min_silence_dur, cut_threshold, keep, only_sentence_gaps, snap_tolerance)` | 去气口参数（**默认值与 `config.toml` 一致**） |
+| `TrimResult(path, unit_count, part_count, input_duration, output_duration, saved, silences, cuts, bytes)` | 一次产出；`saved_ratio` 属性 |
+| `snap_bounds(sentences, start, end, *, lower_bound, upper_bound, tolerance)` | **句边界吸附**（纯计算，零 IO） |
+| `detect_silences(source, start, end, params, *, sentences)` | ffmpeg `silencedetect` → 静音段 |
+| `plan_silence_cuts(silences, params)` | 选出要剪的（**> cut_threshold**；`only_sentence_gaps=True` 时只剪句间） |
+| `keep_ranges(duration, cuts, keep)` | 保留区间列表（纯计算） |
+| `assemble_unit(source, dest, bounds, *, params, sentences, work_dir, ...)` | 切一个单元 + 去气口 |
+| `assemble_group(source, dest, units, *, params, sentences, work_dir, ...)` | 多单元**硬切拼接**（单元间 gap 跳过） |
+
+### T. 新增 config 段 `[steps.trim]` + `TrimConfig`
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `noise_db` | -25.0 | `silencedetect` 阈值 |
+| `min_silence_dur` | 0.3 | silencedetect 自身最短静音 |
+| `cut_threshold` | 0.5 | **超过**此长度才剪 |
+| `keep` | 0.15 | 剪完保留多长（保留静音**尾部**） |
+| `only_sentence_gaps` | **False** | ⚠️ 见下 |
+| `snap_tolerance` | 0.05 | 句边界比较容差 |
+| `min_duration_seconds` | 3.0 | 最短话题单元 |
+| `reencode` / `preset` / `crf` | true / veryfast / 20 | 切分参数 |
+
+⚠️ **`only_sentence_gaps` 默认 False 是刻意设计**：
+ASR 句是**语义块**（实测 5–16s）不是声学边界 ⇒「句间长停顿」几乎为 0 ⇒
+严格按句间剪等于**几乎不剪**；而 >0.5s 的静音（无论落在语义块内外）
+**恰恰是真气口**（`silencedetect` 已保证低于 `noise_db`）。
+⇒ **默认按静音长度判**，「句间/句内」只作留痕。
+
+### U. 建议测试点（`snap_bounds` 是纯函数，零 IO，最好测）
+
+**U-1 句边界吸附**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S23-1 | 起点落在句内 | 向后取该句**句首** |
+| T-S23-2 | 起点落在句间空隙 | 取**下一句句首** |
+| T-S23-3 | 终点落在句间空隙 | 取**前一句句尾**（不越界） |
+| T-S23-4 | 终点**严格落在句内** | 向外取该句**句尾**（`expanded=True`，**不句中间切**） |
+| T-S23-5 | **容差回归（最容易写错）**：ASR 句 `[581.37, 587.31]`，dense 终点 `581.4` | 判为**句间**（距句首 0.03s < tolerance 0.05）⇒ 取**前一句句尾**，**不得**吸到 587.31 |
+| T-S23-6 | `lower_bound` / `upper_bound` 夹逼 | 起点不早于 lower、终点不晚于 upper |
+| T-S23-7 | 空句列表 | 原样返回（不抛异常） |
+
+⚠️ **T-S23-5 是整个模块最重要的回归点** —— 不带容差会把「句间」误判成「句内」，
+**吞掉下一话题单元的引入语**（探针实测踩过，单元② 曾被吸成 576.5–587.3）。
+
+**U-2 静音去气口**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S23-8 | 静音 0.4s（≤ cut_threshold） | **不剪** |
+| T-S23-9 | 静音 1.0s（> cut_threshold） | **剪**，`saved = 1.0 - keep` |
+| T-S23-10 | `only_sentence_gaps=True` + 该段 `sentence_gap=False` | **不剪** |
+| T-S23-11 | `keep_ranges`：2 个被剪段 | 保留区间**两两不重叠**、按时间升序、**总时长 = 原长 − saved** |
+| T-S23-12 | `keep_ranges`：静音在**开头**（cur=0） | 不产生零长/负长区间 |
+| T-S23-13 | `keep_ranges`：静音在**结尾** | 末段正确收口 |
+
+**U-3 解析口径（回归点）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S23-14 | `detect_silences` 解析 ffmpeg 输出 | ⚠️ **ffmpeg 的 `silence_start`/`silence_end` 分两行输出** ⇒ 单条正则匹配不到 ⇒ **必须分两步 findall 再配对**（实测踩过：静默检出 0 段） |
+| T-S23-15 | ffmpeg 输出 `silence_end: -0.000001`（静音到结尾） | 终点取区间末（不产生负数区间） |
+
+**U-4 组装（集成，交 05）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S23-16 | `assemble_group` 三个单元 | 产出时长 ≈ 三单元时长之和 − 省时；**单元间 gap 不补**（跳过即切痕） |
+| T-S23-17 | `assemble_group` 单个单元 | 产出正常（不调 `concat_videos` 的「至少 2 段」限制） |
+| T-S23-18 | `TrimResult.saved_ratio` | 输入 0 时返回 0（不除零） |
+
+⚠️ **T-S23-16/17 的回归点**：`concat_videos` 要求**至少 2 段** ⇒ 单段场景
+必须走「直接 move」分支，否则会抛 `ConcatError`。
+
+### V. config 段测试
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S23-19 | `load_step_config(config.toml, "trim", TrimConfig)` | 读出 `[steps.trim]` 的值；**默认值与 dataclass 一致** |
+| T-S23-20 | `[steps.trim]` 缺字段 | 用默认值（**不报错**） |
+| T-S23-21 | `[steps.trim]` 含未知字段 | 抛 `ConfigError`（现有 `_build` 行为，自动覆盖） |
+
+---
+
+## 八、边界
 
 - 03 **不写、不改** `tests/` 下任何文件（项目约定：03 只写实现，测试归 04）。
 - 本 proposal 只是**建议清单**，**不构成阻塞** —— 03 的门禁（ruff / mypy / pytest）已绿。
