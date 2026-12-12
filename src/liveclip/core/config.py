@@ -501,7 +501,9 @@ class SubCopyConfig:
         ⚠️ **降耗主杠杆**（RES-019 实测：MiniMax M4 的 low 档
         completion_tokens 269 vs max 档 363，约省 26%）
     :param group_gap_seconds: **相邻卖点组的 gap 阈值**（秒）。gap ≤ 本值
-        归一组，> 本值断开（**宁拆不并**）。prompt §3.1 默认 30s。
+        归一组，> 本值断开（**宁拆不并**）。
+        ⚠️ **默认 50s**（prompt §17 定档）—— RES-022 曲线显示 30s 卡在新 gap
+        分布中位附近（偏紧）⇒ 组被切碎（16→20 组、每条更碎）。
         ⚠️ **可配置**（prompt §10）—— 中间态口径，异常时回报 02 不自己拍板
     :param top_selling_points: 每组喂给 LLM 的**卖点个数**（Top-N）。
         prompt §12.3 / §9 L4 默认 3。⚠️ **可配置**（prompt §10）
@@ -521,7 +523,7 @@ class SubCopyConfig:
     max_retry: int = 1
     reasoning_effort: str = ""
     glossary_path: str = "docs/standards/005-fabric-glossary.md"
-    group_gap_seconds: float = 30.0
+    group_gap_seconds: float = 50.0
     top_selling_points: int = 3
 
 

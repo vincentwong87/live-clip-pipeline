@@ -8,21 +8,26 @@
 data/sessions/<id>/segments/subclips.json      ← 续切产出（上游，子片段级）
 data/sessions/<id>/segments/transcript.json     ← A-2a 转写（上游，逐句）
 data/sessions/<id>/segments/plan.json           ← 分段计划（上游，粗切段起点）
-  │ ① 子片段 → **相邻卖点组聚类**（gap ≤ 30s，**宁拆不并**）
-  │ ② 组装素材（**脱敏**：含价格/供应商的句子整句剔除；**L3 精简**：只留 dense 区间内）
-  │ ③ 逐组调 LLM（MiniMax，文本输入，max_tokens 可配；**卖点只喂 Top3**）
-  │ ④ **词表层术语纠错**（ADR-027）—— 纠错 + 留痕
-  │ ⑤ 机械校验（basis 落在组区间 + 能在素材里找到对应句）
-  │ ⑥ **usage 逐次落盘**（降耗对比的前提）
+  │ ① 子片段 → **相邻卖点组聚类**（gap ≤ 50s，**宁拆不并**）
+  │ ② **孤组过滤**（卖点并集 < 3 ⇒ 不出文案/成片，**清单落盘不静默丢**）
+  │ ③ 组装素材（**脱敏**：含价格/供应商的句子整句剔除；**L3 精简**：只留 dense 区间内）
+  │ ④ 逐组调 LLM（MiniMax，文本输入，max_tokens 可配；**卖点只喂 Top3**）
+  │ ⑤ **词表层术语纠错**（ADR-027）—— 纠错 + 留痕
+  │ ⑥ **机械校验**（basis 落在组区间 + 能在素材里找到对应句）
+  │ ⑦ **usage 逐次落盘**（降耗对比的前提）
   ▼
 data/sessions/<id>/segments/copy.json           ← 组级文案
 data/sessions/<id>/segments/copy_usage.json     ← 逐次 token 用量
+data/sessions/<id>/segments/orphan_groups.json  ← 孤组清单（gate 人工复核可见）
 ```
 
 **粒度 = 相邻卖点组级**（prompt §3.1 / §12.1）：
 ⚠️ **不再读 `analysis_llm.json` 的 `style_boundaries`** —— 它已被数据复查证伪
 （既漏标又错标：款9横跨 628s 塞 13 卖点），是**幻影**。
-⇒ 改按 **gap ≤ 30s** 聚类（gap 阈值可配），只依赖已验证的 dense 区间。
+⇒ 改按 **gap ≤ 50s** 聚类（gap 阈值可配），只依赖已验证的 dense 区间。
+
+**孤组过滤**（prompt §17）：卖点并集 `< 3` 的组**不出文案、不出成片**，
+但清单**必须落盘**（`orphan_groups.json`）—— **不静默丢**。
 
 **降耗四杠杆**（prompt §9）：`reasoning_effort` 可配（**主杠杆**，
 省略 = 服务端默认 max 档）、`max_tokens` 可配（实测不截断取最小）、
@@ -38,12 +43,15 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from liveclip.copy import (
+    AdjacentGroup,
     BasisRef,
     CopyError,
+    OrphanGroup,
     RateLimitError,
     StyleCopy,
     TermFix,
@@ -61,6 +69,7 @@ from liveclip.copy import (
     resolve_language,
     scan_cover_forbidden,
     scan_risk,
+    split_orphan_groups,
 )
 from liveclip.core.config import SubCopyConfig
 from liveclip.core.errors import HardFailure
@@ -69,12 +78,23 @@ from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
 from liveclip.glossary import load_cover_forbidden, load_glossary
 
-__all__ = ["COPY_NAME", "USAGE_NAME", "run"]
+__all__ = ["COPY_NAME", "ORPHAN_NAME", "USAGE_NAME", "run"]
 
 #: 文案落盘文件名（场次内 ``segments/`` 下）
 COPY_NAME = "copy.json"
 #: token 用量落盘文件名（场次内 ``segments/`` 下）
 USAGE_NAME = "copy_usage.json"
+#: **孤组清单**落盘文件名（场次内 ``segments/`` 下）
+#:
+#: ⚠️ **为什么单独一个文件，不塞进 `copy.json`** —— `copy.json` 的根节点是
+#: **数组**（落盘契约），下游 `package.py` / `run_cover.py` 都按数组遍历
+#: （`load_copy_index` 明确要求 `isinstance(payload, list)`）⇒ 改成对象会
+#: **直接打断下游**。而孤组是**另一种东西**（被丢弃的组，不是文案）⇒
+#: 单独落一个文件最省事、也不动既有契约。
+#:
+#: ⚠️ **不静默丢**（prompt §17.1）：孤组必须**随产出一起落盘**，
+#: gate 人工复核要看得见「哪些组被丢了、为什么丢」。
+ORPHAN_NAME = "orphan_groups.json"
 
 
 def run(
@@ -141,8 +161,50 @@ def run(
         gap_seconds=cfg.group_gap_seconds,
     )
 
-    materials, empty = build_style_inputs(
+    # ── 孤组过滤（prompt §17.2 第 3 条）──────────────────────────────
+    # ⚠️ **判据 = 卖点并集数 < 3**（`len(group.selling_points)`）——
+    # **不依赖 `select_top_selling_points` 的兜底抽词**：兜底是从转写文本
+    # 抓 n-gram 高频词、不是真卖点，拿它判孤组会把「只有 1 个真卖点」的
+    # 组凑成 3 个 ⇒ 判不出来（这正是本条要治的病）。
+    # ⚠️ **孤组不产出文案 / 不产出成片**，但**必须落盘**（不静默丢）。
+    kept_groups, orphan_groups = split_orphan_groups(
         groups,
+        min_selling_points=cfg.top_selling_points,
+    )
+    if orphan_groups:
+        for orphan in orphan_groups:
+            report.warning(
+                "subcopy",
+                f"orphan_{orphan.style_index}",
+                f"孤组 {orphan.style_index} 被丢弃（{orphan.reason}）"
+                f"｜区间 {orphan.start:.1f}-{orphan.end:.1f}s"
+                f"｜卖点 {'、'.join(orphan.selling_points) or '（无）'}"
+                f"｜**不产出文案 / 不产出成片**，清单已落盘供人工复核",
+                style_index=orphan.style_index,
+                segment_id=orphan.segment_id,
+                start=orphan.start,
+                end=orphan.end,
+                selling_points=list(orphan.selling_points),
+                subclip_count=orphan.subclip_count,
+            )
+        report.warning(
+            "subcopy",
+            "orphans",
+            f"**{len(orphan_groups)} 个孤组被丢弃**（卖点并集 < "
+            f"{cfg.top_selling_points}）—— 不出成片，清单见 "
+            f"{ORPHAN_NAME}（人工复核可见）",
+            orphan_count=len(orphan_groups),
+            orphan_indices=[o.style_index for o in orphan_groups],
+            min_selling_points=cfg.top_selling_points,
+        )
+    if not kept_groups:
+        raise HardFailure(
+            f"聚类后 {len(groups)} 个组**全部是孤组**（卖点并集 < "
+            f"{cfg.top_selling_points}）—— 无可产出的文案"
+        )
+
+    materials, empty = build_style_inputs(
+        kept_groups,
         sentences,
         spans,
         top_n=cfg.top_selling_points,
@@ -196,6 +258,13 @@ def run(
         # dry-run 不调 LLM、没有 title 可校验 ⇒ **改为预览「哪些组的卖点
         # 会带出封面禁词」**（那些词一旦被写进 title 就会被标注）。
         # 目的 = **花钱前**就知道风险，不必等真跑完才发现。
+        for orphan in orphan_groups:
+            print(
+                f"[dry-run] ⚠️ 孤组 {orphan.style_index} 将被丢弃"
+                f"（{orphan.reason}）｜区间 {orphan.start:.0f}-{orphan.end:.0f}s"
+                f"｜卖点 {'、'.join(orphan.selling_points) or '（无）'}"
+                f"｜**不出文案、不出成片**"
+            )
         for material in materials:
             hits = scan_cover_forbidden(
                 "、".join(r.word for r in material.point_refs),
@@ -518,15 +587,55 @@ def run(
         **totals,
     )
 
+    # ── 孤组清单落盘（prompt §17.2 第 3 条：不静默丢）────────────────
+    # ⚠️ **落盘时机在最后** —— 万一中途被 kill，已成功的文案靠增量落盘保住，
+    # 但**孤组清单没落** ⇒ 重跑时又会把孤组算一遍（幂等，不花钱）⇒ 可接受。
+    orphan_path = seg_dir / ORPHAN_NAME
+    _write_orphans(orphan_path, orphan_groups, kept_groups, cfg)
+
     return StepOutcome(
         status="warn" if failed else "ok",
         exit_code=0,
-        artifacts=(out_path, usage_path),
+        artifacts=(out_path, usage_path, orphan_path),
         message=(
             f"文案 {len(merged)} 条（相邻组级）写入 {out_path}"
             f"（本轮新增 {len(results)} 条｜失败 {failed} 个｜"
             f"LLM 调用 {calls} 次、耗时 {elapsed:.1f}s、token {totals.get('total_tokens', 0)}）"
+            + (
+                f"｜丢弃孤组 {len(orphan_groups)} 个（清单见 {orphan_path.name}）"
+                if orphan_groups
+                else ""
+            )
         ),
+    )
+
+
+def _write_orphans(
+    path: Path,
+    orphans: Sequence[OrphanGroup],
+    kept: Sequence[AdjacentGroup],
+    cfg: SubCopyConfig,
+) -> None:
+    """落盘**孤组清单**（gate 人工复核可见，**不静默丢**）。
+
+    ⚠️ **即使 0 个孤组也落盘** —— 文件存在本身就是一个信号：
+    「这一步跑过了、当时没有孤组」，而不是「文件缺失，不知道有没有孤组」。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "min_selling_points": cfg.top_selling_points,
+                "group_gap_seconds": cfg.group_gap_seconds,
+                "kept_group_count": len(kept),
+                "orphan_count": len(orphans),
+                "orphan_groups": [orphan.to_dict() for orphan in orphans],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
     )
 
 

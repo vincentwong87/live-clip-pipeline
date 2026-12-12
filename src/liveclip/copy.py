@@ -69,6 +69,7 @@ __all__ = [
     "CopyStyle",
     "DenseSpan",
     "MaterialSentence",
+    "OrphanGroup",
     "RateLimitError",
     "SellingPointRef",
     "StyleCopy",
@@ -102,6 +103,7 @@ __all__ = [
     "scan_cover_forbidden",
     "scan_risk",
     "select_top_selling_points",
+    "split_orphan_groups",
     "validate",
 ]
 
@@ -1580,6 +1582,48 @@ class AdjacentGroup:
 
 
 @dataclass(frozen=True, slots=True)
+class OrphanGroup:
+    """一个**孤组**（卖点并集不足 ``min_selling_points`` ⇒ 不产出文案 / 不出成片）。
+
+    ⚠️ **不是「空组」** —— 空组是「有区间但没素材」（素材层的事）；
+    孤组是「**卖点词太少**」⇒ 撑不起一条成片（内容层的事）。
+
+    **判据用卖点并集数，不用 Top3 兜底抽词**（prompt §17.2 第 3 条）——
+    兜底抽词是从转写文本里抓高频词，**不是真卖点** ⇒ 用它判孤组会把
+    「只有 1 个真卖点」的组用 n-gram 凑成 3 个 ⇒ 判不出来。
+
+    :param style_index: 组序号（**沿用聚类时的原始序号** —— 丢弃后不重排，
+        这样落盘清单里的序号与聚类顺序对得上，人工复核能定位回原始分组）
+    :param segment_id: 时间主体粗切段序号
+    :param start: 组区间起始秒（全场绝对秒）
+    :param end: 组区间结束秒
+    :param selling_points: 该组的卖点并集（**全部**，不是 Top3）
+    :param subclip_count: 归入该组的子片段数
+    :param reason: 丢弃原因（人可读，进报告用）
+    """
+
+    style_index: int
+    segment_id: int
+    start: float
+    end: float
+    selling_points: tuple[str, ...]
+    subclip_count: int
+    reason: str
+
+    def to_dict(self) -> dict[str, object]:
+        """落盘形态（``orphan_groups.json`` / ``copy.json`` 的 ``orphan_groups``）。"""
+        return {
+            "style_index": self.style_index,
+            "segment_id": self.segment_id,
+            "start": self.start,
+            "end": self.end,
+            "selling_points": list(self.selling_points),
+            "subclip_count": self.subclip_count,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class TermFix:
     """一次术语纠错的留痕（N-13：被改的东西必须看得见）。
 
@@ -1841,7 +1885,7 @@ def _parse_dense_spans(raw: Any) -> tuple[DenseSpan, ...]:
 def group_subclips_into_adjacent_groups(
     spans: Sequence[SubClipSpan],
     *,
-    gap_seconds: float = 30.0,
+    gap_seconds: float = 50.0,
     segment_starts: Mapping[int, float] | None = None,
 ) -> tuple[AdjacentGroup, ...]:
     """**子片段 → 相邻卖点组**（gap 聚类，**宁拆不并**）。
@@ -1853,7 +1897,9 @@ def group_subclips_into_adjacent_groups(
       已验证的 dense 区间 + 一个 gap 参数。
 
     :param spans: 子片段区间
-    :param gap_seconds: gap 阈值（秒）。**可配置**（prompt §10）
+    :param gap_seconds: gap 阈值（秒）。**可配置**（prompt §10）。
+        ⚠️ **默认 50s**（prompt §17 定档）—— RES-022 曲线显示 30s 卡在新 gap
+        分布中位附近（偏紧）⇒ 组被切碎（16→20 组、每条更碎）；50s 是稳健整档。
     :param segment_starts: ``{段号: 段起始绝对秒}`` —— 用于「跨粗切段的子片段
         按时间主体归属」。``None`` ⇒ 全部按 ``segment_id`` 归属
     :return: 相邻卖点组（按时间升序，``style_index`` 从 1 开始）
@@ -1910,6 +1956,49 @@ def group_subclips_into_adjacent_groups(
             )
         )
     return tuple(groups)
+
+
+def split_orphan_groups(
+    groups: Sequence[AdjacentGroup],
+    *,
+    min_selling_points: int = 3,
+) -> tuple[tuple[AdjacentGroup, ...], tuple[OrphanGroup, ...]]:
+    """把相邻组分成「可出成片的组」与「孤组」（prompt §17.2 第 3 条）。
+
+    **判据 = ``len(group.selling_points) < min_selling_points``**
+    ⚠️ **用卖点并集数，不依赖 :func:`select_top_selling_points` 的兜底抽词**
+    —— 兜底抽词从转写文本抓 n-gram 高频词，**不是真卖点**；拿它判孤组会把
+    「只有 1 个真卖点」的组凑成 3 个 ⇒ 判不出来（这正是本条要治的病）。
+
+    :param groups: 聚类结果
+    :param min_selling_points: 卖点并集数下限（``< 本值`` ⇒ 孤组）。
+        默认 3 = Top-N 的默认值 ⇒ 语义是「凑不满一条 Top3 文案」
+    :return: ``(保留的组, 孤组清单)`` —— 两边都按原顺序，**序号不重排**
+
+    ⚠️ **保留组的 ``style_index`` 保持聚类时的原始序号**（不重新编号）——
+    落盘清单里能定位回原始分组，人工复核不用反推。
+    """
+    kept: list[AdjacentGroup] = []
+    orphans: list[OrphanGroup] = []
+    for group in groups:
+        if len(group.selling_points) < min_selling_points:
+            orphans.append(
+                OrphanGroup(
+                    style_index=group.style_index,
+                    segment_id=group.segment_id,
+                    start=group.start,
+                    end=group.end,
+                    selling_points=tuple(group.selling_points),
+                    subclip_count=len(group.subclip_indices),
+                    reason=(
+                        f"卖点并集仅 {len(group.selling_points)} 个"
+                        f"（< {min_selling_points}）⇒ 撑不起一条文案，不出成片"
+                    ),
+                )
+            )
+            continue
+        kept.append(group)
+    return tuple(kept), tuple(orphans)
 
 
 def _dominant_segments(
