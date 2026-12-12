@@ -3,6 +3,7 @@
 **来源**：03 会话（2026-12-12），执行 `prompt-03-phase2-copy-verify.md` §12.5「现在干」5 项。
 **性质**：**不是「测试红了要改断言」的救火** —— 本次 pytest **217 全绿**。
 **为什么还要交**：因为这三个模块**根本没有测试覆盖**（见下），契约大改后仍无测试兜底。
+**更新**：2026-12-12 晚 —— 追加 §五（gap=50 定档 + **孤组丢弃**新增逻辑，prompt §17）。
 
 ---
 
@@ -152,7 +153,88 @@ $ grep -rln "liveclip.copy\|liveclip.analyze\|subcopy" tests/
 
 ---
 
-## 四、边界
+## 四、2026-12-12 晚新增：gap=50 定档 + **孤组丢弃**（prompt §17，RES-022）
+
+**背景**：RES-021 §8 02 拍板「不回退瘦契约，改用放宽 `group_gap_seconds` 把碎组合回来」。
+RES-022 §7 曲线显示两个目标互斥（组数 14-16 ⇔ 每组卖点 ≥3）⇒ 02 最终定案
+**gap=50 + 孤组（卖点并集 < 3）丢弃成片 + 清单落盘标注**（prompt §17.1）。
+
+### F. 新符号（`src/liveclip/copy.py`）
+
+| 符号 | 说明 |
+|---|---|
+| `OrphanGroup`（dataclass） | 孤组记录：`style_index` / `segment_id` / `start` / `end` / `selling_points` / `subclip_count` / `reason`；有 `to_dict()` |
+| `split_orphan_groups(groups, *, min_selling_points=3)` | 分组 ⇒ `(kept_groups, orphan_groups)`；**判据 = `len(group.selling_points) < min_selling_points`** |
+
+⚠️ **判据口径（最易写错的一条）**：用**卖点并集数**判定，
+**不依赖 `select_top_selling_points` 的兜底抽词** —— 兜底抽词是从转写文本抓
+n-gram 高频词、**不是真卖点**，拿它判孤组会把「只有 1 个真卖点」的组凑成 3 个
+⇒ 判不出来（这正是本条要治的病）。
+
+⚠️ **`style_index` 不重排**：丢弃后保留组的 `style_index` **保持聚类时的原始序号**，
+孤组清单里也能定位回原始分组 ⇒ 人工复核不用反推。
+
+### G. 契约变更（`config.toml` + `core/config.py`）
+
+| 项 | 旧 | 新 |
+|---|---|---|
+| `config.toml` `[steps.subcopy].group_gap_seconds` | `30.0` | **`50.0`** |
+| `SubCopyConfig.group_gap_seconds` 默认 | `30.0` | **`50.0`** |
+| `group_subclips_into_adjacent_groups(gap_seconds=...)` 默认 | `30.0` | **`50.0`** |
+
+⚠️ **三处默认值必须一致**（config.toml / dataclass 默认 / 函数默认）——
+STD-002「默认值只写在 dataclass 定义处」+ 函数默认是纯函数测试的入口，
+不一致时「不传参」和「用 config」会得到不同结果。
+
+### H. 新落盘产物（`src/liveclip/steps/subcopy.py`）
+
+| 文件 | 形态 | 说明 |
+|---|---|---|
+| `segments/orphan_groups.json` | **对象** | `{min_selling_points, group_gap_seconds, kept_group_count, orphan_count, orphan_groups[]}` |
+
+⚠️ **为什么不塞进 `copy.json`**：`copy.json` 的根节点是**数组**（落盘契约），
+下游 `package.py` / `run_cover.py` 都按数组遍历（`load_copy_index` 明确
+`isinstance(payload, list)`）⇒ 改成对象会**直接打断下游**。孤组是另一种东西
+（被丢弃的组，不是文案）⇒ 单独落文件。
+
+⚠️ **0 个孤组时也落盘** —— 文件存在本身是信号（「跑过了、当时没孤组」），
+而不是「文件缺失、不知道有没有孤组」。
+
+### I. 建议测试点
+
+1. **`split_orphan_groups` 纯函数**（零 IO，极好测）：
+   - 卖点并集 3 个 ⇒ 保留；2 个 ⇒ 孤组；0 个 ⇒ 孤组。
+   - `min_selling_points` 可配（传 2 ⇒ 2 个卖点的组变成保留）。
+   - **两侧序号都不重排**：返回的 `kept` 里 `style_index` 与输入一致。
+   - **顺序保持**：输入按时间升序 ⇒ 返回的两边都按时间升序。
+   - 空输入 ⇒ `((), ())`。
+2. **判据不依赖兜底抽词**（最易回归的一条）：
+   - 造一个「并集只有 1 个真卖点、但组内转写文本里有多个高频 n-gram」的组
+     ⇒ **仍判为孤组**（不能被兜底抽词凑成 3 个）。
+   - 反向：并集 3 个真卖点但转写稀疏 ⇒ 判为保留。
+3. **`orphan_groups.json` 落盘形态**：
+   - 根节点是**对象**（不是数组）—— 与 `copy.json` 的数组契约区分开。
+   - `orphan_groups[]` 每条含 `style_index` / `start` / `end` / `selling_points` / `reason`。
+   - **0 个孤组时文件仍存在**、`orphan_count == 0`。
+4. **孤组不产出文案 / 不出成片**（步骤层，注入口 `client=` 注入假客户端）：
+   - 注入 3 个组、其中 1 个是孤组 ⇒ **只调 2 次 LLM**（孤组不调）。
+   - 产出 `copy.json` 里**不含**孤组的 `style_index`。
+   - 报告里有 `orphan_<style_index>` 条目 + `orphans` 汇总条目。
+5. **全组皆孤组 ⇒ 硬失败**：`HardFailure`（不是静默产出 0 条）。
+6. **dry-run 不落盘**：`--dry-run` 时**不写** `orphan_groups.json`
+   （只 print 孤组预览）—— 与既有 dry-run 语义一致。
+7. **回归点**：`copy.json` 根节点**仍是数组**（`load_copy_index` 仍能读）
+   —— 孤组清单没有破坏既有落盘契约。
+
+### J. gap 阈值回归
+
+- `group_subclips_into_adjacent_groups` **不传 `gap_seconds`** ⇒ 默认 50.0
+  （传 30 / 50 / 60 得到不同的组数 ⇒ 阈值真的生效，不是写死）。
+- 与 `config.toml` 的值一致（防止「改了 config 忘了改默认值」这类漂移）。
+
+---
+
+## 五、边界
 
 - 03 **不写、不改** `tests/` 下任何文件（项目约定：03 只写实现，测试归 04）。
 - 本 proposal 只是**建议清单**，**不构成阻塞** —— 03 的门禁（ruff / mypy / pytest）已绿。
