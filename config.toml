@@ -140,11 +140,21 @@ glossary_path = "docs/standards/005-fabric-glossary.md"
 enabled = true
 
 # 模型 ID
-model = "MiniMax-M4"
+# ⚠️ **2026-12-12 晚改**（RES-021）：MiniMax-M4 → MiniMax-M3.1-Flash。
+# **实测依据**：Flash+low 全量 11 段，真幻觉率 **0%**（判据 ≤5% 通过），
+# 29,164 total token / 76.3s，全部 finish_reason=stop 无截断。
+# ⚠️ **已知代价**：dense 覆盖时长比旧契约少 34.5%（2102s→1377s）⇒
+# 子片段 41→39、文案组数 16→20（每条更碎）。属**产出量**变化非质量变化
+# （幻觉率 0 是硬证据）。若要提高覆盖密度需改 prompt 的区间判定口径
+# （业务判据 ⇒ 交 02）。
+model = "MiniMax-M3.1-Flash"
 # 思考档位。"" = **不传** = 服务端默认（max 档，最贵）。
-# ⚠️ **分析阶段本期不动**（prompt §4：分析质量是整条链路基石），
-# 字段留着只为接口一致 —— 配了才生效。
-reasoning_effort = ""
+# ⚠️ **2026-12-12 晚改**（RES-021）："" → "low"。此前一直不传 = 一直在按
+# max 档烧思考 token。**实测依据**：Flash+low 判据通过（真幻觉率 0%），
+# reasoning 6,941 token（单段 188–1,074）。
+# ⚠️ **M3.1-Flash 是否真正响应 effort 字段仍存疑**（MiniMax 官方称 M3
+# 忽略该字段）⇒ 实测降耗幅度可能来自模型本身更轻，不全归功于 low。
+reasoning_effort = "low"
 # 单次调用的输出上限。**必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、
 # content 返回空（ADR-007 代价表）
 max_tokens = 8000
@@ -399,7 +409,10 @@ hashtag_max = 5
 hashtag_extra_languages = []
 # 复用既有 MiniMax 客户端，**不新增依赖**（ADR-016 决策 3）
 # ⚠️ **可换轻模型**（降耗杠杆之一）：文案是结构化输出，未必需要旗舰推理模型
-model = "MiniMax-M4"
+# ⚠️ **2026-12-12 晚改**（RES-021）：MiniMax-M4 → MiniMax-M3.1-Flash。
+# **实测依据**：Flash+low 全量 20 组、0 失败、basis 零越界、title 零封面禁词命中、
+# 38,865 total token / 95.4s（对比旧 M4+max 31 组 52,138 token / 941.1s）。
+model = "MiniMax-M3.1-Flash"
 # **思考档位（降耗主杠杆）** —— MiniMax chat/completions 顶层字段，
 # 五档 low/medium/high/xhigh/max，**省略默认 max（最贵）**。
 # 项目代码一直没传 ⇒ 一直在按 max 档烧思考 token。
@@ -407,9 +420,11 @@ model = "MiniMax-M4"
 # ⚠️ 官方建议结构化抽取/打标用 low/medium；文案正是结构化输出。
 # ⚠️ M3 忽略该字段（不报错也不生效）。
 # **实测对比见 RES-019**（M4：low 269 / medium 313 / max 363 completion tokens）。
-# ⚠️ **默认值待 RES-019 定档** —— 现在先留空（= max 档，与改前行为一致），
-#    等对比表出来再把「质量不崩的最省档」写成默认值。
-reasoning_effort = ""
+# ⚠️ **2026-12-12 晚改**（RES-021）："" → "low"（此前 = max 档，最贵）。
+# **实测依据**：Flash+low 20 组质量全过（basis 零越界 / 零禁词命中）。
+# ⚠️ **M3.1-Flash 是否真正响应 effort 字段仍存疑** ⇒ 实测降耗幅度可能
+# 主要来自模型本身更轻，不全归功于 low。
+reasoning_effort = "low"
 # 输出 token 上限（**防截断下限，不是省钱杠杆** —— 真正杠杆是上面的 effort）。
 # ⚠️ **必须实测不截断的最小值** —— ADR-007 教训：拍低了 reasoning 撞上限、
 # content 返回空。effort 越低 reasoning 越少，上限可相应调小。
