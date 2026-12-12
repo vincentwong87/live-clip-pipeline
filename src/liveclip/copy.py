@@ -68,6 +68,7 @@ __all__ = [
     "CopyItem",
     "CopyStyle",
     "DenseSpan",
+    "DenseUnit",
     "MaterialSentence",
     "OrphanGroup",
     "RateLimitError",
@@ -89,12 +90,15 @@ __all__ = [
     "detect_material_language",
     "detect_transcript_language",
     "generate",
+    "group_dense_units_into_adjacent_groups",
     "group_subclips_into_adjacent_groups",
     "load_copy_analysis",
     "load_copy_index",
     "make_minimax_client",
     "make_usage_client",
     "merge_cover_flags",
+    "merge_dense_units",
+    "parse_dense_units",
     "parse_style_response",
     "parse_subclip_spans",
     "parse_transcript_sentences",
@@ -1534,18 +1538,27 @@ STYLE_PROMPT_TEMPLATE = """你是跨境女装短视频的文案写手（东南�
 #    （既漏标又错标：款9横跨 628s 塞 13 卖点）⇒ 是**幻影**。
 #
 # ⇒ **最终口径 = 相邻卖点组**（prompt §3.1 / §12.1）：
-#   按子片段起止秒排序，**gap ≤ 30s 归一组**（宁拆不并），**不再读任何款边界**。
-#   实测 67 分钟场次 41 子片段 ⇒ **16 组** ⇒ 16 次 LLM 调用。
+#   按**话题单元**起止秒排序，**gap ≤ 50s 归一组**（宁拆不并），
+#   **不再读任何款边界**。
 #
-# 2.0 没有 `preselect.json`（款级现成）⇒ 组从 `subclips.json` 重新聚类。
-# ⚠️ **本段不再读 `analysis_llm.json`**（瘦契约后它只有 `dense_ranges`，
-# 且不含逐 dense 的卖点词归属 —— 卖点词随子片段的 `dense_bounds` 落盘）。
+# 2.0 没有 `preselect.json`（款级现成）⇒ 组从 A-2b 的 **dense 话题单元**聚类。
+#
+# ⚠️ **第三轮纠偏 = dense-first**（ADR-035 决策 8.1，2026-12-13）：
+#   切组单位从「子片段」改成「**dense 话题单元**」——
+#   ① 时长闸门加在**子片段层会被击穿**（一个子片段可能含多个 dense；
+#      RES-027 实测 N=60 仍有 9–17 组超限、最长 127.8s）；
+#   ② 改 dense 层后 **零超限**（N=60 ⇒ 45 组、max 59.1s）；
+#   ③ 成片时长用 **unit 口径**（组内单元时长和），不是区间跨度；
+#   ④ 卖点词**直接取 A-2b 的 dense.selling_points**（102/102 自带），
+#      不必再从子片段的 `dense_bounds` 反推。
+# ⇒ **本段重新读 `analysis_llm.json`**，但**只读 `dense_ranges`**，
+#   **不读** `style_boundaries`（早已是幻影）。
 #
 # | 1.0 字段 | 2.0 对应 | 说明 |
 # |---|---|---|
 # | ``style_index``（款） | ``style_index``（组序号） | **语义已换**（落盘契约不变） |
-# | ``summary``（开拍事实句） | 该组多个子片段的 ``text_corrected`` | basis 来源 |
-# | ``dense_range`` | 该组区间（子片段并集的起止） | basis 校验区间 |
+# | ``summary``（开拍事实句） | 该组多个话题单元的 ``text_corrected`` | basis 来源 |
+# | ``dense_range`` | 该组区间（话题单元并集的起止） | basis 校验区间 |
 # | ``analysis._source`` 语言标记 | 转写文本本身判定 | ADR-016 决策 3b 四级链复用 |
 #
 # 本段全部是**纯函数**（零 IO、零网络）—— IO 与 MiniMax 调用在步骤层。
@@ -1557,8 +1570,9 @@ class AdjacentGroup:
     """一个**相邻卖点组**（gap 聚类的结果）—— 一个组 = 一条文案 = 一个发布单位。
 
     ⚠️ **语义已从「款组」改为「相邻卖点组」**（prompt §12.1）：款级分组依据
-    ``style_boundaries`` 已证是幻影（既漏标又错标）⇒ 改按 **gap ≤ 30s** 聚类。
-    **字段结构沿用款级那版**（不新增字段），只换语义与命名。
+    ``style_boundaries`` 已证是幻影（既漏标又错标）⇒ 改按 **gap ≤ 50s** 聚类。
+    ⚠️ **粒度 = dense 话题单元**（ADR-035 决策 8.1）——成员记在
+    ``dense_indices``，不是 ``subclip_indices``。
 
     :param style_index: 组序号（本地索引，**不是款号** —— 款号走飞书图库）。
         ⚠️ 字段名沿用 ``style_index``（落盘契约不变），语义 = **组序号**
@@ -1567,7 +1581,10 @@ class AdjacentGroup:
     :param start: 组区间起始秒（**全场绝对秒**）
     :param end: 组区间结束秒
     :param selling_points: 该组**多个**卖点的并集（去重，保首次出现序）
-    :param subclip_indices: 归入该组的子片段序号
+    :param subclip_indices: 归入该组的子片段序号（**子片段路径**用；
+        dense 路径为空）
+    :param dense_indices: 归入该组的 **dense 话题单元序号**（**dense 路径**用，
+        ADR-035 决策 8.1 的成片语义单位）
     :param cross_segment: 该组是否横跨多个粗切段
     """
 
@@ -1578,7 +1595,20 @@ class AdjacentGroup:
     end: float
     selling_points: tuple[str, ...] = ()
     subclip_indices: tuple[int, ...] = ()
+    dense_indices: tuple[int, ...] = ()
     cross_segment: bool = False
+
+    @property
+    def unit_count(self) -> int:
+        """组内**话题单元**数（dense 路径口径）。
+
+        ⚠️ **成片时长的计量单位是 dense 单元，不是子片段** —— 一个子片段
+        可能含多个 dense（RES-027 实测 66 个子片段里 23 个含多个 dense），
+        拿子片段数当「条数」会把长素材当成短素材。
+        """
+        if self.dense_indices:
+            return len(self.dense_indices)
+        return len(self.subclip_indices)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1598,7 +1628,7 @@ class OrphanGroup:
     :param start: 组区间起始秒（全场绝对秒）
     :param end: 组区间结束秒
     :param selling_points: 该组的卖点并集（**全部**，不是 Top3）
-    :param subclip_count: 归入该组的子片段数
+    :param unit_count: 归入该组的**话题单元数**（dense 路径口径）
     :param reason: 丢弃原因（人可读，进报告用）
     """
 
@@ -1607,7 +1637,7 @@ class OrphanGroup:
     start: float
     end: float
     selling_points: tuple[str, ...]
-    subclip_count: int
+    unit_count: int
     reason: str
 
     def to_dict(self) -> dict[str, object]:
@@ -1618,7 +1648,7 @@ class OrphanGroup:
             "start": self.start,
             "end": self.end,
             "selling_points": list(self.selling_points),
-            "subclip_count": self.subclip_count,
+            "unit_count": self.unit_count,
             "reason": self.reason,
         }
 
@@ -1668,6 +1698,9 @@ class DenseSpan:
     ⚠️ **来自 ``subclips.json`` 的 ``dense_bounds``** —— 不是 ``analysis_llm.json``
     （瘦契约后那里只有 ``dense_ranges``，不含逐 dense 的卖点词归属；
     且款级已废，dense 区间随子片段落盘即可）。
+    ⚠️ **dense-first 路径不经过本类** —— 成片语义单位是 :class:`DenseUnit`
+    （A-2b 的 dense_ranges 权威源 + 合并真重叠）。本类只服务**子片段路径**
+    （`group_subclips_into_adjacent_groups` 及其附属解析）。
 
     :param start: dense 起点秒（全场绝对秒）
     :param end: dense 终点秒
@@ -1677,6 +1710,33 @@ class DenseSpan:
     start: float
     end: float
     selling_points: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DenseUnit:
+    """一个 **dense 话题单元**（合并真重叠后的 dense 区间，**全场绝对秒**）。
+
+    ⚠️ **成片语义的最小单位**（ADR-035 决策 8.1）——
+    「子片段」是**物理切片单位**（防重复切），「dense 话题单元」才是**成片语义单位**。
+    ⇒ **切组、时长闸门、卖点 Top3 全部作用在 dense 单元上**。
+
+    ⚠️ **闸门加错层的代价**（RES-027 实测）——在子片段层加时长闸门，
+    N=60 仍有 9–17 个组超限（最长 127.8s）⇒ 改 dense 层后 **零超限**。
+
+    :param index: 全场单元序号（合并后重排，**0 起**）
+    :param segment_id: 时间主体粗切段序号
+    :param start: 起始秒（**全场绝对秒**）
+    :param end: 结束秒
+    :param selling_points: 该单元的卖点词**并集**（去重，保首次出现序）
+    :param source_indices: 被合并进本单元的**原始 dense 序号**（全场序号）
+    """
+
+    index: int
+    segment_id: int
+    start: float
+    end: float
+    selling_points: tuple[str, ...] = ()
+    source_indices: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1882,6 +1942,240 @@ def _parse_dense_spans(raw: Any) -> tuple[DenseSpan, ...]:
     return tuple(out)
 
 
+def parse_dense_units(
+    payload: Mapping[str, Any],
+    *,
+    segment_starts: Mapping[int, float] | None = None,
+) -> tuple[DenseUnit, ...]:
+    """从 ``analysis_llm.json`` 的**已解析**内容取 dense 话题单元。
+
+    ⚠️ **A-2b 的 dense 区间是「相对段起点秒」**（ADR-034 契约）——
+    必须加粗切段起点换算成**全场绝对秒**，否则整场素材区间偏移。
+
+    ⚠️ **与 ``subclips.json`` 的 ``dense_bounds`` 不同** —— 后者是子片段
+    派生的、已经合并过；这里的 dense 是**权威源**（102 个话题单元，
+    102/102 都自带 ``selling_points``）⇒ **卖点词不必再从子片段反推**。
+
+    :param payload: ``analysis_llm.json`` 的根对象（``segments[]``）
+    :param segment_starts: ``{段号: 段起始绝对秒}``。``None`` ⇒ 按 0 起算
+    :return: 合并真重叠后的 dense 话题单元（按时间升序）
+    :raises CopyError: 结构不对
+    """
+    rows = payload.get("segments")
+    if not isinstance(rows, list):
+        raise CopyError("analysis_llm.json 缺 segments 数组")
+    bases = segment_starts or {}
+
+    raw: list[tuple[int, int, float, float, tuple[str, ...]]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            segment_id = int(row.get("segment_id", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        base = float(bases.get(segment_id, 0.0) or 0.0)
+        for dense in row.get("dense_ranges") or []:
+            if not isinstance(dense, dict):
+                continue
+            try:
+                rel_start = float(dense.get("start", 0.0) or 0.0)
+                rel_end = float(dense.get("end", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if rel_end <= rel_start:
+                continue
+            points_raw = dense.get("selling_points") or []
+            if isinstance(points_raw, str):
+                points_raw = [points_raw]
+            points = tuple(str(p).strip() for p in points_raw if str(p).strip())
+            raw.append(
+                (
+                    len(raw),
+                    segment_id,
+                    base + rel_start,
+                    base + rel_end,
+                    points,
+                )
+            )
+
+    if not raw:
+        return ()
+    raw.sort(key=lambda item: (item[2], item[3], item[0]))
+    return merge_dense_units(raw)
+
+
+def merge_dense_units(
+    raw: Sequence[tuple[int, int, float, float, tuple[str, ...]]],
+) -> tuple[DenseUnit, ...]:
+    """合并**真重叠**的 dense 区间 ⇒ 话题单元（``(序号, 段号, 起, 止, 卖点)``）。
+
+    ⚠️ **只合并「真重叠」（``a < prev_end``）——相接（``a == prev_end``）保持独立**。
+    端点相接是两个**不同**话题单元（主播换了个说法），合并会把两段话题
+    揉成一段、连带把「一个 dense 只讲一个维度」的语义打掉。
+
+    ⚠️ **重叠必须合并** —— 同一段话被两段 dense 标注时，不合并会让同一条
+    素材在组里被算两次（时长翻倍、闸门被虚高击穿）。
+
+    :param raw: ``(原始序号, 段号, 起, 止, 卖点词)`` 序列
+    :return: 合并后的 :class:`DenseUnit`（**重新编号，0 起**）
+    """
+    merged: list[list[Any]] = []
+    for source_index, segment_id, start, end, points in raw:
+        if merged and start < merged[-1][3]:
+            # ⚠️ **真重叠** ⇒ 并进上一单元
+            last = merged[-1]
+            last[3] = max(last[3], end)
+            last[4].extend(points)
+            last[5].append(source_index)
+            continue
+        merged.append([source_index, segment_id, start, end, list(points), [source_index]])
+
+    out: list[DenseUnit] = []
+    for index, item in enumerate(merged):
+        _, segment_id, start, end, points, sources = item
+        seen: list[str] = []
+        for word in points:
+            if word not in seen:
+                seen.append(word)
+        out.append(
+            DenseUnit(
+                index=index,
+                segment_id=segment_id,
+                start=start,
+                end=end,
+                selling_points=tuple(seen),
+                source_indices=tuple(sources),
+            )
+        )
+    return tuple(out)
+
+
+def group_dense_units_into_adjacent_groups(
+    units: Sequence[DenseUnit],
+    *,
+    gap_seconds: float = 50.0,
+    max_group_duration: float = 60.0,
+    segment_starts: Mapping[int, float] | None = None,
+) -> tuple[AdjacentGroup, ...]:
+    """**dense 话题单元 → 相邻卖点组**（贪心切组，**两个约束 AND**）。
+
+    ⚠️ **这是 dense-first 架构的切组入口**（ADR-035 决策 8.1）——
+    切组读的是**话题单元**，不是子片段。子片段是物理切片单位（防重复切），
+    一个子片段可能含多个 dense ⇒ 在子片段层加闸门会被击穿
+    （RES-027 实测：N=60 仍有 9–17 个组超限、最长 127.8s）。
+
+    **贪心切组，两个约束同时成立才算能放进当前组**（任一触发即封组开新组）：
+
+    1. **相邻单元 gap ≤ ``gap_seconds``**（默认 50s）—— 切掉大闲聊间隙；
+    2. **当前组成片时长 + 下一单元时长 ≤ ``max_group_duration``**（默认 60s）
+       —— 成片时长硬上限。
+
+    ⚠️ **成片时长用「unit 口径」= 组内 merged 单元的时长和**，**不是区间跨度**。
+    成片是**硬切拼接**，组内单元之间的闲聊间隙**不算入**成片时长；
+    用跨度会把间隙算进去 ⇒ 提前封组（实测 47 组 vs 正确的 45 组）。
+
+    ⚠️ **单单元本身超 N 时单独成组**（不切单元）—— N=60 下本场 0 例
+    （单元最长 58.0s，RES-027 §3）。
+
+    :param units: dense 话题单元（已合并真重叠）
+    :param gap_seconds: gap 阈值（秒）。**可配置**
+    :param max_group_duration: 单条成片时长上限（秒）。**可配置**
+        （ADR-035 决策 8.2：N=60 定档）
+    :param segment_starts: ``{段号: 段起始绝对秒}`` —— 用于跨段组的「时间主体」
+    :return: 相邻卖点组（按时间升序，``style_index`` 从 1 开始）
+    """
+    ordered = sorted(units, key=lambda u: (u.start, u.end, u.index))
+    if not ordered:
+        return ()
+
+    clusters: list[list[DenseUnit]] = []
+    current: list[DenseUnit] = []
+    current_duration = 0.0
+    previous_end = 0.0
+    for unit in ordered:
+        duration = unit.end - unit.start
+        if current:
+            gap = unit.start - previous_end
+            too_long = current_duration + duration > max_group_duration
+            if gap > gap_seconds or too_long:
+                clusters.append(current)
+                current = []
+                current_duration = 0.0
+        current.append(unit)
+        current_duration += duration
+        previous_end = unit.end
+    if current:
+        clusters.append(current)
+
+    homes = _dominant_unit_segments(ordered, segment_starts)
+
+    per_segment: dict[int, int] = {}
+    groups: list[AdjacentGroup] = []
+    for members in clusters:
+        member_homes = [homes[unit.index] for unit in members]
+        counts: dict[int, int] = {}
+        for home in member_homes:
+            counts[home] = counts.get(home, 0) + 1
+        # ⚠️ **时间主体** = 成员数最多的段；并列取段号小的（确定性）
+        segment_id = min(counts, key=lambda seg: (-counts[seg], seg))
+        group_index = per_segment.get(segment_id, 0) + 1
+        per_segment[segment_id] = group_index
+
+        merged_points: list[str] = []
+        for member in members:
+            for point in member.selling_points:
+                if point not in merged_points:
+                    merged_points.append(point)
+
+        groups.append(
+            AdjacentGroup(
+                style_index=len(groups) + 1,
+                segment_id=segment_id,
+                group_index=group_index,
+                start=min(m.start for m in members),
+                end=max(m.end for m in members),
+                selling_points=tuple(merged_points),
+                dense_indices=tuple(m.index for m in members),
+                cross_segment=len(set(member_homes)) > 1,
+            )
+        )
+    return tuple(groups)
+
+
+def _dominant_unit_segments(
+    units: Sequence[DenseUnit],
+    segment_starts: Mapping[int, float] | None,
+) -> dict[int, int]:
+    """每个 dense 单元的**时间主体段**（``{单元序号: 段号}``）。
+
+    ⚠️ **按时间中点判**（不是按单元自带的 ``segment_id``）—— 跨段单元的
+    中点落在哪一段，哪一段才是主体。
+    """
+    out: dict[int, int] = {}
+    if not segment_starts:
+        for unit in units:
+            out[unit.index] = unit.segment_id
+        return out
+
+    ordered_segments = sorted(segment_starts.items())
+    starts = [start for _, start in ordered_segments]
+    ends: dict[int, float] = {}
+    for position, (segment_id, _start) in enumerate(ordered_segments):
+        end = starts[position + 1] if position + 1 < len(starts) else float("inf")
+        ends[segment_id] = end
+
+    for unit in units:
+        middle = (unit.start + unit.end) / 2.0
+        home = unit.segment_id
+        for segment_id, start in ordered_segments:
+            if start <= middle < ends.get(segment_id, float("inf")):
+                home = segment_id
+                break
+        out[unit.index] = home
+    return out
+
+
 def group_subclips_into_adjacent_groups(
     spans: Sequence[SubClipSpan],
     *,
@@ -1989,7 +2283,7 @@ def split_orphan_groups(
                     start=group.start,
                     end=group.end,
                     selling_points=tuple(group.selling_points),
-                    subclip_count=len(group.subclip_indices),
+                    unit_count=group.unit_count,
                     reason=(
                         f"卖点并集仅 {len(group.selling_points)} 个"
                         f"（< {min_selling_points}）⇒ 撑不起一条文案，不出成片"
@@ -2063,7 +2357,7 @@ def parse_transcript_sentences(payload: Mapping[str, Any]) -> tuple[MaterialSent
 
 
 def select_top_selling_points(
-    spans: Sequence[SubClipSpan],
+    units: Sequence[DenseUnit],
     group: AdjacentGroup,
     *,
     top_n: int = 3,
@@ -2071,32 +2365,36 @@ def select_top_selling_points(
 ) -> tuple[SellingPointRef, ...]:
     """组内 **Top3 卖点**（prompt §12.3 口径 / §9 L4 降耗杠杆）。
 
+    ⚠️ **dense-first**（ADR-035 决策 8.1）—— 成员是 **dense 话题单元**，
+    不是子片段。**文案组与素材组必须同一粒度** ⇒ 切组改了、这里不改，
+    模型拿到的卖点就落不到成片区间上（prompt §25.2 第 5 条）。
+
     口径（**照此实现，不回来问**）：
-    - 权重 = 卖点词在组内**各子片段** ``selling_points`` 里的**出现次数**
-      （跨子片段累加）；
+    - 权重 = 卖点词在组内**各话题单元** ``selling_points`` 里的**出现次数**
+      （跨单元累加）；
     - 按权重**降序**取前 ``top_n``（默认 3）；
     - **并列按首现时间先后**（先讲到的排前面）；
     - **按 dense 去重**（prompt §19.1 决策 2 / ADR-016 决策 2 修订）：
-      每个 dense 区间最多贡献 1 个卖点词（取该区间词频最高的）——
-      当前词命中的 dense 位置若与**任一已选词**占用的 dense 重叠 ⇒ 跳过；
-    - **宁缺毋滥**：去重后不足 ``top_n`` ⇒ 就取不足的数（组只有一个 dense
-      ⇒ Top3 退化成 Top1），**不用同 dense 的词补足**；
-    - 组内**无任何卖点词**（dense 全空）⇒ 从该组转写文本抽 ``top_n`` 个
+      每个话题单元最多贡献 1 个卖点词（取该单元词频最高的）——
+      当前词命中的单元位置若与**任一已选词**占用的单元重叠 ⇒ 跳过；
+    - **宁缺毋滥**：去重后不足 ``top_n`` ⇒ 就取不足的数（组只有一个单元
+      ⇒ Top3 退化成 Top1），**不用同单元的词补足**；
+    - 组内**无任何卖点词**（单元全空）⇒ 从该组转写文本抽 ``top_n`` 个
       **高频词**兜底（:func:`_fallback_top_terms`）。
 
-    :param spans: 全部子片段（用 ``group.subclip_indices`` 找组成员）
+    :param units: 全部 dense 话题单元（用 ``group.dense_indices`` 找组成员）
     :param group: 目标相邻组
     :param top_n: 取前几个。**可配置**（prompt §10）
     :param fallback_sentences: 组内转写句（兜底抽词用）
     :return: Top3 卖点（权重降序）；**空元组** = 无卖点且无兜底
 
-    ⚠️ **定位区间取自 dense**（不是子片段区间）—— 卖点词的依据位置是
-    dense 区间（``dense_bounds``），模型 basis 要引用这里给的起止秒。
+    ⚠️ **定位区间取自话题单元**（不是子片段区间）—— 卖点词的依据位置是
+    dense 区间，模型 basis 要引用这里给的起止秒。
     """
-    members = [span for span in spans if span.index in set(group.subclip_indices)]
-    members.sort(key=lambda s: (s.start, s.index))
+    members = [unit for unit in units if unit.index in set(group.dense_indices)]
+    members.sort(key=lambda u: (u.start, u.index))
 
-    # ── 权重：跨子片段累加出现次数 ─────────────────────────────────
+    # ── 权重：跨话题单元累加出现次数 ───────────────────────────────
     # ⚠️ **禁传词直接剔除**（spec §4.1）—— 卖点词是「模型照抄的原话」，
     # 「源头工厂」「供应商」这类词进了卖点列表 ⇒ 模型会直接写进文案
     # ⇒ 违反「禁外传价格/供应商」。**在词层拦住，不靠 prompt 说别写**。
@@ -2113,23 +2411,22 @@ def select_top_selling_points(
             if text not in first_seen:
                 first_seen[text] = member.start
 
-    # ── 定位：每个词命中的 dense 区间（列表 + 并集起止）────────────
-    # ⚠️ **dense 列表是去重口径的依据**（prompt §19.1 决策 2）——
-    # 只存并集起止没法判「是否同一 dense」，必须逐 dense 记。
+    # ── 定位：每个词命中的**话题单元**（列表 + 并集起止）────────────
+    # ⚠️ **单元列表是去重口径的依据**（prompt §19.1 决策 2）——
+    # 只存并集起止没法判「是否同一单元」，必须逐单元记。
     dense_hits: dict[str, list[tuple[float, float]]] = {}
     locations: dict[str, tuple[float, float]] = {}
     for member in members:
-        for dense in member.dense_spans:
-            for word in dense.selling_points:
-                text = word.strip()
-                if not text:
-                    continue
-                hits = dense_hits.setdefault(text, [])
-                span = (dense.start, dense.end)
-                if span not in hits:
-                    hits.append(span)
-                start, end = locations.get(text, (dense.start, dense.end))
-                locations[text] = (min(start, dense.start), max(end, dense.end))
+        span = (member.start, member.end)
+        for word in member.selling_points:
+            text = word.strip()
+            if not text:
+                continue
+            hits = dense_hits.setdefault(text, [])
+            if span not in hits:
+                hits.append(span)
+            start, end = locations.get(text, span)
+            locations[text] = (min(start, member.start), max(end, member.end))
 
     ranked = sorted(weights, key=lambda w: (-weights[w], first_seen.get(w, 0.0)))
 
@@ -2300,7 +2597,7 @@ def _cjk_ngrams(text: str, *, min_len: int = 2, max_len: int = 4) -> list[str]:
 def build_style_inputs(
     groups: Sequence[AdjacentGroup],
     sentences: Sequence[MaterialSentence],
-    spans: Sequence[SubClipSpan] = (),
+    units: Sequence[DenseUnit] = (),
     *,
     top_n: int = 3,
 ) -> tuple[tuple[StyleMaterial, ...], tuple[int, ...]]:
@@ -2308,7 +2605,7 @@ def build_style_inputs(
 
     :param groups: 相邻卖点组
     :param sentences: 全场逐句转写
-    :param spans: 全部子片段（算 Top3 卖点用）
+    :param units: 全部 dense 话题单元（算 Top3 卖点 + L3 判据用）
     :param top_n: 每组喂几个卖点（**可配置**，prompt §10）
     :return: ``(素材列表, 无可用素材的组序号)``
 
@@ -2339,7 +2636,7 @@ def build_style_inputs(
             continue
 
         # ── L3：只留 dense 区间内的句（dense 之外不喂）────────────────
-        dense_ranges = _group_dense_ranges(spans, group)
+        dense_ranges = _group_dense_ranges(units, group)
         if dense_ranges:
             trimmed = tuple(
                 sentence
@@ -2356,7 +2653,7 @@ def build_style_inputs(
             trimmed = inside
 
         refs = select_top_selling_points(
-            spans,
+            units,
             group,
             top_n=top_n,
             fallback_sentences=trimmed,
@@ -2377,18 +2674,16 @@ def build_style_inputs(
 
 
 def _group_dense_ranges(
-    spans: Sequence[SubClipSpan],
+    units: Sequence[DenseUnit],
     group: AdjacentGroup,
 ) -> tuple[tuple[float, float], ...]:
-    """组内所有 dense 区间（**全场绝对秒**）—— L3 的判据来源。"""
-    wanted = set(group.subclip_indices)
-    out: list[tuple[float, float]] = []
-    for span in spans:
-        if span.index not in wanted:
-            continue
-        for dense in span.dense_spans:
-            out.append((dense.start, dense.end))
-    return tuple(out)
+    """组内所有 **dense 话题单元**区间（**全场绝对秒**）—— L3 的判据来源。
+
+    ⚠️ **dense-first**（ADR-035 决策 8.1）——判据落在话题单元上，
+    与切组同粒度 ⇒ 文案素材不会超出成片区间。
+    """
+    wanted = set(group.dense_indices)
+    return tuple((unit.start, unit.end) for unit in units if unit.index in wanted)
 
 
 def correct_terms(

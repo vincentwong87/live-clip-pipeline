@@ -506,6 +506,14 @@ class SubCopyConfig:
         ⚠️ **默认 50s**（prompt §17 定档）—— RES-022 曲线显示 30s 卡在新 gap
         分布中位附近（偏紧）⇒ 组被切碎（16→20 组、每条更碎）。
         ⚠️ **可配置**（prompt §10）—— 中间态口径，异常时回报 02 不自己拍板
+    :param max_group_duration: **单条成片时长上限 N**（秒，unit 口径 =
+        组内话题单元时长和，不是区间跨度）。
+        ⚠️ **默认 60.0**（ADR-035 决策 8.2 定档，否决 45）——
+        N=60 下本场 **0 个组超限**、成片 max 59.1s；N=45 则有 6 个话题单元
+        本身 > 45s（最长 58.0s）⇒ 边界问题。
+        ⚠️ **闸门作用在 dense 层**（决策 8.1）——加在子片段层会被单片段击穿
+        （RES-027：N=60 仍有 9–17 组超限、最长 127.8s）。
+        ⚠️ **可配置**（prompt §10）
     :param top_selling_points: 每组喂给 LLM 的**卖点个数**（Top-N）。
         prompt §12.3 / §9 L4 默认 3。⚠️ **可配置**（prompt §10）
     """
@@ -525,6 +533,7 @@ class SubCopyConfig:
     reasoning_effort: str = ""
     glossary_path: str = "docs/standards/005-fabric-glossary.md"
     group_gap_seconds: float = 50.0
+    max_group_duration: float = 60.0
     top_selling_points: int = 3
 
 

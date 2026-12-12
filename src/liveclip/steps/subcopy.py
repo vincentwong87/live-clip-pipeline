@@ -1,14 +1,14 @@
 """步骤：阶段 2 · 文字侧 · **相邻卖点组级**文案 + 术语词表层纠错 + token 用量落盘。
 
-**位置**（ADR-035 续切之后、包装之前）：续切产出子片段 → gap 聚类成组 → 每组一条文案。
+**位置**（ADR-035 续切之后、包装之前）：A-2b 的 dense 话题单元 → 聚类成组 → 每组一条文案。
 
 流程：
 
 ```
-data/sessions/<id>/segments/subclips.json      ← 续切产出（上游，子片段级）
+data/sessions/<id>/segments/analysis_llm.json   ← A-2b 理解（上游，dense 话题单元）
 data/sessions/<id>/segments/transcript.json     ← A-2a 转写（上游，逐句）
 data/sessions/<id>/segments/plan.json           ← 分段计划（上游，粗切段起点）
-  │ ① 子片段 → **相邻卖点组聚类**（gap ≤ 50s，**宁拆不并**）
+  │ ① dense 话题单元 → **相邻卖点组聚类**（gap ≤ 50s **AND** 成片时长 ≤ 60s，**宁拆不并**）
   │ ② **孤组过滤**（卖点并集 < 3 ⇒ 不出文案/成片，**清单落盘不静默丢**）
   │ ③ 组装素材（**脱敏**：含价格/供应商的句子整句剔除；**L3 精简**：只留 dense 区间内）
   │ ④ 逐组调 LLM（MiniMax，文本输入，max_tokens 可配；**卖点只喂 Top3**）
@@ -25,6 +25,15 @@ data/sessions/<id>/segments/orphan_groups.json  ← 孤组清单（gate 人工�
 ⚠️ **不再读 `analysis_llm.json` 的 `style_boundaries`** —— 它已被数据复查证伪
 （既漏标又错标：款9横跨 628s 塞 13 卖点），是**幻影**。
 ⇒ 改按 **gap ≤ 50s** 聚类（gap 阈值可配），只依赖已验证的 dense 区间。
+
+**⚠️ 粒度 = dense 话题单元（ADR-035 决策 8.1，2026-12-13 改）**：
+切组读的是 A-2b 的 `dense_ranges`（话题单元），**不是** `subclips.json` 的子片段。
+理由（RES-027 实测）：一个子片段可能含多个 dense（66 个子片段里 23 个含多个）
+⇒ **子片段层的时长闸门会被单片段击穿**（N=60 仍有 9–17 组超限、最长 127.8s）；
+改 dense 层后 **零超限**。
+⇒ **连带**：素材组装（`build_style_inputs`）与 Top3 卖点
+（`select_top_selling_points`）**同步改 dense 粒度** —— 文案组与素材组
+必须同一粒度，否则模型拿到的卖点落不到成片区间上。
 
 **孤组过滤**（prompt §17）：卖点并集 `< 3` 的组**不出文案、不出成片**，
 但清单**必须落盘**（`orphan_groups.json`）—— **不静默丢**。
@@ -62,9 +71,9 @@ from liveclip.copy import (
     build_style_prompt,
     check_style_copy,
     detect_material_language,
-    group_subclips_into_adjacent_groups,
+    group_dense_units_into_adjacent_groups,
+    parse_dense_units,
     parse_style_response,
-    parse_subclip_spans,
     parse_transcript_sentences,
     resolve_language,
     scan_cover_forbidden,
@@ -115,13 +124,14 @@ def run(
     :param dry_run: True 时**不调 LLM、不落盘**，只打印将要生成什么
     """
     seg_dir = ws.segments
-    subclips_path = seg_dir / "subclips.json"
+    analysis_path = seg_dir / "analysis_llm.json"
     transcript_path = seg_dir / "transcript.json"
     plan_path = seg_dir / "plan.json"
 
-    if not subclips_path.exists():
+    if not analysis_path.exists():
         raise HardFailure(
-            f"缺少续切结果 {subclips_path}。请先跑 subclip 步骤（ADR-035）"
+            f"缺少 A-2b 分析结果 {analysis_path}。"
+            "请先跑 analyze 步骤（ADR-035 决策 8.1：切组读 dense 话题单元）"
         )
     if not transcript_path.exists():
         raise HardFailure(f"缺少转写结果 {transcript_path}。请先跑 asr 步骤")
@@ -129,36 +139,44 @@ def run(
         raise HardFailure(f"缺少分段计划 {plan_path}。请先跑 segment 步骤")
 
     try:
-        spans = parse_subclip_spans(_read_json(subclips_path))
+        units = parse_dense_units(
+            _read_json(analysis_path),
+            segment_starts=_load_segment_starts(_read_json(plan_path)),
+        )
         sentences = parse_transcript_sentences(_read_json(transcript_path))
-        plan = _read_json(plan_path)
     except CopyError as exc:
         raise HardFailure(str(exc)) from exc
 
-    if not spans:
-        raise HardFailure(f"{subclips_path} 里没有子片段 —— 无需生成文案")
+    if not units:
+        raise HardFailure(f"{analysis_path} 里没有 dense 话题单元 —— 无需生成文案")
 
-    segment_starts = _load_segment_starts(plan)
+    segment_starts = _load_segment_starts(_read_json(plan_path))
 
-    # ── 相邻卖点组聚类（gap ≤ 阈值，宁拆不并）────────────────────────
-    # ⚠️ **不再读 `analysis_llm.json`** —— `style_boundaries` 已证是幻影
-    # （既漏标又错标），瘦契约后该字段也不存在了（prompt §3.1 / §12.1）。
-    groups = group_subclips_into_adjacent_groups(
-        spans,
+    # ── 相邻卖点组聚类（dense 话题单元粒度，双约束 AND）────────────
+    # ⚠️ **闸门作用在 dense 层**（ADR-035 决策 8.1）——读的是 A-2b 的
+    # `dense_ranges`（话题单元），**不是**子片段。一个子片段可能含多个
+    # dense（RES-027：66 个子片段里 23 个含多个）⇒ 子片段层的闸门会被
+    # 单片段击穿（N=60 仍有 9–17 组超限、最长 127.8s）。
+    # ⚠️ **成片时长 = unit 口径**（组内单元时长和），不是区间跨度。
+    groups = group_dense_units_into_adjacent_groups(
+        units,
         gap_seconds=cfg.group_gap_seconds,
+        max_group_duration=cfg.max_group_duration,
         segment_starts=segment_starts,
     )
     if not groups:
-        raise HardFailure("子片段聚类后没有相邻组 —— 无法生成文案")
+        raise HardFailure("dense 话题单元聚类后没有相邻组 —— 无法生成文案")
 
     report.warning(
         "subcopy",
         "grouping",
-        f"相邻组聚类：{len(spans)} 个子片段 → **{len(groups)} 个组**"
-        f"（gap ≤ {cfg.group_gap_seconds:g}s，**宁拆不并**）",
-        subclip_count=len(spans),
+        f"相邻组聚类：{len(units)} 个 dense 话题单元 → **{len(groups)} 个组**"
+        f"（gap ≤ {cfg.group_gap_seconds:g}s **AND** 成片时长 ≤ "
+        f"{cfg.max_group_duration:g}s，**宁拆不并**）",
+        unit_count=len(units),
         group_count=len(groups),
         gap_seconds=cfg.group_gap_seconds,
+        max_group_duration=cfg.max_group_duration,
     )
 
     # ── 孤组过滤（prompt §17.2 第 3 条）──────────────────────────────
@@ -185,7 +203,7 @@ def run(
                 start=orphan.start,
                 end=orphan.end,
                 selling_points=list(orphan.selling_points),
-                subclip_count=orphan.subclip_count,
+                unit_count=orphan.unit_count,
             )
         report.warning(
             "subcopy",
@@ -206,7 +224,7 @@ def run(
     materials, empty = build_style_inputs(
         kept_groups,
         sentences,
-        spans,
+        units,
         top_n=cfg.top_selling_points,
     )
     if empty:
@@ -627,6 +645,7 @@ def _write_orphans(
             {
                 "min_selling_points": cfg.top_selling_points,
                 "group_gap_seconds": cfg.group_gap_seconds,
+                "max_group_duration": cfg.max_group_duration,
                 "kept_group_count": len(kept),
                 "orphan_count": len(orphans),
                 "orphan_groups": [orphan.to_dict() for orphan in orphans],
