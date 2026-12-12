@@ -234,7 +234,61 @@ STD-002「默认值只写在 dataclass 定义处」+ 函数默认是纯函数测
 
 ---
 
-## 五、边界
+## 五、2026-12-12 深夜新增：**15s 滑窗精剪 + concat** 两个原语（prompt §18，RES-023）
+
+> **来源**：03 会话，执行 `prompt-03-phase2-copy-verify.md` §18.2「写本地能力」。
+> **性质**：**新增模块，零测试覆盖** —— 与前四节同款（不是「测试红了要改断言」）。
+> **零 LLM、零豆** 即可测（原语是纯计算 + 纯 IO）。
+
+### K. 新模块 `src/liveclip/trim15.py`（纯计算，零互相 import）
+
+| 符号 | 说明 |
+|---|---|
+| `match_level(word, text) -> int` | **两级命中判据**：2=严格子串 / 1=宽松（按中文助词切分后各段都在句里）/ 0=不命中 |
+| `select_best_window(word, sentences, *, window_seconds=15.0)` | 返回 `(start, end, hit_count, covered, matched, strict_hit_count)` |
+| `plan_trim_windows(selling_points, sentences, *, window_seconds=15.0, max_seconds=30.0) -> TrimPlan` | 吸附句边界 + 软上限 30s 截断 |
+| `split_trim_ranges(trims, sentences)` | **去重叠**（concat 的输入）：切点落在句边界 |
+| `merge_trim_ranges(trims, *, min_gap=0.0)` | 重叠窗口**合并**（另一条口径） |
+
+### L. 新模块 `src/liveclip/concat.py`（纯 IO）
+
+| 符号 | 说明 |
+|---|---|
+| `concat_videos(parts, dest, *, reencode=True, preset="veryfast", crf=20, timeout=3600.0)` | ffmpeg concat demuxer；**绝对路径**；默认重编码 |
+| `ConcatResult` / `ConcatError` | 结果 dataclass / 失败异常 |
+
+### M. 建议测试点（trim15）
+
+1. **`match_level` 两级**：
+   - 严格命中（`四锦绞罗` 在「因为它是四锦绞罗是吧？」里）⇒ 2；
+   - **宽松命中**（`四锦角踝的面料` vs 原话「四锦角踝的**一个**面料」）⇒ 1、严格 0；
+   - 完全不命中 ⇒ 0；
+   - 单字段卖点（切分后只剩 1 个短段）⇒ 走严格路径，不误判宽松。
+2. **Top3 口径未被改动**（回归点）：`trim15` **不得**自己定义「哪些是 Top3」——
+   传入 `select_top_selling_points` 的结果原样使用（用 mock 断言入参被消费）。
+3. **`split_trim_ranges` 去重叠**（本轮实测的关键）：
+   - 三个**完全相同**的窗口 ⇒ 输出**一段**（不重复）；
+   - 两个窗口部分重叠 ⇒ 输出互不重叠的区间，**总时长 = 并集长度**（不重不漏）；
+   - 输出区间两两**无交集**、**按时间升序**。
+4. **`plan_trim_windows` 边界**：
+   - 搜索范围内**没有句子** ⇒ 产出零长度窗口（`end == start`），**不硬造区间**；
+   - 吸附后超过 `max_seconds=30` ⇒ 被截断且 `truncated=True`；
+   - 吸附规则与 `subclip.snap_to_sentence_boundaries` **同口径**（起点→句首 / 终点→句尾）。
+5. **`merge_trim_ranges` vs `split_trim_ranges` 是两条不同口径** —— 回归点，别混用。
+
+### N. 建议测试点（concat）
+
+6. **输入不足 2 段** ⇒ 抛 `ConcatError`（不静默产出）。
+7. **片段不存在** ⇒ 抛 `ConcatError`。
+8. **拼接清单用绝对路径**（回归点）—— 相对路径会被 concat demuxer 拼错目录。
+9. **`reencode=False` 走 `-c copy`**、**`True` 走 `-c:v libx264`**（参数级断言）。
+10. **`_probe_duration` 走 PyAV `probe()`**（不是 imageio-ffmpeg）——
+    与 `package.py` 同款口径（imageio-ffmpeg 不带 ffprobe，STD-001）。
+11. **产出时长 ≈ 各段时长之和**（容差 ±0.5s）—— 编码误差可接受，但**不可差 10s+**。
+
+---
+
+## 六、边界
 
 - 03 **不写、不改** `tests/` 下任何文件（项目约定：03 只写实现，测试归 04）。
 - 本 proposal 只是**建议清单**，**不构成阻塞** —— 03 的门禁（ruff / mypy / pytest）已绿。
