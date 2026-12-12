@@ -2076,7 +2076,11 @@ def select_top_selling_points(
       （跨子片段累加）；
     - 按权重**降序**取前 ``top_n``（默认 3）；
     - **并列按首现时间先后**（先讲到的排前面）；
-    - 组内不足 ``top_n`` 个 ⇒ 全取；
+    - **按 dense 去重**（prompt §19.1 决策 2 / ADR-016 决策 2 修订）：
+      每个 dense 区间最多贡献 1 个卖点词（取该区间词频最高的）——
+      当前词命中的 dense 位置若与**任一已选词**占用的 dense 重叠 ⇒ 跳过；
+    - **宁缺毋滥**：去重后不足 ``top_n`` ⇒ 就取不足的数（组只有一个 dense
+      ⇒ Top3 退化成 Top1），**不用同 dense 的词补足**；
     - 组内**无任何卖点词**（dense 全空）⇒ 从该组转写文本抽 ``top_n`` 个
       **高频词**兜底（:func:`_fallback_top_terms`）。
 
@@ -2109,7 +2113,10 @@ def select_top_selling_points(
             if text not in first_seen:
                 first_seen[text] = member.start
 
-    # ── 定位：组内所有含该词的 dense 区间（并集起止）────────────────
+    # ── 定位：每个词命中的 dense 区间（列表 + 并集起止）────────────
+    # ⚠️ **dense 列表是去重口径的依据**（prompt §19.1 决策 2）——
+    # 只存并集起止没法判「是否同一 dense」，必须逐 dense 记。
+    dense_hits: dict[str, list[tuple[float, float]]] = {}
     locations: dict[str, tuple[float, float]] = {}
     for member in members:
         for dense in member.dense_spans:
@@ -2117,15 +2124,37 @@ def select_top_selling_points(
                 text = word.strip()
                 if not text:
                     continue
+                hits = dense_hits.setdefault(text, [])
+                span = (dense.start, dense.end)
+                if span not in hits:
+                    hits.append(span)
                 start, end = locations.get(text, (dense.start, dense.end))
                 locations[text] = (min(start, dense.start), max(end, dense.end))
 
     ranked = sorted(weights, key=lambda w: (-weights[w], first_seen.get(w, 0.0)))
-    top = ranked[: max(top_n, 0)]
 
+    # ── 按 dense 去重选 Top-N（prompt §19.1 决策 2）─────────────────
+    # 每个 dense 区间最多贡献 1 个卖点词（该区间词频最高的那个）。
+    # **宁缺毋滥**：不足 top_n 就取不足的数，**不用同 dense 的词补足**。
+    limit = max(top_n, 0)
+    occupied: list[tuple[float, float]] = []
     refs: list[SellingPointRef] = []
-    for word in top:
-        start, end = locations.get(word, (group.start, group.end))
+    for word in ranked:
+        if len(refs) >= limit:
+            break
+        hits = dense_hits.get(word, [])
+        if hits:
+            # 与任一已选词占用的 dense 重叠 ⇒ 跳过（同 dense 只留词频高的）
+            if any(_spans_overlap(hit, other) for hit in hits for other in occupied):
+                continue
+            occupied.extend(hits)
+            start, end = locations.get(word, (group.start, group.end))
+        else:
+            # ⚠️ **无 dense 归属的词**（词层有、dense 层查不到）——
+            # 保守处理：占住整组区间（当作「什么都讲了」的模糊词），
+            # 避免它挤掉后面有明确 dense 归属的卖点词。
+            occupied.append((group.start, group.end))
+            start, end = group.start, group.end
         refs.append(
             SellingPointRef(
                 word=word,
@@ -2140,6 +2169,16 @@ def select_top_selling_points(
 
     # ── 兜底：组内无任何卖点词 ⇒ 从转写文本抽高频词 ────────────────
     return _fallback_top_terms(fallback_sentences, top_n=top_n)
+
+
+def _spans_overlap(a: tuple[float, float], b: tuple[float, float]) -> bool:
+    """两个区间是否**重叠**（半开区间，端点相接不算重叠）。
+
+    ⚠️ **判定「是否同一 dense」用这个口径**（prompt §19.1 决策 2）——
+    端点相接（如 ``[10,20)`` 与 ``[20,30)``）算**两个** dense，
+    不算重叠。
+    """
+    return a[0] < b[1] and b[0] < a[1]
 
 
 def _fallback_top_terms(
