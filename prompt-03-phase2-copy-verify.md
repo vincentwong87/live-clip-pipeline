@@ -811,3 +811,39 @@ target-duration 参数**（契约字段仅 videoFile/templateMaterialId/enableQu
 3. 探针脚本放临时目录（`/tmp/`），**不进仓库**；静音压缩若写成可复用原语，落
    `src/liveclip/` 前先问 02（这属新能力，下一轮正式化）。
 4. 撞 429/504 不适用（无 LLM 无开拍），ffmpeg 失败回报具体报错。
+
+---
+
+## 23. 剪辑侧正式化 + 全量出片（2026-12-13 01:29，02 拍板 —— 去气口保留 + 全量 15 组出素材）
+
+依据：ADR-035 第 6 点。用户评「节奏还好、去气口保留、啰嗦后置」。
+
+### 23.1 定案
+
+1. 去气口保留定档（层次 1 剪句间静音做、层次 2 剪 filler 后置）。参数
+   noise_db=-25 / min_silence_dur=0.3 / cut_threshold_s=0.5 / keep_s=0.15。
+2. 「啰嗦」压缩后置——本轮不剪 filler 词、不剪铺垫句。
+3. 句边界吸附：dense 终点落句内 ⇒ 吸到句尾（不句中间切），但不越过后一单元起点。
+
+### 23.2 正式化剪辑原语（0 豆 0 LLM，落 src/liveclip/）
+
+把 `/tmp/a2b_cut/probe_y.py` 正式化（命名建议 `trim_silence.py`，接口由你定，但
+**复用 cut_range / concat_videos，不重复造轮子**）：
+① 静音去气口（`silencedetect` 标区间 → 只剪「句间」>0.5s 压到 ~0.15s，用 ASR 句边界
+区分句间/句内）；② `snap_bounds` 句边界吸附（容差 0.05s 必须，ASR 边界带小数）；③
+单元内 part 按序 concat、单元间 gap 跳过。参数走 config.toml，不硬编码。
+
+### 23.3 全量 15 组出成片素材（0 豆 0 LLM）
+
+1. 用 102 dense（/tmp/a2b_g 的 analysis_llm.json）重切 subclip（`min_duration` 5→3）。
+2. gap=50 聚类 → 15 组（孤组已丢弃）。
+3. 每组「话题单元 × 硬切拼接 + 去气口」出成片素材。
+4. 产出：15 条素材 mp4 + 时长/单元数/省时汇总表。拼图等用户点名再看。
+5. **不碰开拍 smartedit**（花豆出片是下一步，用户扫完素材节奏再定哪几组走开拍）。
+
+### 23.4 红线
+
+1. 0 豆、0 LLM（纯本地 ffmpeg + 已落盘的 dense/subclips 数据）。
+2. 全量脚本放 /tmp 不进仓库；正式化原语才进仓库。
+3. 分开 commit（原语/文档）。
+4. 新增原语需补测 → proposal 交 04，不自己改断言。
