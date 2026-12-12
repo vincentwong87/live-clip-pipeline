@@ -109,7 +109,7 @@ CLI 薄壳（`scripts/*.py`）→ 步骤层（`src/liveclip/steps/`）→ 原语
 
 | 字段 | 含义 |
 |---|---|
-| `dense_ranges[]` | 卖点密集区间（精层），`start/end/selling_points[]`（**唯一输出**） |
+| `dense_ranges[]` | 话题单元（精层），`start/end/selling_points[]`（**唯一输出**；**一个 dense = 一个话题/信息点**，见 ADR-035 成片形态升级） |
 
 > ⚠️ **瘦契约（2026-12-12 用户已接受）**：原 7 字段（`verdict`/`verdict_reason`/`speech_good`/`visual_trigger`/`sub_segments`/`style_boundaries`/`dense_ranges`）收敛为 1 字段（只留 `dense_ranges`）。6 字段下游不消费 + RES-014 已证段级无区分度，白烧 output + reasoning token。帧信号输入（`signals`）随之从 prompt 删除（只服务 `visual_trigger`）。论证见 [ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md) 瘦契约修订。
 
