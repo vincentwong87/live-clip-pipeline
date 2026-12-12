@@ -41,6 +41,7 @@ __all__ = [
     "SegmentConfig",
     "SubCopyConfig",
     "SubclipConfig",
+    "TrimConfig",
     "UploadConfig",
     "load_config",
     "load_step_config",
@@ -525,6 +526,48 @@ class SubCopyConfig:
     glossary_path: str = "docs/standards/005-fabric-glossary.md"
     group_gap_seconds: float = 50.0
     top_selling_points: int = 3
+
+
+@dataclass(frozen=True, slots=True)
+class TrimConfig:
+    """剪辑侧：**话题单元 × 硬切拼接 + 静音去气口**（ADR-035 成片形态）。
+
+    ⚠️ **参数全部在这里，不硬编码在代码里**（prompt §23.2）——
+    改「剪多长停顿」「压到多短」等于改成片观感 ⇒ 属业务判据（STD-002），
+    必须人审后改配置。
+
+    :param enabled: **特性开关**（Q-3）
+    :param noise_db: ``silencedetect`` 噪声阈值（dB）。**越大越敏感**
+        （-25dB 检出的停顿比 -30dB 长）
+    :param min_silence_dur: ``silencedetect`` 自身判定的最短静音时长（秒）
+    :param cut_threshold: **超过**这个长度的静音才剪（秒）
+    :param keep: 剪完后保留多长（秒）—— 保留静音**尾部**这一段
+    :param only_sentence_gaps: True 时**只剪 ASR 句间**的静音。
+        ⚠️ **默认 False** —— ASR 句是**语义块**（实测 5–16s）不是声学边界，
+        「句间长停顿」几乎为 0 ⇒ 严格按句间剪等于**几乎不剪**。
+        而 >0.5s 的静音（无论在不在 ASR 语义块内部）**恰恰是真气口**
+        （``silencedetect`` 已保证低于 ``noise_db``）⇒ 默认按**静音长度**判。
+    :param snap_tolerance: 句边界比较容差（秒）—— **必须有 ≥0.05**。
+        ASR 句边界带小数（``581.37``）而 dense 区间是整数（``581.4``），
+        不带容差会把「句间」误判成「句内」⇒ **吞掉下一话题单元的引入语**。
+    :param min_duration_seconds: **最短话题单元时长**（秒）—— 短于此的单元丢弃。
+        ⚠️ 业务判据（多短的单元算废）⇒ 人审
+    :param reencode: True = 重编码（切点精确）
+    :param preset: ffmpeg 编码预设
+    :param crf: ffmpeg 质量参数
+    """
+
+    enabled: bool = True
+    noise_db: float = -25.0
+    min_silence_dur: float = 0.3
+    cut_threshold: float = 0.5
+    keep: float = 0.15
+    only_sentence_gaps: bool = False
+    snap_tolerance: float = 0.05
+    min_duration_seconds: float = 3.0
+    reencode: bool = True
+    preset: str = "veryfast"
+    crf: int = 20
 
 
 @dataclass(frozen=True, slots=True)
