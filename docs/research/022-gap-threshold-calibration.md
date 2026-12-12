@@ -169,6 +169,9 @@ Top3 全覆盖、整场 token **−21.0%**。
 | `evidence/022-gap-curve/groups_gap45.json` | gap=45 的 18 组明细 |
 | `evidence/022-gap-curve/groups_gap50.json` | gap=50 的 16 组明细 |
 | `evidence/022-gap-curve/groups_gap60.json` | gap=60 的 12 组明细 |
+| `evidence/022-gap-curve/orphan_groups.json` | **真跑**孤组清单（gap=50，1 条） |
+| `evidence/022-gap-curve/copy_gap50_15groups.json` | **真跑**产出文案（15 组） |
+| `evidence/022-gap-curve/copy_usage_gap50.json` | **真跑**token 用量（15 次调用） |
 | `/tmp/a2b_e/gap_curve.py` | 曲线计算脚本（0 LLM，可复跑） |
 
 ⚠️ `docs/research/evidence/` 在 `.gitignore` 里（取证素材不随仓库公开）——
