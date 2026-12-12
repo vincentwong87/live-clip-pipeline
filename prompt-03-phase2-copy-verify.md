@@ -1,0 +1,316 @@
+# prompt-03-phase2-copy-verify：阶段 2 文字侧 · 文案（相邻卖点组级）+ 文字校验 + 降耗
+
+> 派发对象：03（编码实现 + 真跑取证）
+> 模型：Flash（执行任务）
+> 状态：**中间态（讨论中，未定案）** —— 粒度从「款级」再改为「相邻卖点组级」，见 §0 与 §2。降耗部分（§3.3/§3.4/§7/§8/§9）不变。
+
+---
+
+## 0. 一句话目标
+
+把文案粒度定为**相邻卖点组级**（gap≤30s 聚类，替代「款」——「款」依赖的 `style_boundaries`
+已证幻影，见 ADR-016 中间态修订），
+并一次性落实**降耗三杠杆**：reasoning_effort 调档、换轻模型、落盘 usage。
+
+---
+
+## 1. 背景：粒度两轮演变（必须看懂再动手）
+
+第一版 prompt 把文案粒度写成「子片段级」——让 41 个续切子片段各生成一条文案，导致
+41 次 LLM 调用、跑到第 16 个就撞 MiniMax Token Plan 配额（429/2056）。错源：把「续切
+产出的素材子片段」误当成了「发布单位」。子片段是素材，不是发布单位。
+
+第二版（上一版）纠正回「款级」，用 `style_boundaries` 粗分组。但数据复查（[RES-018](
+../docs/research/018-vocab-prescreen-pilot.md) 关联的续切数据）发现 `style_boundaries`
+**是幻影**：既漏标（一个「款」横跨 628s 塞 13 个卖点 = 多款被并成一个）、又错标（把
+dense 边界当换款点）。所以「款级」的分组依据也不可靠。
+
+**本版（中间态）**：改用「相邻卖点组」——按相邻子片段的 gap≤30s 聚类，只依赖已验证的
+dense_ranges + 一个 gap 参数，不依赖 style_boundaries。
+
+**用户 2026-12-12 拍板的口径**（照做，不重议）：
+- 一个视频 = 一个**相邻卖点组** = **多个卖点**（不是单卖点）；封面也写多卖点。
+- 组识别**宁拆不并**：不小心把一组拆成两组也接受，不强行合并。
+- 同一组内卖点讲解不连续是常态（切片本来就按卖点切），不追求连续。
+- 跨场次聚合卖点 = 方向，**本期不做**。
+- **红线：真正消耗（LLM 调用）的，只有「有限几个」组。**
+
+---
+
+## 2. 已定决策（照做，不重新决策）
+
+1. **粒度 = 相邻卖点组级**（中间态，替代款级）。产出 `copy.json` 按「组」索引，不是子片段索引。
+2. **2.0 的「组」来源**：`subclips.json`（41 子片段）+ `analysis_llm.json`（dense_ranges）。
+   ⇒ 组要**从子片段按 gap 聚类**（见 §3.1），**不再用 `style_boundaries`**（已证幻影）。
+3. **多卖点聚合**：一组覆盖的多个子片段，其卖点词取**并集**（Top3），作为文案 basis 素材。
+4. **术语纠错**：glossary 词表层（ADR-027 决策 1/2），生成后错即拦，不变。
+5. **封面沿用开拍**，本任务不碰；视频花字错字接受。
+6. **验收 = 链路跑通 + 成本对比**，不抽样论证效果（「术语 100%」归评测集）。
+
+---
+
+## 3. 实现要求
+
+### 3.1 相邻卖点组聚类（gap≤30s，宁拆不并）
+
+输入：`subclips.json`（子片段，含起止秒 + 卖点词 + `dense_refs` + `segment_ids`）。
+
+做法：
+- 按子片段起止秒排序，**相邻间隔 gap ≤ 30s 归一组**（gap 阈值可配置，先 30s）。
+- **宁拆不并**：gap > 30s 就断开，不强行跨 gap 合并。跨粗切段的子片段按时间主体归属。
+- 每组内所有子片段的卖点词取**并集**（去重），作为该组文案的 basis 素材。
+- ⚠️ **不再用 `style_boundaries`**：数据复查发现它既漏标（款9横跨628s塞13卖点）又错标，
+  是幻影。gap 聚类只依赖已验证的 dense_ranges + 一个 gap 参数，更可靠。
+
+### 3.2 多卖点文案（组级 + Top3）
+
+- 一组一条 title/description/hashtags，文案覆盖该组 **top-3 卖点**（卖点词密度排序），
+  不是全卖点（降耗 L4，见 §9）。
+- basis：每条主张指向该组区间内的具体起止秒 + 原句要点（对齐 ADR-016 决策 4）。
+- prompt 模板复用现有 `SUBCOPY_PROMPT_TEMPLATE`，但**改组级语义**：输入从「一个子片段」
+  改为「一个组 + 该组 top-3 卖点词的并集 + 对应起止区间」。
+
+### 3.3 降耗三杠杆（一起上，真跑对比）
+
+| 杠杆 | 做法 | 对比口径 |
+|---|---|---|
+| **reasoning_effort 调档**（主杠杆） | `reasoning_effort` 是 chat/completions 请求体**顶层字段**，五档 `low/medium/high/xhigh/max`，**省略默认 max**。项目代码现在没传 → 一直在最贵的 max 档跑。文案是结构化输出，官方建议 low/medium。做成可配置，真跑试 `low / medium / max` | 选**质量不崩的最省档**（官方实测：max 输出 token 是 low 的 1.5~5.7 倍） |
+| **换轻模型** | `MiniMax-M4`（输出 20 元/百万）vs `MiniMax-M3.1-Flash`（输出 4 元/百万，5 倍差），两个都支持 effort 调档。模型 ID 可切换，真跑对比质量 | 换 Flash + effort=low 叠加，单次成本可压到 M4+max 的 ~1/10 |
+| **落盘 usage** | `usage` 字段**逐次落盘**（`prompt_tokens` / `completion_tokens` / `total_tokens`）→ `copy_usage.json`。⚠️ MiniMax **实际返回 `reasoning_tokens` 字段**（RES-019 实测确认，见 §8 第 3 件），要单列落盘 | 降耗证据 = 不同 effort 档的 `completion_tokens` + `reasoning_tokens` 总量对比 |
+
+### 3.4 成本对比产物（RES-019 取证）
+
+等 MiniMax 配额恢复后真跑，产出对比表（**主测 effort 档 × 模型，max_tokens 跟随档位设不截断值**）：
+
+| 配置 | 模型 | effort | max_tokens | 调用次数 | completion_tokens 总量 | 质量（人工扫一眼） |
+|---|---|---|---|---|---|---|
+| 基线 | M4 | max（现状） | 8000 | N | 实测 | 实测 |
+| 省档A | M4 | low | 3000 | N | 实测 | 实测 |
+| 省档B | Flash | medium | 4000 | N | 实测 | 实测 |
+| 省档C | Flash | low | 3000 | N | 实测 | 实测 |
+
+> max_tokens 跟随档位：effort 越低 reasoning 越少，max_tokens 可越小。若某档
+> `finish_reason=length` 截断，**调高该档 max_tokens 重跑**，不要当结论。
+
+---
+
+## 4. 边界（不在本任务）
+
+- **跨场次聚合卖点**：用户明确「本期不做」。
+- **封面 / 视频花字 / 字幕**：均不在本任务。
+- **15s 精剪**：属续切的延伸（ADR-035 中间态修订 2），是**上游素材侧**的活，不在本任务
+  （本任务消费的是聚类后的组 + Top3 卖点，假设上游已产出）。
+
+---
+
+## 5. 交付与验收
+
+1. 组级 `copy.json`（按组索引，每组 title 非空、hashtags 2-5 个）。
+2. `copy_usage.json`（逐次 usage 落盘）。
+3. RES-019 成本对比表（§3.4）。
+4. 门禁：ruff / mypy / pytest 全绿。
+5. **分开 commit**：文档归文档、代码归代码，不要 `git add -A` 混提交。
+
+## 6. 需要回 02 定（若遇到）
+
+- 相邻组聚类后组数远超预期（比如 >30），先停回报，不要硬跑。
+- 调 effort 到最低（low）仍质量崩塌、或 Flash 质量明显崩塌 → 回报，不自己改判定。
+
+---
+
+## 7. 追加指令（2026-12-12 14:28，02 修订 —— 改对比方向 + 纠正 reasoning 口径）
+
+上一版 §7 有两个错误，一并纠正：
+
+1. **「降 max_tokens」是错的方向**：max_tokens 是「防截断下限」，不是「省钱杠杆」。
+   真正的杠杆是 `reasoning_effort`（五档，默认 max）——项目代码一直没传，等于全程
+   按最贵的 max 档烧思考 token。**改测 effort 档 × 模型**（见 §3.4 新表）。
+
+2. **「补 reasoning_tokens 口径」作废又修正**：MiniMax 的 usage 返回**实际有
+   `reasoning_tokens` 字段**（RES-019 实测确认，见 §8 第 3 件），reasoning 是 output 大头，
+   要单列对比。
+
+已探明的机制（照此实现，不再重复取证）：
+- `reasoning_effort`：chat/completions 顶层字段，五档 `low/medium/high/xhigh/max`，
+  **省略默认 max**。M4 和 M3.1-Flash 都支持；M3 忽略。
+- thinking 不能关闭（传 `thinking: {type: disabled}` 返回 400），只能调档。
+- 官方建议：结构化抽取/打标任务用 low/medium。
+
+**配额恢复后跑 §3.4 的 4 档对比，产出 RES-019。**
+
+---
+
+## 8. 追加实现清单（2026-12-12 14:49，02 追加 —— RES-017 三个坑，随 RES-019 一起改）
+
+依据 `docs/research/017-minimax-api-pitfalls.md`（官方文档核对），下面三件是**实现活**，
+跑 RES-019 时顺手改掉，**不单独开任务**：
+
+1. **删掉 `temperature: 0.0`**：M4 固定 temperature=1，传入值**静默失效**（`match.py`
+   现在传 0.0 是误导，代码一直以为自己在做确定性输出，实际全程随机采样）。删掉该
+   参数。确定性诉求改为「`reasoning_effort=low` 降随机 + 评测集用**语义对比**而非
+   逐字对比」——MiniMax 无 `seed` 参数，无法锁死输出。
+2. **`max_tokens` → `max_completion_tokens`**：`max_tokens` 已弃用，全程改用
+   `max_completion_tokens`（语义相同：生成长度上限含思考 token，切换不改变行为）。
+   涉及 `match.py` / `analyze.py` / `copy.py` 三处请求体组装。
+3. **保留并落盘 `reasoning_tokens` 字段**（2026-12-12 15:50 修正）：RES-019 真跑
+   实测 MiniMax **实际返回**该字段（单条 usage 有 `reasoning_tokens` + `cached_tokens` +
+   `reasoning_included_in_output` 标志，如 Flash-low 单款 `reasoning=438` 占 `output=591`
+   的 74%）。RES-017「不返回该字段」是基于官方文档示例的**误判，作废**。降耗对比应
+   **单列 reasoning_tokens**（它是 output 大头），别删。
+
+> ⚠️ 第 1、2 件改的是 `match.py` 的请求体组装，影响 A-2b 分析、文案**所有** LLM 调用。
+> 改完确认只动了参数传递、没动输出 schema，已有分析产物结构不变。
+
+---
+
+## 9. 降耗扩展（2026-12-12 15:50，02 追加 —— 用户拍板：不升级套餐，从需求+技术两侧压）
+
+RES-019 实测揭示：文案阶段消耗大头是 **input（68%）**，不是 reasoning（22%，已用
+effort=low 压住）。每款 input ≈1583 token = 模板 ~500（已缓存 409）+ 款式 ~100 + 素材 facts ~1000。
+
+**四杠杆一起上，限频期间先做本地实现，真跑等配额恢复：**
+
+| # | 杠杆 | 侧 | 做法 | 预期 |
+|---|---|---|---|---|
+| **L1** | 修缓存 | 技术 | 组索引（原 `style_index`）从 `COPY_PROMPT_TEMPLATE` 里**移除**（写死在模板中导致每组模板差一个数字、缓存失效）；模板完全静态，生成后由代码补回组索引 | 各组模板从全价→缓存价 |
+| **L2** | 分析阶段降耗 | 技术 | `analyze.py` 同样加 `reasoning_effort` + 模型切换，套 Flash+low | 分析是更大的配额杀手（RES-014），降幅最大 |
+| **L3** | facts 精简 | 需求 | 素材 facts 去 `category` 前缀、summary 压缩；**只保留 dense 区间内的 fact**（dense 外不喂） | input 降 ~30% |
+| **L4** | Top-N 卖点 | 需求 | 一组只喂 **top-3** 卖点的 facts（按 dense 权重排序），不喂全部卖点 | input 降 ~50% |
+
+**实施顺序**（限频期间先做，真跑等恢复）：
+
+1. **先做 L1 + L3 + L4**（纯本地改 `copy.py`，不调 LLM）：修缓存、精简 facts、Top-N。
+   改完 input 预计 1583 → 600~800 token/组。
+2. **L2 分析阶段降耗**：改 `analyze.py` 加 effort/模型参数（本地改代码）；**真跑对比
+   `dense_ranges` 质量**（L2 的风险点，分析是链路基石）等限频恢复后做。
+3. **真跑验证**（限频恢复后）：对比四杠杆叠加后的 input/reasoning/total 总量，以及
+   文案质量、dense_ranges 质量是否退化。
+
+**风险点（照做时注意）**：
+- **L2 动分析质量**（dense_ranges 是整条链路基石），必须真跑对比、不能拍脑袋降。
+- **L3/L4 让 basis 变薄**（少喂卖点 facts），文案覆盖的卖点会变少 —— 这是**用户接受
+  的需求让步**（一组文案覆盖 top-3 卖点即可，不要求全卖点）。
+
+**与 §3.4 的关系**：4 档对比表照旧跑（baseline 补跑即可收口）；四杠杆的降耗效果在
+§3.4 基础上**再对比一轮**（降耗前 vs 降耗后），token 口径统一 input/completion/reasoning/total。
+
+---
+
+## 10. 中间态提醒（2026-12-12 下午，02 标注）
+
+本 prompt 的「相邻卖点组级」是**讨论中的中间态**，尚未定案（见 ADR-016/035/028 的
+「中间态修订」区块）。03 实现时：
+- 把「gap 阈值」「Top3」「15s 精剪（上游）」都做成**可配置参数**，不要写死；
+- 若遇到「gap 聚类结果异常 / 组数远超预期 / Top3 卖点密度算不出」等，**先回报 02**，
+  不要自己拍板改口径。
+
+---
+
+## 11. 追加指令（2026-12-12 下午，02 决策 —— A-2b 瘦契约，纯本地改 analyze.py，不调 LLM）
+
+依据：ADR-034「瘦契约修订」（用户已接受）+ ADR-035「瘦契约修订」（推翻决策 3 verdict 保留）。
+
+### 11.1 目标
+
+A-2b 每次调用输出 7 字段，下游只消费 `dense_ranges` 1 个（subclip / entrypoint 只读它）。
+其余 6 字段（verdict / verdict_reason / speech_good / visual_trigger / sub_segments / style_boundaries）
+既下游不消费、又 RES-014 已证段级无区分度，是白烧 output + reasoning token。
+⇒ **输出契约收敛为 1 字段**，连带砍掉只为 visual_trigger 服务的帧信号输入。
+
+### 11.2 实现要求（纯本地，零 LLM 调用）
+
+改 `src/liveclip/analyze.py`：
+
+1. **输出契约瘦身**：`ANALYZE_PROMPT_TEMPLATE` 删掉 `verdict`/`verdict_reason`/`speech_good`/`visual_trigger`/`sub_segments`/`style_boundaries` 的判定语义与输出模板，只保留 `dense_ranges` —— 输出 JSON 只要求 `{"dense_ranges": [{"start":.., "end":.., "selling_points":[..]}]}`。
+2. **输入瘦身**：`build_prompt` 删「画面物理信号」段落（`signals.to_prompt_lines()` 不再调用）—— 帧信号只服务 visual_trigger，砍掉后对「口播讲卖点」判定无用。
+3. **数据结构收敛**：`SegmentAnalysis` 只留 `segment_id` + `dense_ranges`，删其余 6 字段。
+4. **解析收敛**：`parse_analysis_response` 只解析 `dense_ranges`；`_detect_absolute_times` 的时间收集只来自 dense 的 start/end。
+5. **统计口径改**：`run_analyze` 的「保留/丢弃」统计，原来数 `verdict`，改成数「dense_ranges 非空 = keep」（等价关系，ADR-035 决策 3 已定）。
+6. **report 打印**：删 verdict / speech_good / visual_trigger 相关打印，改打印 dense 数量。
+
+### 11.3 配套（与 §3.1 一起，style_boundaries 彻底移除）
+
+- `subcopy.py` 的「款粗分组」（读 `style_boundaries`）已在 §3.1 改为 gap 聚类，本任务确认它**不再读 `analysis_llm.json` 的 `style_boundaries`** —— 瘦契约后该字段不存在，读到空会让所有子片段归一组。
+- 下游 `subclip.py` / `entrypoint.py` 只读 `dense_ranges`，**不受影响**，无需改。
+
+### 11.4 边界
+
+- **不调 LLM**：本任务是纯本地改代码，不跑真跑。真跑对比（瘦契约 × effort × 模型）等配额恢复后与 RES-019 一起做。
+- `FrameSignals` / `SegmentInput.signals` 字段是否删除：自行判断（只要 prompt 不再喂帧信号即可；保留无害，删则更干净）。
+- **测试**：本任务改 analyze.py 契约，会连带红 tests 里引用旧契约字段的断言。**不要自己改断言**——整理成 proposal 交 04（项目约定：03 只写实现不碰测试）。
+
+### 11.5 验收
+
+1. `ANALYZE_PROMPT_TEMPLATE` 输出只要求 dense_ranges。
+2. `build_prompt` 不含帧信号段落。
+3. ruff / mypy 绿；pytest 若红，红的整理成 proposal 交 04，不自己改。
+4. 分开 commit：文档归文档、代码归代码。
+
+---
+
+## 12. 追加指令（2026-12-12 傍晚，02 决策 —— 款级实现改造清单 + 分批执行）
+
+### 12.0 一句话
+
+代码库里**已经有一版「款级」实现**（`copy.py` 下半段 L1344 起 + `steps/subcopy.py`），
+它就是 `style_boundaries` 证伪后要**推翻**的那版。本任务是**改造已有代码**，不是新增文件。
+**所有不依赖限频（零 LLM 调用）的活先干完，真跑对比等配额恢复再跑。**
+
+### 12.1 款级老实现符号清单（改这些，不要新增文件）
+
+> 行号是 2026-12-12 现状，改动后以符号名 grep 为准。
+
+| 文件:符号 | 现状（款级老实现） | 改成 |
+|---|---|---|
+| `copy.py` `group_subclips_into_styles`（L1634） | 用 `style_boundaries` 把时间轴切款区间，子片段按「中点落哪个区间」归属 | **gap≤30s 聚类**（§3.1）：按子片段起止秒排序，相邻 gap≤30s 归一组，不再读 style_boundaries |
+| `copy.py` `parse_style_boundaries`（L1600） | 读 `analysis_llm.json` 的 `style_boundaries` 字段 | **删除**（瘦契约后字段不存在） |
+| `copy.py` `StyleGroup`（L1412） | 「款组」语义，字段 `style_index/segment_id/group_index/start/end/selling_points/subclip_indices/cross_segment` | 语义改「相邻卖点组」，字段结构**可复用**（selling_points 已是并集、start/end 已是并集区间），只改 docstring 与命名，不新增字段 |
+| `copy.py` `STYLE_PROMPT_TEMPLATE`（L1344） | 「为下面这一款商品写文案」，输出 `style_index/title/description/hashtags/basis` | 「为这一组（多个卖点）写文案」，覆盖 **Top3 卖点**（§12.3），输出字段不变（`style_index` 语义=组序号） |
+| `copy.py` `build_style_inputs`（L1747） | 组内全卖点 facts 全喂 | 只喂 **Top3 卖点** facts（L4）+ **L3 精简**（去 category 前缀、summary 压缩、只留 dense 区间内 fact） |
+| `copy.py` `build_style_prompt`（L1859） | 款级组装 | 组级组装（喂组区间 + Top3 卖点词的并集 + 对应起止） |
+| `steps/subcopy.py` `run`（L76） | 调 `parse_style_boundaries`（L123）+ `group_subclips_into_styles`（L128） | 删 `parse_style_boundaries` 调用，只调 gap 聚类；日志「款粗分组」改「相邻组聚类」 |
+
+### 12.2 常量名纠正
+
+§3.2 / §9 写的 `SUBCOPY_PROMPT_TEMPLATE` / `COPY_PROMPT_TEMPLATE` **实际不存在于 2.0 路径**。
+2.0 款级用的模板常量 = **`STYLE_PROMPT_TEMPLATE`**（`copy.py` L1344）。以代码为准，§9 L1 的
+「从模板移除组索引」指的就是 `STYLE_PROMPT_TEMPLATE` 里的 `{style_index}`（L1380）。
+
+### 12.3 Top3 卖点口径（照此实现，不回来问）
+
+- 组内每个「卖点词」的**权重 = 它在组内各子片段 `selling_points` 里的出现次数（跨子片段累加）**。
+- 按权重降序取前 3；并列按首现时间先后；组内不足 3 个就全取。
+- 组内**无任何卖点词**（dense 全空）⇒ random 兜底：从该组转写文本里抽 3 个高频名词。
+
+### 12.4 改动顺序（防中间态）
+
+1. **先** 改 `copy.py` + `subcopy.py`（gap 聚类，彻底不再读 `style_boundaries`）。
+2. **再** 砍 `analyze.py`（§11 瘦契约，删 `style_boundaries` 输出）。
+
+两步**同步完成**，不留「analyze 已砍但 copy 还在读 style_boundaries」的中间态
+（否则 subcopy 读到空 style_boundaries ⇒ 所有子片段归一组，白跑）。
+
+### 12.5 分批执行（先干完「不依赖限频」）
+
+**【现在干 · 纯本地 · 零 LLM 调用】**
+1. `copy.py` + `subcopy.py` 款→组重构（§12.1）+ Top3（§12.3）
+2. `analyze.py` 瘦契约（§11）
+3. `match.py` 删 `temperature: 0.0` + `max_tokens`→`max_completion_tokens`（§8 第 1/2 件）
+4. usage 落盘 `reasoning_tokens`（§8 第 3 件）
+5. L1 修缓存 + L3 facts 精简 + L4 Top3（§9；L4 与 §12.3 同源，做一次）
+
+**【等配额 · 真跑 · 现在不跑】**
+- RES-019 四档对比表（§3.4）
+- 瘦契约真跑对比 dense_ranges 质量（§11.4）
+- L2 分析质量真跑对比（§9 步骤 2）
+
+### 12.6 测试红线（沿用 §11.4）
+
+改了 `analyze.py` / `copy.py` / `subcopy.py` 契约会连带红 tests 里的旧契约断言。
+**不自己改断言** —— 整理成 proposal 交 04（项目约定：03 只写实现，不碰测试）。
+
+### 12.7 验收
+
+1. §12.5「现在干」5 项全部完成，ruff / mypy 绿。
+2. §12.5「等配额」3 项**列出清单、标注「等配额」、不执行**。
+3. 分开 commit：文档归文档、代码归代码。

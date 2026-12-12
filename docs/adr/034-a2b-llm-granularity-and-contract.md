@@ -67,3 +67,39 @@ A-2a 已交付 `segments/transcript.json`（句级转写 + 词表层校正）。
 - **分段/款边界/卖点密集的具体判定规则与阈值**：03 实现，实测调参（ADR-025 结尾已划出）。
 - **A-3 切入点选择**：消费本契约的 `dense_ranges`，见 ADR-026。
 - **视觉触发命中后「按需看画面」具体调谁**（开拍 chat / LLM 多模态 / 人工）：ADR-025 划出的下游分支，A-2 实测后再定。
+
+---
+
+## 瘦契约修订（2026-12-12，用户已接受）
+
+> ⚠️ 本区块**覆盖上文决策 3 的 7 字段输出契约**。
+
+### 背景
+
+A-2b 每次调用输出 7 字段，下游**只消费 `dense_ranges` 1 个**：
+
+- `subclip.py` / `entrypoint.py` 只读 `dense_ranges`（代码注释明写「不消费 verdict」）。
+- RES-014 已证：`verdict` 段级零区分度（11/11 全 keep）、`speech_good` 段级零区分度（11/11 全 true）、`sub_segments` 是「给人看的语义切分」非「给机器筛的」。
+- `style_boundaries` 已证幻影（ADR-016 中间态修订）；成片单位已改「相邻卖点组」（gap 聚类），不依赖它。
+
+⇒ 6 字段既**不消费**、又**已证无区分度**，白烧 output + reasoning token。
+
+### 决策：输出契约 7 → 1 字段
+
+只保留 `dense_ranges`（含 `selling_points`）。砍掉 `verdict` / `verdict_reason` / `speech_good` / `visual_trigger` / `sub_segments` / `style_boundaries`。
+
+### 连带：帧信号输入一并砍
+
+`visual_trigger` 没了 ⇒ 喂给 LLM 的「画面物理信号」（`signals` 6 行）只服务一个不再输出的字段，而「口播讲卖点」判定与画面信号正交 ⇒ `build_prompt` 删「画面物理信号」段落。
+
+### 推翻
+
+ADR-035 决策 3「verdict 字段保留（analyze.py 不改 prompt、不改契约）」**作废** —— 瘦契约明确改 analyze.py 的 prompt 与契约。「dense 空 ⟺ drop」等价关系不变（续切仍只读 dense_ranges）。
+
+### 损失
+
+`visual_trigger` 的「纯展示型切片」（口播稀疏但画面动）方向**放弃** —— 当前本就不消费（成片单位 = 卖点组，无卖点词不进组）；将来要纯展示切片，单独加轻量判断。
+
+### 验证
+
+瘦契约省多少 output / reasoning token，待 RES-019 对比表补一档「瘦契约 × effort × 模型」真跑确认（等配额恢复）。

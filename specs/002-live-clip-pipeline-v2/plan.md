@@ -74,7 +74,7 @@ CLI 薄壳（`scripts/*.py`）→ 步骤层（`src/liveclip/steps/`）→ 原语
 | **ASR 转写** | 音频→文本，**一次转写复用四处**（口播理解/句边界/文案引原话/hashtag） | 不做理解、不判款、不生成 | spec §9.3 A-2 |
 | **LLM 理解** | 口播信号 + A-1 帧信号合并，判「这段值不值得继续」；分段/款边界/卖点密集 | **款号归属仍走飞书图库匹配（ADR-007），不塞款号进 LLM** | spec §9.3 A-2 / §9.4 |
 | **切入点选择** | dense 区间头几秒选「最适合当开头」的帧与句 | 不做切割、不做分段 | spec §9.3 A-3 |
-| **字幕本地化** | ASR 转写 → 术语纠错 → 本地烧字 | 不生成封面（封面是可选项） | spec §9.3 A-4 |
+| ~~字幕本地化~~ | **划掉** —— 中文字幕开拍全对（RES-004），英文属阶段 3 多账号 | — | 用户 2026-12-12 定 |
 | **术语校验** | 生成后比对 STD-005，**错即拦**（已知错词自动纠错，未知词/合规红线硬停） | **不引入 RAG**（确定性映射，非开放检索） | spec §9.3 A-4 |
 
 ### 3.3.1 A-2a 转写落盘契约（03 定，02 未改动）
@@ -105,16 +105,13 @@ CLI 薄壳（`scripts/*.py`）→ 步骤层（`src/liveclip/steps/`）→ 原语
 > ⚠️ 文件名带 `_llm` 后缀：1.0 的 `merge_chat_analysis.py` 已占用 `segments/analysis.json`
 > （resegment 消费后者），同名会被覆盖 ⇒ A-2b 另起名，两条通道互不干扰。
 
-**调用粒度 = 逐段调 LLM（每个粗切段一次），不整场调**。输入 = 段转写（`text_corrected`）+ A-1 帧信号字段（`signals`，确定性字段 LLM 只消费不重算）。**款号不进 LLM**（走 match，ADR-007）。
+**调用粒度 = 逐段调 LLM（每个粗切段一次），不整场调**。输入 = 段转写（`text_corrected`）+ 卖点词命中线索（粗层）。**款号不进 LLM**（走 match，ADR-007）。
 
 | 字段 | 含义 |
 |---|---|
-| `verdict` / `verdict_reason` | `keep`/`drop` + 一句话理由 |
-| `speech_good` | 讲得好（口播主线） |
-| `visual_trigger` | 展示得好（视觉触发，口播稀疏但画面动时独立兜住） |
-| `sub_segments[]` | 段内续切 `start/end/label` |
-| `style_boundaries[]` | 段内「疑似换款」时间点（**只标不确认**） |
-| `dense_ranges[]` | 卖点密集区间（精层），`start/end/selling_points[]` |
+| `dense_ranges[]` | 卖点密集区间（精层），`start/end/selling_points[]`（**唯一输出**） |
+
+> ⚠️ **瘦契约（2026-12-12 用户已接受）**：原 7 字段（`verdict`/`verdict_reason`/`speech_good`/`visual_trigger`/`sub_segments`/`style_boundaries`/`dense_ranges`）收敛为 1 字段（只留 `dense_ranges`）。6 字段下游不消费 + RES-014 已证段级无区分度，白烧 output + reasoning token。帧信号输入（`signals`）随之从 prompt 删除（只服务 `visual_trigger`）。论证见 [ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md) 瘦契约修订。
 
 > 完整论证（逐段 vs 整场、两维度只作触发不作评分、代价/最可能错的地方）：[ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md)。
 
@@ -237,10 +234,10 @@ data/archive/<id>/                     # 归档
 
 ### 6.3 阶段 2 · 文字侧
 
-- **字幕本地化**：复用 A-2 转写 → 术语纠错 → 本地烧字（默认路径，必做）。
-- **文字校验**：生成后比对 STD-005，**错即拦**。已知错词自动纠错 + 留痕回显；未知词/合规红线硬停。
-- **文案**：LLM 自由生成 + 校验纠错。**不做工程化模板**（模板化留给阶段 4 数据驱动）。
-- **封面**：可选项，不阻塞。
+- **文案**：LLM 自由生成 + 术语校验纠错。**不做工程化模板**（模板化留给阶段 4 数据驱动）。1.0 已有 copy.py（MiniMax），阶段 2 = 切 2.0 数据源（`analysis_llm.json` + `subclips.json`）+ 接 glossary 词表层纠错（当前 gap）。
+- **文字校验**：生成后比对 STD-005，**错即拦**。已知错词自动纠错 + 留痕回显；未知词/合规红线硬停（ADR-027）。
+- **封面**：沿用 1.0 开拍 AI 出图（15 豆/条）+ 本地三行文案。用户 2026-12-12 定：质量更好、稍失真可接受，**不改为本地截帧**。
+- ~~字幕本地化~~：**划掉**。中文字幕开拍全对（RES-004），英文吞空格是阶段 3 多账号的事；视频花字/字幕错字接受（用户 2026-12-12 定）。
 
 > 术语校验两层分流（词表层机械查表 + 规则层 LLM 预判+人确认；STD-005 只转词表层，正词表 = A-2 卖点词表复用）：[ADR-027](../../docs/adr/027-terminology-check-two-layers.md)。
 

@@ -1,0 +1,108 @@
+# proposal → 04：阶段 2 文字侧重构后的补测清单
+
+**来源**：03 会话（2026-12-12），执行 `prompt-03-phase2-copy-verify.md` §12.5「现在干」5 项。
+**性质**：**不是「测试红了要改断言」的救火** —— 本次 pytest **217 全绿**。
+**为什么还要交**：因为这三个模块**根本没有测试覆盖**（见下），契约大改后仍无测试兜底。
+
+---
+
+## 一、现状：pytest 全绿，但覆盖率为零
+
+```
+$ grep -rln "liveclip.copy\|liveclip.analyze\|subcopy" tests/
+（无输出）
+```
+
+`tests/` 下 17 个文件全部是 1.0 链路（download / prescreen / segment / cut / package / upload / report / audit …），
+**没有任何一个测 `copy.py` / `analyze.py` / `steps/subcopy.py`**。
+
+⇒ 本次把 A-2b 输出契约从 7 字段砍到 1 字段、把文案粒度从「款」改成「相邻组」、
+把 `style_boundaries` 整条链路删掉 —— **pytest 依然全绿，因为它压根没碰这些代码**。
+
+⚠️ 这不是「测试没红所以没问题」，是「测试不存在所以看不出问题」。
+§12.6 的红线（「红了不要改断言，整理 proposal 交 04」）在本次**没有触发**，但**缺口更值得补**。
+
+---
+
+## 二、契约变更清单（04 需要按新契约建测试）
+
+### A. `src/liveclip/analyze.py`（瘦契约，prompt §11.2）
+
+| 项 | 旧契约 | 新契约 |
+|---|---|---|
+| 输出字段 | `segment_id` + `verdict` + `verdict_reason` + `speech_good` + `visual_trigger` + `sub_segments` + `style_boundaries` + `dense_ranges`（8 个） | **只 `segment_id` + `dense_ranges`**（2 个） |
+| `SegmentAnalysis` 字段 | 同上 8 个 | **2 个**（另有派生属性 `kept`） |
+| prompt 输入 | 转写句 + **帧信号 6 行** + 粗层线索 | 转写句 + 粗层线索（**帧信号已删**） |
+| 统计口径 | `verdict == "keep"` | **`dense_ranges` 非空 = keep** |
+| 已删类 | `FrameSignals` / `SubSegment` | （已删） |
+
+**建议测试点**：
+1. `parse_analysis_response` 解析只含 `dense_ranges` 的输出 → 字段正确、其余字段被忽略（不报错）。
+2. **时间基准归一化仍有效**：模型给全场绝对秒 → 自动换算成相对段起点秒（`_detect_absolute_times` 的整段一致性判据）。
+   ⚠️ **注意**：判据依赖「该段给了 ≥2 个时间值」（`len(values) >= 2`）—— 现在样本只剩 dense 的时间值，
+   **单 dense 区间（只有 1 个时间值）的段落不再触发绝对秒换算**。这是个值得测的边界。
+3. `dense_ranges` 为空 → `kept` 为 False（统计口径）。
+4. `build_prompt` **不含**「画面物理信号」段落（可直接断言字符串不在）。
+5. `run_analyze` 落盘的 `analysis_llm.json` 里 `segments[]` **只有 2 个键**。
+
+### B. `src/liveclip/copy.py`（组级 + Top3 + L3/L4）
+
+| 项 | 旧 | 新 |
+|---|---|---|
+| 分组 | `group_subclips_into_styles(spans, style_boundaries, segment_starts)` → `(groups, unassigned)` | **`group_subclips_into_adjacent_groups(spans, *, gap_seconds=30.0, segment_starts=None)`** → `groups`（无 unassigned） |
+| 已删符号 | `parse_style_boundaries` / `StyleGroup` | （已删；`StyleGroup` → `AdjacentGroup`） |
+| 卖点 | 组内**全并集** | **Top3**（`select_top_selling_points`） |
+| 素材 | 组区间内全部句子 | **只留 dense 区间内的句子**（L3） |
+| `StyleMaterial` | 6 字段 | 7 字段（新增 `point_refs`） |
+| prompt 组装 | 「【这一款】」+ 卖点并集字符串 | 「【这一组】」+ **Top3 卖点逐条（词 + 起止 + 次数）** |
+
+**建议测试点**（这几条都是**纯函数、零 IO**，极好测）：
+
+1. **gap 聚类**：
+   - gap ≤ 阈值 ⇒ 同组；gap > 阈值 ⇒ 断开（**「宁拆不并」**）。
+   - `gap_seconds` **可配** ⇒ 传 60 得到更少的组。
+   - 跨粗切段的子片段 ⇒ `cross_segment=True`、`segment_id` 取**时间主体段**（按中点判）。
+   - `segment_starts=None` ⇒ 全部按 `segment_id` 归属（不抛异常）。
+2. **Top3 口径**（§12.3 逐条对应）：
+   - 权重 = 该词在组内**各子片段 `selling_points`** 里的**出现次数（跨子片段累加）** ⇒ 同词出现 2 次排前面。
+   - **并列按首现时间先后** ⇒ 同权重时先讲的排前面。
+   - 不足 3 个 ⇒ 全取（返回 1 个或 2 个）。
+   - **组内无任何卖点词 ⇒ 从转写文本抽 3 个高频词兜底**（且不返回空元组）。
+   - **禁传词不进 Top3**：`源头工厂` / `供应链` / `薄利多销` / `爆款` / `姆米` 等被剔除（`select_top_selling_points` 内已加过滤）。
+3. **L3 精简**：dense 区间外的句子**不进** `material.sentences`。
+4. **L1 静态模板**（**最重要的一条**）：
+   - `STYLE_PROMPT_TEMPLATE.format(...)` 的结果**跨组完全一致** ⇒ 组序号**不在模板里**。
+   - ⚠️ **反例断言**：`build_style_prompt(组1)` 与 `build_style_prompt(组2)` 的**前 N 字符相同**（N = 模板长度）
+     ⇒ 这就是 MiniMax prompt caching 命中前缀的**前提**。改坏了模板就白烧 input token。
+5. **`parse_style_response` 回填**：模型输出 `style_index: 0`（模板要求固定填 0）⇒ 解析结果 `style_index` = **真实组序号**。
+   ⚠️ 这条极易回归 —— 旧代码是 `int(entry.get("style_index", style_index))`（直接读模型的 0）。
+6. **basis 校验**（`check_style_copy`）：basis 落在**组区间**内 + 能在 `material.sentences` 找到对应句。
+
+### C. `src/liveclip/steps/subcopy.py`
+
+- **不再读 `analysis_llm.json`** ⇒ 该文件不存在时**不应**报错（之前会 `HardFailure`）。
+  ⚠️ 这条是「删依赖」的回归点，最容易漏。
+- 日志文案「款粗分组」→「相邻组聚类」。
+
+### D. `src/liveclip/match.py`
+
+- `reasoning_tokens` **双路径取非零**（嵌套 `completion_tokens_details.reasoning_tokens` + 顶层 `usage.reasoning_tokens`）：
+  嵌套非零 ⇒ 取嵌套；顶层非零 ⇒ 取顶层；都 0 ⇒ 0。
+- 请求体**不含** `temperature`、含 `max_completion_tokens`。
+  ⚠️ **注意**：这两个已有测试，但旧断言可能写的是 `max_tokens` / `temperature=0.0` —— 若红了，**按新契约改断言**（这次是契约合法变更，不是掩盖回归）。
+
+---
+
+## 三、建议的落地方式
+
+- 新建 `tests/test_copy.py` / `tests/test_analyze.py`（或合一个 `tests/test_phase2_text.py`）。
+- 全部用**纯函数 + 固定 dict 输入**，不依赖 `/tmp` 真跑数据、不调 LLM。
+- 真跑数据（`/tmp/a2b_test/sessions/real001/segments/`）**不要进测试**（不可复现、路径会变）⇒ 把 41 子片段的**关键样本**（如「组 3 卖点全是供应链类 ⇒ 应为空组」「同词跨子片段出现 2 次 ⇒ 权重 2」）**摘成内联 fixture**。
+
+---
+
+## 四、边界
+
+- 03 **不写、不改** `tests/` 下任何文件（项目约定：03 只写实现，测试归 04）。
+- 本 proposal 只是**建议清单**，**不构成阻塞** —— 03 的门禁（ruff / mypy / pytest）已绿。
+- 补测完成后再回头跑一次 §12.5「等配额」的真跑验证（见 `docs/README.md` **T36**）。
