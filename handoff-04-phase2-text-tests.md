@@ -68,7 +68,15 @@ $ grep -rln "liveclip.copy\|liveclip.analyze\|subcopy" tests/
    - **并列按首现时间先后** ⇒ 同权重时先讲的排前面。
    - 不足 3 个 ⇒ 全取（返回 1 个或 2 个）。
    - **组内无任何卖点词 ⇒ 从转写文本抽 3 个高频词兜底**（且不返回空元组）。
-   - **禁传词不进 Top3**：`源头工厂` / `供应链` / `薄利多销` / `爆款` / `姆米` 等被剔除（`select_top_selling_points` 内已加过滤）。
+   - ⚠️ **禁传词不进 Top3（口径已变，2026-12-12 §13 修订）**：
+     **只有「隐私 / 合规红线」词**被剔除（`源头工厂` / `工厂` / `厂家` / `供应商` / `货号` / `代发` /
+     `价格` / `成本` / `销量` …，见 `_FACT_FORBIDDEN_PATTERNS`）；
+     **营销调性词现在要进 Top3** —— `供应链` / `供货` / `薄利多销` / `爆款` / `卖爆` / `全部包掉` /
+     `姆米` / `克重` / `透气率` / `抗菌率` **不再被词层剔除**（视频里能讲 ⇒ 素材保留，
+     只在 **title 层**校验，见 §四 D）。
+     ⇒ 断言要改成「**红线词被剔除、营销词保留**」两条，别照旧口径写。
+     `_METRIC_FORBIDDEN_PATTERNS` **整表已删**（连同它在 `select_top_selling_points` 里的使用点）——
+     测「姆米不进 Top3」的断言会红。
 3. **L3 精简**：dense 区间外的句子**不进** `material.sentences`。
 4. **L1 静态模板**（**最重要的一条**）：
    - `STYLE_PROMPT_TEMPLATE.format(...)` 的结果**跨组完全一致** ⇒ 组序号**不在模板里**。
@@ -91,13 +99,56 @@ $ grep -rln "liveclip.copy\|liveclip.analyze\|subcopy" tests/
 - 请求体**不含** `temperature`、含 `max_completion_tokens`。
   ⚠️ **注意**：这两个已有测试，但旧断言可能写的是 `max_tokens` / `temperature=0.0` —— 若红了，**按新契约改断言**（这次是契约合法变更，不是掩盖回归）。
 
+### E. 封面禁词（2026-12-12 §13 新增，ADR-016 决策 8）
+
+**口径**：这 10 个词 **视频里能讲、封面标题不能写** ——
+`供应链` `供货` `薄利多销` `爆款` `卖爆` `全部包掉` `姆米` `克重` `透气率` `抗菌率`。
+权威词表 = **STD-005 §4.5**（机器可读），`glossary.py` 提供加载入口。
+
+**新符号**（`src/liveclip/glossary.py`）：
+
+| 符号 | 说明 |
+|---|---|
+| `load_cover_forbidden(doc_path=None)` | 解析 STD-005 **§4.5** 小节的表格，返回禁词元组 |
+| `_parse_cover_forbidden(path)` | 只认 §4.5 小节内的表格行（**不取正文**——§4.5 说明文字里也有反引号词） |
+
+**新符号**（`src/liveclip/copy.py`）：
+
+| 符号 | 说明 |
+|---|---|
+| `scan_cover_forbidden(title, forbidden=())` | **只查 title** ⇒ 命中项形如 `"封面禁词:爆款"` |
+| `merge_cover_flags(title, forbidden, existing=())` | 合并进已有 `risk_flags`（去重保序） |
+| `apply_cover_forbidden(item, forbidden=())` | 给 `StyleCopy` 补标注，返回**新**对象 |
+| `default_cover_forbidden()` | 默认词表（`lru_cache`，1.0 链路用） |
+
+**新符号**（`src/liveclip/steps/subcopy.py`）：
+
+- 生成路径：title 机械校验 → 命中写 `risk_flags` + 单独一条 `cover_risk_flags` 告警。
+- **续跑路径**：读回的旧文案**统一重扫一遍 title**（旧盘 `risk_flags` 缺这一层）。
+- **dry-run 路径**：不调 LLM、没有 title ⇒ **改为预览「哪些组的卖点含封面禁词」**。
+
+**建议测试点**：
+1. `load_cover_forbidden()` 从仓库内 STD-005 读到 **10 个词**；文档缺失 ⇒ 回退内置镜像表。
+2. ⚠️ **关键回归点**：`load_cover_forbidden` 的词**绝不能**进 `correct_text` ——
+   「爆款」不是 ASR 错词，纠错层**不许**把它换掉（测 `correct_text("爆款香云纱")` 原样返回）。
+3. `scan_cover_forbidden("爆款香云纱", cf)` ⇒ `("封面禁词:爆款",)`。
+4. ⚠️ **只查 title**：`description` 里有「供应链」⇒ **不产生**封面禁词命中。
+5. `apply_cover_forbidden` **不改 title**（只追加 `risk_flags`），且**不硬拦**（不抛异常、不返回失败）。
+6. **与 `scan_risk` 叠加**：已有 `risk_flags=("功效宣称:cooling",)` ⇒ 合并后两条都在。
+7. **红线 vs 营销词分层**（最易回归）：`_FACT_FORBIDDEN_PATTERNS` 含 `工厂`/`供应商`/`价格`，
+   **不含** `供应链`/`爆款`/`姆米` ⇒ 素材层保留营销词、只拦红线词。
+8. **Top3 保留营销词**：卖点 `["自己的供应链", "深根丝绸"]` ⇒ **两个都进 Top3**（不被剔除）。
+
 ---
 
 ## 三、建议的落地方式
 
-- 新建 `tests/test_copy.py` / `tests/test_analyze.py`（或合一个 `tests/test_phase2_text.py`）。
+- 新建 `tests/test_copy.py` / `tests/test_analyze.py`（或合一个 `tests/test_phase2_text.py`），
+  另建 `tests/test_glossary.py`（封面禁词解析 + 纠错层隔离）。
 - 全部用**纯函数 + 固定 dict 输入**，不依赖 `/tmp` 真跑数据、不调 LLM。
-- 真跑数据（`/tmp/a2b_test/sessions/real001/segments/`）**不要进测试**（不可复现、路径会变）⇒ 把 41 子片段的**关键样本**（如「组 3 卖点全是供应链类 ⇒ 应为空组」「同词跨子片段出现 2 次 ⇒ 权重 2」）**摘成内联 fixture**。
+- 真跑数据（`/tmp/a2b_test/sessions/real001/segments/`）**不要进测试**（不可复现、路径会变）⇒ 把 41 子片段的**关键样本**（如「组 3 卖点含 `自己的供应链` ⇒ **不再为空组**、Top3 保留该词」「同词跨子片段出现 2 次 ⇒ 权重 2」）**摘成内联 fixture**。
+  ⚠️ **旧 fixture 的口径已变**：03 首版把营销词当素材禁传词 ⇒ 「组 3 ⇒ 空组」这个 fixture **作废**，
+  新口径下组 3 **有素材**（16 组全部非空）。
 
 ---
 
