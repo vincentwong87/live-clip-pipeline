@@ -35,7 +35,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +44,7 @@ from liveclip.core.errors import HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
-from liveclip.match import Confirmed, NeedsConfirm
+from liveclip.match import Confirmed
 
 __all__ = ["run"]
 
@@ -215,9 +215,7 @@ def _run_manual(
         status="warn" if pending else "ok",
         exit_code=0,
         artifacts=(out_path,),
-        message=(
-            f"人工标注档完成：已标注 {confirmed}，待人工标注 {pending}（零 LLM 调用）"
-        ),
+        message=f"人工标注档完成：已标注 {confirmed}，待人工标注 {pending}（零 LLM 调用）",
     )
 
 
@@ -366,7 +364,6 @@ def _run_llm(
                 codes=codes,
                 cfg=cfg,
                 tmp_root=tmp_root,
-                label=label,
                 frame_interval=cfg.frame_interval,
             )
 
@@ -398,8 +395,7 @@ def _run_llm(
             else:
                 needs_confirm += 1
                 cands = [
-                    {"sku": sku, "score": score}
-                    for sku, score in result.assignment.candidates
+                    {"sku": sku, "score": score} for sku, score in result.assignment.candidates
                 ]
                 report.warning(
                     "match",
@@ -408,7 +404,7 @@ def _run_llm(
                     group_id=group_id,
                     candidates=cands,
                 )
-        except Exception as exc:  # noqa: BLE001 —— 匹配失败不阻断主流程
+        except Exception as exc:  # 匹配失败不阻断主流程
             failed += 1
             report.warning("match", label, f"匹配失败（款号保持为空，不阻断）: {exc}")
             continue
@@ -554,13 +550,11 @@ def _match_one(
     codes: dict[str, str],
     cfg: MatchConfig,
     tmp_root: Path,
-    label: str,
     frame_interval: float,
 ) -> Any:
     """调一次 LLM 拿三合一结果（款号 + 封面帧 + 画面语义）。
 
     :param frame_interval: 本次抽帧间隔 —— 必须与抽帧时一致，否则帧号 → 秒换算错。
-        加密重跑（0.5s）时**必须**传 0.5，否则 ``cover_sec`` 会按 1s 算。
     """
     from liveclip.match import match_frames
 
@@ -592,9 +586,7 @@ def _to_record(group: dict[str, Any], result: Any, *, retried: bool = False) -> 
     else:
         assignment_out = {
             "status": "needs_confirm",
-            "candidates": [
-                {"sku": sku, "score": score} for sku, score in assignment.candidates
-            ],
+            "candidates": [{"sku": sku, "score": score} for sku, score in assignment.candidates],
         }
 
     return {
@@ -681,7 +673,7 @@ def _write_result(
             totals[key] += int(usage.get(key, 0) or 0)
 
     payload = {
-        "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "generated_at": datetime.now(UTC).astimezone().isoformat(timespec="seconds"),
         "session": session_id,
         "model": cfg.model,
         "params": {
