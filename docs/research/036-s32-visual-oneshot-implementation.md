@@ -252,3 +252,4 @@
 - `build_candidate_pages`：**默认每页格数 = 16、格边 = 460**（防回退到 48/230）；
   编号跨页连续。
 - 集成（05）：`match` 步骤端到端 —— 打分产物 → Top N → 结果落 `match/match_result.json`。
+- ⚠️ **`match` 步骤落 token usage**：`match_result.json` 目前只落 `params` 配置、**不落 usage** ⇒ 成本对账靠估（重蹈 RES-021「旧分析侧无 usage 落盘」覆辙）。补：每次 LLM 调用把 input/output/reasoning token + 耗时写进记录。
