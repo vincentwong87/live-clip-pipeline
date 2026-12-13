@@ -20,10 +20,13 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 __all__ = [
+    "STRONG_SELLING_POINTS",
+    "WEAK_SELLING_POINTS",
     "Glossary",
     "GlossaryHit",
     "annotate",
@@ -31,6 +34,9 @@ __all__ = [
     "default_glossary",
     "load_cover_forbidden",
     "load_glossary",
+    "load_strong_selling_points",
+    "load_weak_selling_points",
+    "match_selling_points",
     "normalize_text",
 ]
 
@@ -118,7 +124,6 @@ class Glossary:
     """
 
     terms: dict[str, tuple[str, ...]]
-
     def canonical_words(self) -> tuple[str, ...]:
         """全部正词。"""
         return tuple(sorted(self.terms))
@@ -402,3 +407,236 @@ def annotate(text: str, glossary: Glossary | None = None) -> list[GlossaryHit]:
                 start = pos + len(variant)
     hits.sort(key=lambda h: h.pos)
     return hits
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 强 / 弱卖点词库（ADR-036 决策 5，选片八维的维度 7 数据源）
+# ═══════════════════════════════════════════════════════════════════
+
+#: **强卖点词**（ADR-036 决策 5 初值）—— 可声明、具体、有信息量。
+#:
+#: **五类结构**：材质 / 工艺 / 部位·版型 / 功能·设计 / 细节。
+#:
+#: ⚠️ **本表是初值，阈值/词库都是初值不自己改**（prompt §27.3 第 5 条）——
+#: 词库内容由用户 review 后迭代（ADR-036 决策 5「⚠️ 待用户 review」）。
+#:
+#: ⚠️ **匹配用【子串命中】不是精确等于**（ADR-036 决策 5）—— 卖点词是
+#: A-2b 的**转述**（如「精心挑选那种玉石扣」要能命中「玉石扣」），
+#: 与 RES-023「卖点词是转述不是摘抄」同一个坑，严格不命中会退化成「随便取」。
+#:
+#: ⚠️ **单字词要谨慎**：「领」「扣」这类单字在中文里歧义大
+#: （「带领」「扣子」都会命中）—— 本表**只收「领」「扣」两个单字**，
+#: 因为它们在卖点语境下几乎只指版型部位；其余部位词都用双字以上。
+STRONG_SELLING_POINTS: tuple[str, ...] = (
+    # ── 材质 ────────────────────────────────────────────────────────
+    "宋锦",
+    "香云纱",
+    "真丝",
+    "丝绸",
+    "欧根纱",
+    "丝绵",
+    "棉麻",
+    "羊绒",
+    "雪纺",
+    "蕾丝",
+    "锦缎",
+    "桑蚕丝",
+    "化纤",
+    "花罗",
+    "绞罗",
+    "马面裙",
+    "面料",
+    "料子",
+    # ── 工艺 ────────────────────────────────────────────────────────
+    "法绣",
+    "盘扣",
+    "刺绣",
+    "手绣",
+    "苏绣",
+    "扎染",
+    "提花",
+    "镂空",
+    "钉珠",
+    "珠片",
+    "烫金",
+    "印花",
+    "织造",
+    "印染",
+    "绣",
+    "包边",
+    "压线",
+    "走线",
+    "针脚",
+    "罗甸",
+    "螺甸",
+    "织法",
+    "包边条",
+    "拼接",
+    # ── 部位 / 版型 ─────────────────────────────────────────────────
+    "领",
+    "袖",
+    "下摆",
+    "收腰",
+    "廓形",
+    "开衩",
+    "荷叶边",
+    "腰线",
+    "裙摆",
+    "衣襟",
+    "版型",
+    "落肩",
+    "一体式",
+    "阔腿",
+    "鱼尾",
+    "包臀",
+    "A字裙",
+    "衬裙",
+    "包臀裙",
+    "V字领",
+    "省",
+    # ── 功能 / 设计 ─────────────────────────────────────────────────
+    "透气",
+    "防晒",
+    "抗菌",
+    "垂坠",
+    "显瘦",
+    "遮肉",
+    "显高",
+    "保暖",
+    "亲肤",
+    "防皱",
+    "透气性",
+    "不透肉",
+    "不勾丝",
+    "耐用",
+    "垂感",
+    "轻肤",
+    "养肤",
+    # ── 细节 ────────────────────────────────────────────────────────
+    "玉石扣",
+    "扣",
+    "拉链",
+    "口袋",
+    "腰带",
+    "内衬",
+    "里衬",
+    "缝线",
+    "锁边",
+    "牛角扣",
+    "牙条",
+)
+
+#: **弱卖点词**（ADR-036 决策 5 初值）—— 泛形容词，**信息量为零**。
+#:
+#: ⚠️ **不是黑名单，是反例参照** —— 用于观察「强词占比低」的组
+#: 是不是真的只讲了泛形容词（那是内容问题，不是打分问题）。
+WEAK_SELLING_POINTS: tuple[str, ...] = (
+    "好看",
+    "漂亮",
+    "优雅",
+    "舒服",
+    "特别",
+    "精致",
+    "大气",
+    "气质",
+    "百搭",
+    "时尚",
+    "高级",
+    "温柔",
+    "大方",
+    "洋气",
+    "质感",
+    "有腔调",
+    "独特",
+    "很有魅力",
+    "低调",
+    "亮眼",
+    "有品质感",
+    "更高级",
+    "显贵",
+    "韵味",
+)
+
+
+def load_strong_selling_points() -> tuple[str, ...]:
+    """加载**强卖点词表**（ADR-036 决策 5）。
+
+    :return: 强词元组（词表顺序，去重）
+
+    ⚠️ **本表没有外部文档来源** —— 与 :func:`load_cover_forbidden` 不同，
+    这里是**代码内权威**（ADR-036 决策 5 直接给了初值清单）。
+    """
+    seen: set[str] = set()
+    words: list[str] = []
+    for word in STRONG_SELLING_POINTS:
+        token = word.strip()
+        if token and token not in seen:
+            seen.add(token)
+            words.append(token)
+    return tuple(words)
+
+
+def load_weak_selling_points() -> tuple[str, ...]:
+    """加载**弱卖点词表**（ADR-036 决策 5）—— 泛形容词，反例参照。
+
+    :return: 弱词元组（词表顺序，去重）
+    """
+    seen: set[str] = set()
+    words: list[str] = []
+    for word in WEAK_SELLING_POINTS:
+        token = word.strip()
+        if token and token not in seen:
+            seen.add(token)
+            words.append(token)
+    return tuple(words)
+
+
+def match_selling_points(
+    words: Sequence[str],
+    *,
+    strong: Sequence[str] | None = None,
+    weak: Sequence[str] | None = None,
+) -> dict[str, object]:
+    """按**子串命中**判定一组卖点词里哪些是强词、哪些是弱词。
+
+    ⚠️ **子串命中，不是精确等于**（ADR-036 决策 5）：卖点词是 A-2b 的
+    **转述**（「精心挑选那种玉石扣」要命中「玉石扣」）。
+
+    ⚠️ **强词优先**：一个词同时命中强表与弱表时算**强**（如「特别高级」
+    命中「高级」这个弱词，但它本身不构成强卖点 ⇒ 实际按纯弱词处理；
+    而「完美的盘扣」命中强词「盘扣」⇒ 算强）。
+
+    :param words: 卖点词序列（去重前也可以）
+    :param strong: 强词表，``None`` 用内置表
+    :param weak: 弱词表，``None`` 用内置表
+    :return: ``{"strong_hits": [...], "weak_hits": [...], "unmatched": [...],
+    "strong_ratio": float}``
+    """
+    strong_table = tuple(strong) if strong is not None else load_strong_selling_points()
+    weak_table = tuple(weak) if weak is not None else load_weak_selling_points()
+
+    strong_hits: list[str] = []
+    weak_hits: list[str] = []
+    unmatched: list[str] = []
+    seen: set[str] = set()
+
+    for raw in words:
+        word = raw.strip()
+        if not word or word in seen:
+            continue
+        seen.add(word)
+        if any(token in word for token in strong_table):
+            strong_hits.append(word)
+        elif any(token in word for token in weak_table):
+            weak_hits.append(word)
+        else:
+            unmatched.append(word)
+
+    total = len(strong_hits) + len(weak_hits) + len(unmatched)
+    ratio = len(strong_hits) / total if total else 0.0
+    return {
+        "strong_hits": strong_hits,
+        "weak_hits": weak_hits,
+        "unmatched": unmatched,
+        "strong_ratio": ratio,
+    }
