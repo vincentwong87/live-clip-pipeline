@@ -17,9 +17,15 @@
 连测四次全失败（误匹配 708-S8873 / 101-ZLC26818）；换成「清晰黑图」或「LLM 自选帧」
 立刻命中 ``101-25B31``。**根因是帧选择，不是颜色、不是图库、不是 LLM 能力。**
 
-**无匹配分两路**（ADR-038「最可能错的地方」第 2 条）：「无匹配」可能是「库内漏匹配」
-也可能是「真库外」⇒ 无匹配触发一次**加密抽帧重跑**；仍无匹配才归「库外」，
-款号字段标「待确认」交人工。
+**款号两档 mode**（ADR-038 决策 6）：
+
+- ``manual``（**默认**）：款号由人送开拍前标注（``match/manual_sku.json``），
+  **零 LLM**、零抽帧、零拼图 —— 日常开发档，不烧 MiniMax 额度
+- ``llm``：LLM 三合一识别（决策 1~5 全保留），失败**直接交人工**（不再自动加密重跑）
+- ⚠️ **``off`` 档已取消** —— 款号在当前流程必填（同款去重 / 选片新鲜度调权 /
+  发布回填账本三处都依赖），「款号为空」是非法状态；「不烧 LLM」请用 ``manual``
+
+**llm 档的细节**（ADR-038 决策 1~5）：见 :func:`_run_llm`。
 
 ⚠️ **漏匹配（款号空）安全，误匹配（写错款号）危险，宁可偏保守。**
 
@@ -48,6 +54,12 @@ SCORING_REL = "scoring/quality_score.json"
 #: 匹配结果落盘（选片目录内，**与选片产物同源**）
 MATCH_REL = "match/match_result.json"
 
+#: **manual 档**的人工款号标注文件（选片目录内，与匹配结果同源）
+MANUAL_SKU_REL = "match/manual_sku.json"
+
+#: 合法 mode 取值（``off`` 已取消 —— ADR-038 决策 6）
+VALID_MODES = ("manual", "llm", "embedding")
+
 
 def run(
     ws: Workspace,
@@ -58,24 +70,32 @@ def run(
 ) -> StepOutcome:
     """给选片后的 Top N 组补款号归属 + 封面帧 + 画面语义。
 
+    **两档 mode**（ADR-038 决策 6）：
+
+    - ``manual``（默认）：款号由人送开拍前标注（``match/manual_sku.json``），
+      **零 LLM**、零抽帧、零拼图 —— 日常开发档，不烧 MiniMax 额度
+    - ``llm``：LLM 三合一识别（款号 + 封面帧 + 画面语义），决策 1~5 全保留
+
+    ⚠️ **``off`` 档已取消**（款号必填）；非法 mode **报错停**，不静默短路。
+
     :param ws: 落盘根
     :param cfg: 本步骤配置
     :param report: 报告写入器
     :param only_styles: **只跑这几组**（``None`` = 按打分取 Top N）。
         组号口径 = ``quality_score.json`` 的 ``group_id``
     """
-    if cfg.mode == "off":
-        report.warning("match", "off", "匹配已关闭（match.mode=off），款号保持为空")
-        return StepOutcome(
-            status="ok",
-            exit_code=0,
-            message="匹配已关闭，款号保持为空（零开销、零副作用）",
+    if cfg.mode not in VALID_MODES:
+        raise HardFailure(
+            f"match.mode={cfg.mode!r} 非法。合法取值：{VALID_MODES} —— "
+            "⚠️ `off` 档已于 2026-12-14 取消（ADR-038 决策 6）：款号在当前流程必填"
+            "（同款去重 / 选片新鲜度调权 / 发布回填账本三处都依赖），"
+            "「款号为空」是非法状态；「不烧 LLM」请用 `manual` 档"
         )
 
     if cfg.mode == "embedding":
         raise HardFailure(
             "match.mode=embedding 尚未实现（ADR-005 降为兜底，P-8 明确 Step 1 不装 "
-            "embedding 依赖）。当前只支持 off / llm"
+            "embedding 依赖）。当前只支持 manual / llm"
         )
 
     recut_dir = ws.recut
@@ -95,6 +115,191 @@ def run(
             message="没有可匹配的组（款号保持为空）",
         )
 
+    if cfg.mode == "manual":
+        return _run_manual(
+            ws,
+            cfg,
+            report,
+            groups=groups,
+            recut_dir=recut_dir,
+        )
+
+    return _run_llm(
+        ws,
+        cfg,
+        report,
+        groups=groups,
+        recut_dir=recut_dir,
+    )
+
+
+def _run_manual(
+    ws: Workspace,
+    cfg: MatchConfig,
+    report: ReportWriter,
+    *,
+    groups: list[dict[str, Any]],
+    recut_dir: Path,
+) -> StepOutcome:
+    """**manual 档**：款号由人送开拍前标注 —— **零 LLM**（ADR-038 决策 6）。
+
+    **不抽帧、不建候选图库、不拼图** ⇒ 零 token、零 M4 调用。
+
+    标注文件 ``match/manual_sku.json``：``{"group42": "101-25B31", ...}``（组号 → 款号）。
+    文件不存在 ⇒ 全部落 ``manual_pending``（**不报错、不阻塞**）。
+
+    ⚠️ **款号是禁传字段** —— 只本地读写，绝不出现在任何发给模型的文本里。
+    """
+    manual_path = recut_dir / MANUAL_SKU_REL
+    manual = _load_manual_sku(manual_path)
+    if not manual:
+        report.warning(
+            "match",
+            "manual",
+            f"未找到人工标注文件 {manual_path}，全部组落「待人工标注」（不阻塞）",
+        )
+
+    # 款号是否在图库里（**只告警，不改归属**）—— 人工可能写错款号，
+    # 而「误匹配不可逆」是 ADR-038 的核心顾虑。零成本（读本地索引，不调 LLM）。
+    known_skus = {unit.sku for unit in _candidates(ws)}
+
+    results: list[dict[str, Any]] = []
+    confirmed = 0
+    pending = 0
+
+    for group in groups:
+        group_id = int(group["group_id"])
+        label = f"group{group_id:02d}"
+        sku = manual.get(group_id, "")
+        record = _to_manual_record(group, sku)
+        results.append(record)
+        if sku:
+            confirmed += 1
+            if known_skus and sku not in known_skus:
+                report.warning(
+                    "match",
+                    label,
+                    f"人工标注的款号 {sku} 不在款图库里（可能写错），请复核",
+                    group_id=group_id,
+                    sku=sku,
+                )
+            report.success(
+                "match",
+                label,
+                f"人工标注款号 {sku}",
+                group_id=group_id,
+                sku=sku,
+            )
+        else:
+            pending += 1
+            report.warning(
+                "match",
+                label,
+                "待人工标注款号（款号空，不阻塞）",
+                group_id=group_id,
+            )
+
+    dedup = _dedup_by_sku(results)
+
+    out_path = _write_result(
+        recut_dir,
+        results,
+        dedup=dedup,
+        cfg=cfg,
+        session_id=ws.session_id,
+    )
+
+    _cleanup(ws.cache / "match_tmp")
+
+    return StepOutcome(
+        status="warn" if pending else "ok",
+        exit_code=0,
+        artifacts=(out_path,),
+        message=(
+            f"人工标注档完成：已标注 {confirmed}，待人工标注 {pending}（零 LLM 调用）"
+        ),
+    )
+
+
+def _load_manual_sku(path: Path) -> dict[int, str]:
+    """读人工标注的款号表 ⇒ ``{组号: 款号}``。
+
+    文件不存在 / 格式不对 ⇒ 返回空表（**不报错**，全组落 ``manual_pending``）。
+
+    键可以是 ``42``（数字）或 ``"group42"``（字符串）—— 两种都认。
+    """
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+
+    out: dict[int, str] = {}
+    for key, value in payload.items():
+        if not isinstance(value, str):
+            continue
+        sku = value.strip()
+        if not sku:
+            continue
+        raw = str(key).strip()
+        if raw.lower().startswith("group"):
+            raw = raw[5:]
+        try:
+            group_id = int(raw)
+        except ValueError:
+            continue
+        out[group_id] = sku
+    return out
+
+
+def _to_manual_record(group: dict[str, Any], sku: str) -> dict[str, Any]:
+    """manual 档的一条记录（与 llm 档**同结构**，下游代码不用分叉）。
+
+    标注到款号 ⇒ ``status="confirmed"``；没标 ⇒ ``status="manual_pending"``。
+    ⚠️ ``manual_pending`` **不参与同款去重**（款号还没定，去重会把不同款误并）——
+    ``_dedup_by_sku`` 只认 ``confirmed``，逻辑天然复用。
+    """
+    if sku:
+        assignment: dict[str, Any] = {"status": "confirmed", "sku": sku}
+        confidence = "人工标注"
+        reason = "人工标注款号（manual 档，零 LLM）"
+    else:
+        assignment = {"status": "manual_pending", "sku": ""}
+        confidence = ""
+        reason = "人工尚未标注款号，待补（不阻塞）"
+
+    return {
+        "group_id": int(group["group_id"]),
+        "final_score": group.get("final_score"),
+        "assignment": assignment,
+        "confidence": confidence,
+        "reason": reason,
+        "video_description": "",
+        "selected_frames": [],
+        # ⚠️ cover_frame=None ⇒ 下游 cover.py:pick_frame 自动走物理量兜底
+        # （清晰度 + 稳定性），**无需改 cover.py**
+        "cover_frame": None,
+        "cover_sec": None,
+        "cover_desc": "",
+        "no_match": False,
+        "retried": False,
+        # manual 档零 LLM ⇒ usage 为空
+        "usage": None,
+    }
+
+
+def _run_llm(
+    ws: Workspace,
+    cfg: MatchConfig,
+    report: ReportWriter,
+    *,
+    groups: list[dict[str, Any]],
+    recut_dir: Path,
+) -> StepOutcome:
+    """**llm 档**：三合一视觉匹配（ADR-038 决策 1~5，原样保留）。"""
     candidates = _candidates(ws)
     if not candidates:
         report.warning(
@@ -165,26 +370,10 @@ def run(
                 frame_interval=cfg.frame_interval,
             )
 
-            # ── 无匹配 → 加密抽帧重跑（区分「库内漏匹配」与「真库外」）────
-            retried = False
-            if result.no_match and cfg.retry_on_no_match:
-                retried = True
-                dense_frames = _extract_frames(
-                    ws, video, group_id, interval=cfg.retry_frame_interval
-                )
-                if dense_frames:
-                    result = _match_one(
-                        dense_frames,
-                        candidates,
-                        candidate_pages=candidate_pages,
-                        codes=codes,
-                        cfg=cfg,
-                        tmp_root=tmp_root,
-                        label=label,
-                        frame_interval=cfg.retry_frame_interval,
-                    )
-
-            record = _to_record(group, result, retried=retried)
+            # ⚠️ **无匹配不再自动加密重跑**（ADR-038 决策 6）——
+            # 失败直接交人工：重跑还是 LLM 猜、猜错还是错，且多烧一次 M4。
+            # 「库内漏匹配 vs 真库外」的区分交人一眼判断。
+            record = _to_record(group, result, retried=False)
             results.append(record)
 
             if result.no_match:
@@ -192,7 +381,7 @@ def run(
                 report.warning(
                     "match",
                     label,
-                    "库外（重跑后仍无匹配）—— 款号标「待确认」交人工",
+                    "库外（无匹配）—— 款号标「待确认」交人工",
                     group_id=group_id,
                     reason=result.reason[:200],
                 )
@@ -388,8 +577,12 @@ def _match_one(
     )
 
 
-def _to_record(group: dict[str, Any], result: Any, *, retried: bool) -> dict[str, Any]:
-    """把匹配结果落成一条 JSON 记录。"""
+def _to_record(group: dict[str, Any], result: Any, *, retried: bool = False) -> dict[str, Any]:
+    """把匹配结果落成一条 JSON 记录。
+
+    ⚠️ ``retried`` 恒为 ``False`` —— 加密重跑已随 ADR-038 决策 6 取消；
+    字段保留仅为兼容既有结果文件的结构。
+    """
     assignment = result.assignment
     if isinstance(assignment, Confirmed):
         assignment_out: dict[str, Any] = {"status": "confirmed", "sku": assignment.sku}
@@ -417,6 +610,9 @@ def _to_record(group: dict[str, Any], result: Any, *, retried: bool) -> dict[str
         "cover_desc": result.cover_desc,
         "no_match": result.no_match,
         "retried": retried,
+        # ⚠️ **token 用量必须落盘**（ADR-016 2.0 修订决策 3）——
+        # 上一轮只落 params 不落 usage ⇒ 成本对账只能靠估（重蹈 RES-021 覆辙）
+        "usage": result.usage.to_dict() if result.usage is not None else None,
     }
 
 
@@ -475,11 +671,21 @@ def _write_result(
     session_id: str,
 ) -> Path:
     """落匹配结果（选片目录内 ``match/match_result.json``）。"""
+    # 汇总 token 用量（成本对账用）—— manual 档恒为 0
+    totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    for row in results:
+        usage = row.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        for key in totals:
+            totals[key] += int(usage.get(key, 0) or 0)
+
     payload = {
         "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         "session": session_id,
         "model": cfg.model,
         "params": {
+            "mode": cfg.mode,
             "top_n": cfg.top_n,
             "frame_interval": cfg.frame_interval,
             "retry_frame_interval": cfg.retry_frame_interval,
@@ -491,6 +697,7 @@ def _write_result(
         },
         "groups": results,
         "dedup": dedup,
+        "usage_total": totals,
     }
     out = recut_dir / MATCH_REL
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -499,7 +706,7 @@ def _write_result(
 
 
 def _cleanup(tmp_root: Path) -> None:
-    """清理匹配临时文件（``match.mode=off`` 时也不留残留）。"""
+    """清理匹配临时文件（**任何 mode 都不留残留**）。"""
     import shutil
 
     if tmp_root.exists():

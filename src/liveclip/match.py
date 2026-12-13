@@ -149,6 +149,8 @@ class FrameMatch:
         ADR-038 决策 5：帧号 F_n → 第 n-1 秒）
     :param cover_desc: 选这帧当封面的理由
     :param no_match: 模型明确判「无匹配」（≠ 候选不足）
+    :param usage: 本次调用的 token 用量（**None** = 未取到，见 ``call_llm_with_usage``）。
+        落进 ``match_result.json`` 供成本对账（ADR-016 2.0 修订决策 3）
     """
 
     sec: float
@@ -162,6 +164,7 @@ class FrameMatch:
     cover_sec: float | None = None
     cover_desc: str = ""
     no_match: bool = False
+    usage: LLMUsage | None = None
 
     def to_dict(self) -> dict[str, Any]:
         assignment: dict[str, Any]
@@ -185,6 +188,7 @@ class FrameMatch:
             "cover_sec": self.cover_sec,
             "cover_desc": self.cover_desc,
             "no_match": self.no_match,
+            "usage": self.usage.to_dict() if self.usage is not None else None,
             "raw_output": self.raw_output[:2000],
         }
 
@@ -1111,7 +1115,7 @@ def match_frames(
         parts.append({"type": "text", "text": f"【图B 候选商品图 第{index + 1}页】"})
         parts.append({"type": "image_url", "image_url": {"url": _b64_image(page)}})
 
-    raw = call_llm(
+    raw, usage = call_llm_with_usage(
         parts,
         model_id=model_id,
         max_tokens=max_tokens,
@@ -1135,4 +1139,5 @@ def match_frames(
         cover_sec=parsed.cover_sec,
         cover_desc=parsed.cover_desc,
         no_match=parsed.no_match,
+        usage=usage,
     )

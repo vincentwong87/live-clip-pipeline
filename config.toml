@@ -365,10 +365,12 @@ page_size = 100
 download_images = true
 
 [steps.match]
-# off = 完全不跑（款恒为未匹配，主流程零影响零开销）
-# llm = MiniMax-M4 n×m 批量判定（默认）
-# embedding = ADR-005 兜底路线，**Step 1 不装 embedding 依赖**（P-8）
-mode = "llm"
+# manual = 人送开拍前标注款号，**零 LLM**（默认，日常开发档，不烧 MiniMax 额度）
+# llm = MiniMax-M4 三合一识别（款号 + 封面帧 + 画面语义），只在调 match 本身时切
+# embedding = ADR-005 兜底路线，**Step 1 不装 embedding 依赖**（P-8），未实现
+# ⚠️ **off 已取消**（ADR-038 决策 6）—— 款号必填（同款去重/选片调权/发布回填三处依赖），
+#    「off」想解决的「不烧 LLM」已被 manual 接管（manual = 零 LLM + 款号必填）
+mode = "manual"
 # **必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、推理被截断、content 返回空
 # （ADR-007 代价表）
 max_tokens = 8000
@@ -386,9 +388,13 @@ candidate_cell_px = 460
 top_n = 7
 # 抽帧间隔（秒）。1.0 = 全片密集抽帧，不打分不预筛（ADR-038 决策 2）
 frame_interval = 1.0
-# 「无匹配」时的加密抽帧间隔（秒）—— 区分「库内漏匹配」与「真库外」
+# 「无匹配」时的加密抽帧间隔（秒）—— **已废弃**（ADR-038 决策 6：llm 失败直接交人工）
+# 保留仅为兼容既有配置，代码不再读它
 retry_frame_interval = 0.5
-retry_on_no_match = true
+# **已废弃**（ADR-038 决策 6）—— llm 档失败统一交人工，不再自动加密重跑
+# （重跑还是 LLM 猜、猜错还是错，且多烧一次 M4：7 次变 14 次）
+# 保留字段仅为兼容既有配置
+retry_on_no_match = false
 # 思考档位。low = 降耗主杠杆
 reasoning_effort = "low"
 model = "MiniMax-M4"

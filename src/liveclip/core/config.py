@@ -749,7 +749,14 @@ class GalleryConfig:
 class MatchConfig:
     """环节 2 后处理：LLM 款匹配（ADR-007）+ 视觉一次调用（ADR-038）。
 
-    :param mode: ``off`` / ``llm`` / ``embedding``。运行时可改（ADR-007 决策 3）
+    :param mode: ``manual`` / ``llm`` / ``embedding``。运行时可改（ADR-038 决策 6）。
+        - ``manual``（**默认**）：款号由人送开拍前标注，**零 LLM**、零抽帧、零拼图。
+          日常开发默认档 —— 不烧 MiniMax 额度去推进其他环节
+        - ``llm``：LLM 识别款号 + 选封面帧 + 画面语义（决策 1~5 全保留）
+        - ``embedding``：未来兜底路线，未实现
+        - ⚠️ **``off`` 已取消**（ADR-038 决策 6）—— 款号在当前流程必填
+          （同款去重 / 选片新鲜度调权 / 发布回填账本三处依赖），
+          「款号为空」是非法状态；``off`` 的「不烧 LLM」已被 ``manual`` 接管
     :param max_tokens: **必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、
         推理被截断、content 返回空（ADR-007 代价表）
     :param frames_per_call: **已停用**（ADR-038 取代 ADR-009 决策 1/3）——
@@ -762,14 +769,17 @@ class MatchConfig:
     :param candidate_cell_px: 候选拼图单格边长（px）。默认 460
     :param top_n: 一次匹配多少个组（默认 7）—— 留缓冲给「同款去重后置」
     :param frame_interval: 抽帧间隔（秒）。**1.0 = 全片密集抽帧**（ADR-038 决策 2）
-    :param retry_frame_interval: 「无匹配」时的加密抽帧间隔（秒），默认 0.5
-    :param retry_on_no_match: 无匹配时是否加密重跑一次（区分「库内漏匹配」/「真库外」）
+    :param retry_frame_interval: **已废弃**（ADR-038 决策 6）——「无匹配」时的加密抽帧间隔（秒）。
+        保留仅为兼容既有 config.toml（删字段会让旧配置报未知字段）
+    :param retry_on_no_match: **已废弃**（ADR-038 决策 6）—— 无匹配时是否加密重跑。
+        **llm 档失败直接交人工，不再自动重跑**（重跑还是 LLM 猜，且多烧一次 M4）。
+        保留字段仅为兼容既有 config.toml
     :param reasoning_effort: 思考档位。默认 ``low`` —— 降耗主杠杆
     :param model: 模型 ID
     :param endpoint: 兼容 OpenAI 的 chat completions 端点
     """
 
-    mode: str = "llm"
+    mode: str = "manual"
     max_tokens: int = 8000
     frames_per_call: int = 6  # 已停用（ADR-038），仅保留兼容
     candidates_per_page: int = 16
@@ -777,7 +787,7 @@ class MatchConfig:
     top_n: int = 7
     frame_interval: float = 1.0
     retry_frame_interval: float = 0.5
-    retry_on_no_match: bool = True
+    retry_on_no_match: bool = False  # 已废弃（ADR-038 决策 6）
     reasoning_effort: str = "low"
     model: str = "MiniMax-M4"
     endpoint: str = "https://api.minimaxi.com/v1/chat/completions"
