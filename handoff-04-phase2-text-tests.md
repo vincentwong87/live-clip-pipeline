@@ -563,6 +563,60 @@ ASR 句是**语义块**（实测 5–16s）不是声学边界 ⇒「句间长停
   - T-S25-42 **零自动淘汰**回归点：清单里**不得**出现「被删掉的条目」——
     三档都要留在 `checklist` 里。
 
+## 十、2026-12-13 午新增：**强/弱卖点词库 + 词库层子串匹配**（prompt §27.2 第 1 条，RES-030）
+
+> ⚠️ **本节是 03 交 04 的补测 proposal。03 未碰 `tests/`。**
+> ⚠️ **打分函数本轮不进生产代码**（只做探针 `scripts/probe_scoring.py`），
+> ⇒ **本节只覆盖已正式落地的词库**，打分函数的测试待其正式化后另补。
+
+### AA. 新符号（`src/liveclip/glossary.py`）
+
+| 符号 | 签名 | 说明 |
+|---|---|---|
+| `STRONG_SELLING_POINTS` | `tuple[str, ...]` | 强卖点词（91 词，五类：材质/工艺/部位·版型/功能·设计/细节） |
+| `WEAK_SELLING_POINTS` | `tuple[str, ...]` | 弱卖点词（24 词，泛形容词，**反例参照不是黑名单**） |
+| `load_strong_selling_points()` | `() -> tuple[str, ...]` | 加载强词表（去重、保首次出现序） |
+| `load_weak_selling_points()` | `() -> tuple[str, ...]` | 加载弱词表 |
+| `match_selling_points()` | `(words, *, strong=None, weak=None) -> dict[str, object]` | 子串命中判定，返回 `strong_hits` / `weak_hits` / `unmatched` / `strong_ratio` |
+
+### AB. 建议测试点
+
+**AB-1 词表完整性**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S27-1 | `load_strong_selling_points()` | 返回**非空**元组，**无重复** |
+| T-S27-2 | `load_weak_selling_points()` | 同上 |
+| T-S27-3 | 强表与弱表**交集为空** | 两表不应有同一个词（否则命中优先级歧义） |
+| T-S27-4 | `STRONG_SELLING_POINTS` 与 `load_strong_selling_points()` | **内容一致**（顺序也一致）—— 防两处漂移 |
+
+**AB-2 `match_selling_points`（子串命中 —— 命门）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S27-5 | **转述词命中** | `「精心挑选那种玉石扣」` ⇒ 命中强词「玉石扣」/「扣」⇒ 进 `strong_hits` |
+| T-S27-6 | **转述词命中（部位）** | `「四锦角踝的面料」` ⇒ 命中强词 ⇒ `strong_hits` |
+| T-S27-7 | **精确等于也命中** | `「盘扣」` ⇒ `strong_hits` |
+| T-S27-8 | **弱词** | `「很有气质」` ⇒ 进 `weak_hits`（**不进** `strong_hits`） |
+| T-S27-9 | **未命中** | `「喝茶」` ⇒ 进 `unmatched` |
+| T-S27-10 | **强词优先** | 同时命中强表与弱表的词 ⇒ 算 **强**（进 `strong_hits`，**不**进 `weak_hits`） |
+| T-S27-11 | **重复词去重** | 同一个词传两次 ⇒ 只算一次（`strong_ratio` 分母不重复计） |
+| T-S27-12 | **空白词跳过** | `""` / `"   "` ⇒ 跳过（**不报错**） |
+| T-S27-13 | **空输入** | `[]` ⇒ `strong_ratio == 0.0`，三个列表都空（**不抛 ZeroDivisionError**） |
+| T-S27-14 | **`strong_ratio` 定义** | = `len(strong_hits) / (strong + weak + unmatched)` —— **分母含未命中**（ADR-036：「命中的算强词，未命中的按弱词计」） |
+| T-S27-15 | **自定义词表** | 传 `strong=`/`weak=` 覆盖内置表 ⇒ 按自定义表判定 |
+| T-S27-16 | **返回结构** | 字典含 `strong_hits` / `weak_hits` / `unmatched` / `strong_ratio` **四个键** |
+
+⚠️ **T-S27-14 是最容易写错的** —— 分母若只算 strong+weak，
+未命中的词就不进分母 ⇒ 强占比会被**虚高**。
+
+**AB-3 回归点**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S27-17 | `correct_text()` / `annotate()` | **不受词库新增影响**（新词表与「ASR 错词表」是两套东西，别混） |
+| T-S27-18 | `load_cover_forbidden()` | **不受影响**（禁词表 ≠ 强/弱词表） |
+
 ## 八、边界
 
 - 03 **不写、不改** `tests/` 下任何文件（项目约定：03 只写实现，测试归 04）。
