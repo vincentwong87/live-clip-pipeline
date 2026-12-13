@@ -755,7 +755,11 @@ class MatchConfig:
     :param frames_per_call: **已停用**（ADR-038 取代 ADR-009 决策 1/3）——
         帧选择改 LLM 自选，不再有「一次喂几帧」的物理量预筛。
         **保留字段只为兼容既有 config.toml**（删掉会让旧配置文件报未知字段）
-    :param candidates_per_page: 候选拼图每页几格（ADR-007 决策 5：48 格/页）
+    :param candidates_per_page: 候选拼图每页几格。**默认 16** ——
+        48 格/页时拼图缩放后每格只剩 ~196px，门襟扣型看不清，
+        证据链对不上账（RES-036 §4 实测：42 组两次 full 调用一次误匹配、
+        一次判无匹配）。**分辨率优先于页数**（推翻了 ADR-007 决策 5 的 48 格/页）
+    :param candidate_cell_px: 候选拼图单格边长（px）。默认 460
     :param top_n: 一次匹配多少个组（默认 7）—— 留缓冲给「同款去重后置」
     :param frame_interval: 抽帧间隔（秒）。**1.0 = 全片密集抽帧**（ADR-038 决策 2）
     :param retry_frame_interval: 「无匹配」时的加密抽帧间隔（秒），默认 0.5
@@ -768,7 +772,8 @@ class MatchConfig:
     mode: str = "llm"
     max_tokens: int = 8000
     frames_per_call: int = 6  # 已停用（ADR-038），仅保留兼容
-    candidates_per_page: int = 48
+    candidates_per_page: int = 16
+    candidate_cell_px: int = 460
     top_n: int = 7
     frame_interval: float = 1.0
     retry_frame_interval: float = 0.5

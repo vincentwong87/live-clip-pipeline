@@ -118,7 +118,12 @@ def run(
     pages_dir = tmp_root / "sheets"
     pages_dir.mkdir(parents=True, exist_ok=True)
     try:
-        candidate_pages, codes = build_candidate_pages(candidates, pages_dir)
+        candidate_pages, codes = build_candidate_pages(
+            candidates,
+            pages_dir,
+            per_page=cfg.candidates_per_page,
+            cell=cfg.candidate_cell_px,
+        )
     except MatchError as exc:
         report.warning("match", "candidates", f"候选拼图构建失败，跳过匹配: {exc}")
         return StepOutcome(
@@ -481,6 +486,8 @@ def _write_result(
             "retry_on_no_match": cfg.retry_on_no_match,
             "reasoning_effort": cfg.reasoning_effort,
             "max_tokens": cfg.max_tokens,
+            "candidates_per_page": cfg.candidates_per_page,
+            "candidate_cell_px": cfg.candidate_cell_px,
         },
         "groups": results,
         "dedup": dedup,
