@@ -403,13 +403,14 @@ SELLING_POINT_CLASSES: tuple[str, ...] = (
     "强·功能设计",
     "强·做工标准",
     "强·细节巧思",
+    "强·文化故事",
     "载体",
     "弱",
     "禁词",
     "—",
 )
 
-#: **强词 7 子类**（值域里 ``强·`` 开头的部分）。
+#: **强词 8 子类**（值域里 ``强·`` 开头的部分）。
 STRONG_SELLING_CLASSES: tuple[str, ...] = tuple(
     name for name in SELLING_POINT_CLASSES if name.startswith("强·")
 )
