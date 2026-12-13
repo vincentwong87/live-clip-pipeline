@@ -41,6 +41,7 @@ from liveclip.copy import (  # noqa: E402
     split_orphan_groups,
 )
 from liveclip.glossary import (  # noqa: E402
+    load_carrier_words,
     load_strong_selling_points,
     load_weak_selling_points,
     match_selling_points,
@@ -50,15 +51,19 @@ from liveclip.glossary import (  # noqa: E402
 # 常量（ADR-036 决策 3/4/5 的初值 —— ⚠️ 全是初值，不自己调）
 # ═══════════════════════════════════════════════════════════════════
 
-#: 八维**权重**（ADR-036 决策 3）—— 节奏 45% > 内容 35% > 时长 20%。
+#: 八维**权重**（ADR-036 决策 3 **第 1 轮校准**，2026-12-13 用户 12:54 拍）。
+#:
+#: **节奏 50%**（密度15 + 进题17 + 切换10 + 气口8）
+#: **＞ 内容 40%**（丰富度15 + 强卖点15 + 完整度10）
+#: **＞ 时长 10%**。
 WEIGHTS: dict[str, float] = {
-    "duration_fit": 0.20,
+    "duration_fit": 0.10,
     "selling_density": 0.15,
-    "topic_entry": 0.12,
+    "topic_entry": 0.17,
     "unit_switch": 0.10,
     "silence_ratio": 0.08,
     "selling_richness": 0.15,
-    "strong_selling": 0.10,
+    "strong_selling": 0.15,
     "topic_completeness": 0.10,
 }
 
@@ -115,19 +120,19 @@ def score_duration_fit(duration: float) -> float:
 def score_selling_density(union_count: int, duration: float) -> float:
     """维度 2「卖点密度」= 并集数 ÷ 时长 × 60（个/分）。
 
-    ADR-036 决策 3：``≥3 个/分=10；1–3 线性；<1=2``。
+    ADR-036 决策 3 **第 1 轮校准**：满分线 ``≥3`` → **``≥12 个/分``**。
 
-    ⚠️ **插值口径**：``1 个/分`` 处取 **2**（与 ``<1=2`` 连续），
-    到 ``3 个/分`` 线性升到 10。
+    ⚠️ **插值口径沿用 RES-030 §7.2**（只换满分线）：``1 个/分`` 处取 **2**
+    （与 ``<1=2`` 连续），到 **12 个/分** 线性升到 10。
     """
     if duration <= 0:
         return 0.0
     rate = union_count / duration * 60.0
-    if rate >= 3.0:
+    if rate >= 12.0:
         return 10.0
     if rate < 1.0:
         return 2.0
-    return _lerp(rate, 1.0, 3.0, 2.0, 10.0)
+    return _lerp(rate, 1.0, 12.0, 2.0, 10.0)
 
 
 def score_topic_entry(first_selling_offset: float | None) -> float:
@@ -150,61 +155,56 @@ def score_topic_entry(first_selling_offset: float | None) -> float:
 def score_unit_switch(unit_count: int, duration: float) -> float:
     """维度 4「单元切换」= 单元数 ÷ 时长 × 60（个/分）。
 
-    ADR-036 决策 3：``2–4/分=10；<1=3（拖）；>6=4（碎）``。
+    ADR-036 决策 3 **第 1 轮校准**：满分区间 ``2–4`` → **``3–5 个/分``**。
 
-    ⚠️ **插值口径**：``<1`` 恒 3；``1–2`` 线性 3→10；``2–4`` 恒 10；
-    ``4–6`` 线性 10→4；``>6`` 恒 4。
+    ⚠️ **插值口径沿用 RES-030 §7.2**（只换满分区间）：``<1`` 恒 3；
+    ``1–3`` 线性 3→10；**``3–5`` 恒 10**；``5–6`` 线性 10→4；``>6`` 恒 4。
     """
     if duration <= 0:
         return 0.0
     rate = unit_count / duration * 60.0
     if rate > 6.0:
         return 4.0
-    if rate >= 4.0:
-        return _lerp(rate, 4.0, 6.0, 10.0, 4.0)
-    if rate >= 2.0:
+    if rate >= 5.0:
+        return _lerp(rate, 5.0, 6.0, 10.0, 4.0)
+    if rate >= 3.0:
         return 10.0
     if rate < 1.0:
         return 3.0
-    return _lerp(rate, 1.0, 2.0, 3.0, 10.0)
+    return _lerp(rate, 1.0, 3.0, 3.0, 10.0)
 
 
 def score_silence_ratio(ratio: float) -> float:
     """维度 5「气口占比」= 剪掉静音 ÷ 原时长。
 
-    ADR-036 决策 3：``<8%=10；8–20% 线性；>30%=3``。
+    ADR-036 决策 3 **第 1 轮校准**：满分线 ``<8%`` → **``<3%``**。
 
-    ⚠️ **插值口径**：``8%`` 处 10，**线性降到 ``30%`` 处的 3**
-    （直接接住 ``>30%=3``）⇒ 20% 处 = 6.18。
+    ⚠️ **插值口径沿用 RES-030 §7.2**（只换满分线）：``3%`` 处 10，
+    **线性降到 ``30%`` 处的 3**（直接接住 ``>30%=3``）⇒ 20% 处 = 6.18。
     """
-    if ratio < 0.08:
+    if ratio < 0.03:
         return 10.0
     if ratio > 0.30:
         return 3.0
-    return _lerp(ratio, 0.08, 0.30, 10.0, 3.0)
+    return _lerp(ratio, 0.03, 0.30, 10.0, 3.0)
 
 
 def score_selling_richness(union_count: int) -> float:
     """维度 6「卖点丰富度」= 并集数。
 
-    ADR-036 决策 3：``3=6；4=8；5=9；≥6=10``。
+    ADR-036 决策 3 **第 1 轮校准**：``≥6=10`` → **``≥10=10``**，
+    **``3–10`` 线性，``3`` 处 = 5**。
 
-    ⚠️ **插值口径**：``1=2；2=4``（补到 3 的线性段，孤组已在前置层丢弃，
-    实际几乎不会出现）。
+    ⚠️ **插值口径**（本轮新定）：``3`` 处 5 分，线性升到 ``10`` 处 10 分
+    ⇒ 每多 1 个卖点 = +0.714 分；``<3`` 时按 3 处 5 分向下兜到 0。
     """
-    if union_count >= 6:
+    if union_count >= 10:
         return 10.0
-    if union_count == 5:
-        return 9.0
-    if union_count == 4:
-        return 8.0
-    if union_count == 3:
-        return 6.0
-    if union_count == 2:
-        return 4.0
-    if union_count == 1:
-        return 2.0
-    return 0.0
+    if union_count <= 0:
+        return 0.0
+    if union_count < 3:
+        return _lerp(float(union_count), 0.0, 3.0, 0.0, 5.0)
+    return _lerp(float(union_count), 3.0, 10.0, 5.0, 10.0)
 
 
 def score_strong_selling(ratio: float) -> float:
@@ -464,6 +464,7 @@ def run(args: argparse.Namespace) -> int:
 
     upload_history, ledger_note = _load_upload_history(Path(args.ledger_dir))
     strong_words = load_strong_selling_points()
+    carrier_words = load_carrier_words()
     weak_words = load_weak_selling_points()
 
     rows: list[dict[str, Any]] = []
@@ -496,7 +497,10 @@ def run(args: argparse.Namespace) -> int:
 
         # ── 强 / 弱词命中（子串命中，ADR-036 决策 5）──────────────────
         match = match_selling_points(
-            selling_points, strong=strong_words, weak=weak_words
+            selling_points,
+            strong=strong_words,
+            carrier=carrier_words,
+            weak=weak_words,
         )
         strong_ratio = float(match["strong_ratio"])
 
@@ -568,6 +572,7 @@ def run(args: argparse.Namespace) -> int:
                 "days_since_publish": days,
                 "final_score": round(quality * factor, 2),
                 "strong_hits": match["strong_hits"],
+                "carrier_hits": match["carrier_hits"],
                 "weak_hits": match["weak_hits"],
                 "unmatched_words": match["unmatched"],
                 "over_n": over_n,
@@ -590,6 +595,7 @@ def run(args: argparse.Namespace) -> int:
                     "max_group_duration": max_group_duration,
                     "weights": WEIGHTS,
                     "strong_word_count": len(strong_words),
+                    "carrier_word_count": len(carrier_words),
                     "weak_word_count": len(weak_words),
                 },
                 "ledger_note": ledger_note,
@@ -601,13 +607,20 @@ def run(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
 
+    baseline_path = out_dir / "quality_score.res030-baseline.json"
+    baseline = None
+    if baseline_path.exists():
+        baseline = _read_json(baseline_path)
+
     _write_report(
         out_dir / "scoring_report.md",
         rows,
         ledger_note,
         max_group_duration,
         strong_words,
+        carrier_words,
         weak_words,
+        baseline,
     )
     _print_summary(rows, ledger_note, max_group_duration)
     print(f"\n质量分落盘 → {score_path}")
@@ -636,7 +649,9 @@ def _write_report(
     ledger_note: str,
     max_group_duration: float,
     strong_words: Sequence[str],
+    carrier_words: Sequence[str],
     weak_words: Sequence[str],
+    baseline: dict[str, Any] | None = None,
 ) -> None:
     """分数分布报告（markdown）。"""
     dim_keys = list(WEIGHTS)
@@ -660,7 +675,43 @@ def _write_report(
     lines.append(f"| 中位 | {statistics.median(quality):.2f} | {statistics.median(final):.2f} |")
     lines.append(f"| max | {max(quality):.2f} | {max(final):.2f} |")
     lines.append(f"| 均值 | {statistics.fmean(quality):.2f} | {statistics.fmean(final):.2f} |")
+    lines.append(f"| **标准差** | **{statistics.stdev(quality):.2f}** | {statistics.stdev(final):.2f} |")
+    lines.append(f"| **极差（max−min）** | **{max(quality) - min(quality):.2f}** | {max(final) - min(final):.2f} |")
     lines.append("")
+
+    # ── vs 基线（RES-030）对比 ──
+    if baseline:
+        base_rows = baseline.get("scores") or []
+        if base_rows:
+            base_quality = [r["quality_score"] for r in base_rows]
+            lines.append("### 1b. vs RES-030 基线（阈值第 1 轮校准 + 词库三分类）")
+            lines.append("")
+            lines.append("| 指标 | RES-030 | 本轮 | 变化 |")
+            lines.append("|---|---|---|---|")
+            lines.append(
+                f"| min | {min(base_quality):.2f} | {min(quality):.2f} | "
+                f"{min(quality) - min(base_quality):+.2f} |"
+            )
+            lines.append(
+                f"| 中位 | {statistics.median(base_quality):.2f} | "
+                f"{statistics.median(quality):.2f} | "
+                f"{statistics.median(quality) - statistics.median(base_quality):+.2f} |"
+            )
+            lines.append(
+                f"| max | {max(base_quality):.2f} | {max(quality):.2f} | "
+                f"{max(quality) - max(base_quality):+.2f} |"
+            )
+            lines.append(
+                f"| **标准差** | **{statistics.stdev(base_quality):.2f}** | "
+                f"**{statistics.stdev(quality):.2f}** | "
+                f"**{statistics.stdev(quality) - statistics.stdev(base_quality):+.2f}** |"
+            )
+            lines.append(
+                f"| **极差（max−min）** | **{max(base_quality) - min(base_quality):.2f}** | "
+                f"**{max(quality) - min(quality):.2f}** | "
+                f"**{(max(quality) - min(quality)) - (max(base_quality) - min(base_quality)):+.2f}** |"
+            )
+            lines.append("")
 
     lines.append("## 2. Top 10")
     lines.append("")
@@ -721,39 +772,102 @@ def _write_report(
     )
     lines.append("")
 
-    lines.append("## 5. 各维分数分布（维度分 0–10）")
+    lines.append("## 5. 各维分数分布（维度分 0–10）+ **撞顶 / 撞底计数**")
     lines.append("")
-    lines.append("| 维度 | min | 中位 | max | 极差 |")
-    lines.append("|---|---|---|---|---|")
+    lines.append(
+        "「撞顶」= 维度分 ≥ 9.99；「撞底」= 维度分 ≤ 3.01。"
+        "**撞顶多 ⇒ 该维在本场无区分度**（RES-030 §2.3 的核心发现）。"
+    )
+    lines.append("")
+    base_by_group = {}
+    if baseline:
+        base_by_group = {r["group_id"]: r for r in (baseline.get("scores") or [])}
+    lines.append("| 维度 | min | 中位 | max | 极差 | 撞顶 | 撞底 | 基线撞顶 | 变化 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
     for key in dim_keys:
         values = [r["dim_scores"][key] for r in rows]
+        top = sum(1 for v in values if v >= 9.99)
+        bottom = sum(1 for v in values if v <= 3.01)
+        base_top = None
+        if base_by_group:
+            base_values = [
+                r["dim_scores"].get(key, 0.0)
+                for r in base_by_group.values()
+                if key in r.get("dim_scores", {})
+            ]
+            if base_values:
+                base_top = sum(1 for v in base_values if v >= 9.99)
+        delta = (
+            f"{top - base_top:+d}" if base_top is not None else "—"
+        )
         lines.append(
             f"| {DIM_LABELS[key]} | {min(values):.2f} | {statistics.median(values):.2f} | "
-            f"{max(values):.2f} | {max(values) - min(values):.2f} |"
+            f"{max(values):.2f} | {max(values) - min(values):.2f} | {top}/{len(rows)} | "
+            f"{bottom}/{len(rows)} | "
+            f"{f'{base_top}/{len(base_by_group)}' if base_top is not None else '—'} | {delta} |"
         )
     lines.append("")
 
-    lines.append("## 6. 强 / 弱词命中")
+    lines.append("## 6. 词库四类命中分布（强 / 载体 / 弱 / 未命中）")
     lines.append("")
     total_words = sum(r["union_count"] for r in rows)
     total_strong = sum(len(r["strong_hits"]) for r in rows)
+    total_carrier = sum(len(r["carrier_hits"]) for r in rows)
     total_weak = sum(len(r["weak_hits"]) for r in rows)
     total_unmatched = sum(len(r["unmatched_words"]) for r in rows)
-    lines.append(f"- 强词表 {len(strong_words)} 词 / 弱词表 {len(weak_words)} 词")
     lines.append(
-        f"- 全部候选卖点词 **{total_words}** 个次"
-        f"（并集去重后按组累加）"
+        f"- 词表：强词 {len(strong_words)} 词（7 子类）/ "
+        f"载体词 {len(carrier_words)} 词 / 弱词 {len(weak_words)} 词"
     )
     lines.append(
-        f"- 命中强词 **{total_strong}** / 命中弱词 **{total_weak}** / 未命中 **{total_unmatched}**"
+        f"- 全部候选卖点词 **{total_words}** 个次（并集去重后按组累加）"
     )
+    lines.append("")
+    lines.append("| 类别 | 命中数 | 占比 |")
+    lines.append("|---|---|---|")
+    for label, count in (
+        ("强词（进分）", total_strong),
+        ("载体词（中性，不进分）", total_carrier),
+        ("弱词（弱信号）", total_weak),
+        ("未命中（含空修饰）", total_unmatched),
+    ):
+        pct = f"{count / total_words * 100:.1f}%" if total_words else "n/a"
+        lines.append(f"| {label} | {count} | {pct} |")
+    lines.append("")
     lines.append(
-        f"- 强词整体命中率 **{total_strong / total_words * 100:.1f}%**"
+        f"- **强词整体命中率 {total_strong / total_words * 100:.1f}%**"
         if total_words
         else "- 强词整体命中率 n/a"
     )
+    if baseline:
+        base_rows = baseline.get("scores") or []
+        if base_rows:
+            bw = sum(r["union_count"] for r in base_rows)
+            bs = sum(len(r.get("strong_hits", [])) for r in base_rows)
+            bwk = sum(len(r.get("weak_hits", [])) for r in base_rows)
+            bu = sum(len(r.get("unmatched_words", [])) for r in base_rows)
+            lines.append("")
+            lines.append("**vs RES-030**（旧表无载体词类，载体词被算进强词）：")
+            lines.append("")
+            lines.append("| 类别 | RES-030 | 本轮 | 变化 |")
+            lines.append("|---|---|---|---|")
+            lines.append(
+                f"| 强词 | {bs}（{bs / bw * 100:.1f}%） | "
+                f"{total_strong}（{total_strong / total_words * 100:.1f}%） | "
+                f"{total_strong - bs:+d} |"
+            )
+            lines.append(
+                f"| 载体词 | —（混在强词里） | {total_carrier}"
+                f"（{total_carrier / total_words * 100:.1f}%） | 拆出 |"
+            )
+            lines.append(
+                f"| 弱词 | {bwk} | {total_weak} | {total_weak - bwk:+d} |"
+            )
+            lines.append(
+                f"| 未命中 | {bu} | {total_unmatched} | {total_unmatched - bu:+d} |"
+            )
     lines.append("")
-    lines.append("### 未命中的词（未命中强表也未命中弱表）—— 词库覆盖缺口观察")
+    lines.append("### 未命中的词（四类都没命中）—— 词库覆盖缺口观察")
     lines.append("")
     unmatched_all: list[str] = []
     seen: set[str] = set()
