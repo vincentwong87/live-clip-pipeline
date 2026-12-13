@@ -40,7 +40,9 @@ from liveclip.copy import (  # noqa: E402
     parse_transcript_sentences,
     split_orphan_groups,
 )
+from liveclip.core.config import ScoreConfig, load_step_config  # noqa: E402
 from liveclip.glossary import (  # noqa: E402
+    correct_text,
     load_carrier_words,
     load_strong_selling_points,
     load_weak_selling_points,
@@ -51,12 +53,13 @@ from liveclip.glossary import (  # noqa: E402
 # 常量（ADR-036 决策 3/4/5 的初值 —— ⚠️ 全是初值，不自己调）
 # ═══════════════════════════════════════════════════════════════════
 
-#: 八维**权重**（ADR-036 决策 3 **第 1 轮校准**，2026-12-13 用户 12:54 拍）。
+#: 八维**权重** —— **从 `config.toml [steps.score]` 读**（ADR-037 决策 4）。
 #:
-#: **节奏 50%**（密度15 + 进题17 + 切换10 + 气口8）
-#: **＞ 内容 40%**（丰富度15 + 强卖点15 + 完整度10）
-#: **＞ 时长 10%**。
-WEIGHTS: dict[str, float] = {
+#: ⚠️ **代码里不存权重** —— 探针启动时从 config 读（见 :func:`_load_weights`）。
+#: 兜底默认值仅在 **config 段缺失**时用，且会显式打印告警。
+#:
+#: **校准后结构**（ADR-036 决策 3 第 1 轮）：节奏 50% > 内容 40% > 时长 10%。
+DEFAULT_WEIGHTS: dict[str, float] = {
     "duration_fit": 0.10,
     "selling_density": 0.15,
     "topic_entry": 0.17,
@@ -95,7 +98,7 @@ def _lerp(x: float, x0: float, x1: float, y0: float, y1: float) -> float:
     return y0 + (x - x0) / (x1 - x0) * (y1 - y0)
 
 
-def score_duration_fit(duration: float) -> float:
+def score_duration_fit(duration: float, cfg: ScoreConfig) -> float:
     """维度 1「时长适配」。
 
     ADR-036 决策 3：``30–60s=10；60–75s 每超 1s −0.2；75–90s 递减至 3；
@@ -104,20 +107,28 @@ def score_duration_fit(duration: float) -> float:
     ⚠️ **插值口径（本文件自定，待 review）**：``60–75s`` 从 10 起每超 1s
     −0.2 ⇒ 75s 时 = 7；``75–90s`` 从 7 **线性**递减到 3；``>90s`` 恒 2。
     """
-    if duration < 20.0:
-        return 4.0
-    if duration <= 30.0:
-        return 7.0
-    if duration <= 60.0:
+    if duration < cfg.duration_ideal_min - 10.0:
+        return cfg.duration_short
+    if duration <= cfg.duration_ideal_min:
+        return cfg.duration_mid_min
+    if duration <= cfg.duration_ideal_max:
         return 10.0
-    if duration <= 75.0:
-        return 10.0 - (duration - 60.0) * 0.2
-    if duration <= 90.0:
-        return _lerp(duration, 75.0, 90.0, 7.0, 3.0)
-    return 2.0
+    if duration <= cfg.duration_long_min:
+        return 10.0 - (duration - cfg.duration_ideal_max) * cfg.duration_long_decay
+    if duration <= cfg.duration_long_max:
+        return _lerp(
+            duration,
+            cfg.duration_long_min,
+            cfg.duration_long_max,
+            cfg.duration_long_score_max,
+            cfg.duration_long_score_min,
+        )
+    return cfg.duration_overlong_score
 
 
-def score_selling_density(union_count: int, duration: float) -> float:
+def score_selling_density(
+    union_count: int, duration: float, cfg: ScoreConfig
+) -> float:
     """维度 2「卖点密度」= 并集数 ÷ 时长 × 60（个/分）。
 
     ADR-036 决策 3 **第 1 轮校准**：满分线 ``≥3`` → **``≥12 个/分``**。
@@ -128,14 +139,16 @@ def score_selling_density(union_count: int, duration: float) -> float:
     if duration <= 0:
         return 0.0
     rate = union_count / duration * 60.0
-    if rate >= 12.0:
+    if rate >= cfg.selling_density_full:
         return 10.0
-    if rate < 1.0:
+    if rate < cfg.selling_density_low:
         return 2.0
-    return _lerp(rate, 1.0, 12.0, 2.0, 10.0)
+    return _lerp(rate, cfg.selling_density_low, cfg.selling_density_full, 2.0, 10.0)
 
 
-def score_topic_entry(first_selling_offset: float | None) -> float:
+def score_topic_entry(
+    first_selling_offset: float | None, cfg: ScoreConfig
+) -> float:
     """维度 3「进题速度」= 第一个卖点出现点（相对组起点秒）。
 
     ADR-036 决策 3：``<5s=10；5–15s 线性；>20s=3``。
@@ -145,14 +158,18 @@ def score_topic_entry(first_selling_offset: float | None) -> float:
     """
     if first_selling_offset is None:
         return 0.0
-    if first_selling_offset < 5.0:
+    if first_selling_offset < cfg.entry_fast:
         return 10.0
-    if first_selling_offset > 20.0:
-        return 3.0
-    return _lerp(first_selling_offset, 5.0, 20.0, 10.0, 3.0)
+    if first_selling_offset > cfg.entry_slow:
+        return cfg.entry_slow_score
+    return _lerp(
+        first_selling_offset, cfg.entry_fast, cfg.entry_slow, 10.0, cfg.entry_slow_score
+    )
 
 
-def score_unit_switch(unit_count: int, duration: float) -> float:
+def score_unit_switch(
+    unit_count: int, duration: float, cfg: ScoreConfig
+) -> float:
     """维度 4「单元切换」= 单元数 ÷ 时长 × 60（个/分）。
 
     ADR-036 决策 3 **第 1 轮校准**：满分区间 ``2–4`` → **``3–5 个/分``**。
@@ -163,18 +180,24 @@ def score_unit_switch(unit_count: int, duration: float) -> float:
     if duration <= 0:
         return 0.0
     rate = unit_count / duration * 60.0
-    if rate > 6.0:
+    if rate > cfg.unit_switch_high:
         return 4.0
-    if rate >= 5.0:
-        return _lerp(rate, 5.0, 6.0, 10.0, 4.0)
-    if rate >= 3.0:
+    if rate >= cfg.unit_switch_full_max:
+        return _lerp(
+            rate,
+            cfg.unit_switch_full_max,
+            cfg.unit_switch_high,
+            10.0,
+            4.0,
+        )
+    if rate >= cfg.unit_switch_full_min:
         return 10.0
     if rate < 1.0:
         return 3.0
-    return _lerp(rate, 1.0, 3.0, 3.0, 10.0)
+    return _lerp(rate, 1.0, cfg.unit_switch_full_min, 3.0, 10.0)
 
 
-def score_silence_ratio(ratio: float) -> float:
+def score_silence_ratio(ratio: float, cfg: ScoreConfig) -> float:
     """维度 5「气口占比」= 剪掉静音 ÷ 原时长。
 
     ADR-036 决策 3 **第 1 轮校准**：满分线 ``<8%`` → **``<3%``**。
@@ -182,14 +205,14 @@ def score_silence_ratio(ratio: float) -> float:
     ⚠️ **插值口径沿用 RES-030 §7.2**（只换满分线）：``3%`` 处 10，
     **线性降到 ``30%`` 处的 3**（直接接住 ``>30%=3``）⇒ 20% 处 = 6.18。
     """
-    if ratio < 0.03:
+    if ratio < cfg.silence_full:
         return 10.0
-    if ratio > 0.30:
+    if ratio > cfg.silence_low:
         return 3.0
-    return _lerp(ratio, 0.03, 0.30, 10.0, 3.0)
+    return _lerp(ratio, cfg.silence_full, cfg.silence_low, 10.0, 3.0)
 
 
-def score_selling_richness(union_count: int) -> float:
+def score_selling_richness(union_count: int, cfg: ScoreConfig) -> float:
     """维度 6「卖点丰富度」= 并集数。
 
     ADR-036 决策 3 **第 1 轮校准**：``≥6=10`` → **``≥10=10``**，
@@ -198,27 +221,39 @@ def score_selling_richness(union_count: int) -> float:
     ⚠️ **插值口径**（本轮新定）：``3`` 处 5 分，线性升到 ``10`` 处 10 分
     ⇒ 每多 1 个卖点 = +0.714 分；``<3`` 时按 3 处 5 分向下兜到 0。
     """
-    if union_count >= 10:
+    if union_count >= cfg.richness_full:
         return 10.0
     if union_count <= 0:
         return 0.0
-    if union_count < 3:
-        return _lerp(float(union_count), 0.0, 3.0, 0.0, 5.0)
-    return _lerp(float(union_count), 3.0, 10.0, 5.0, 10.0)
+    if union_count < cfg.richness_base:
+        return _lerp(
+            float(union_count),
+            0.0,
+            cfg.richness_base,
+            0.0,
+            cfg.richness_base_score,
+        )
+    return _lerp(
+        float(union_count),
+        cfg.richness_base,
+        cfg.richness_full,
+        cfg.richness_base_score,
+        10.0,
+    )
 
 
-def score_strong_selling(ratio: float) -> float:
+def score_strong_selling(ratio: float, cfg: ScoreConfig) -> float:
     """维度 7「强卖点占比」= 强词数 ÷ 卖点并集数。
 
     ADR-036 决策 3：``≥60%=10；40–60% 线性；<40%=3``。
 
     ⚠️ **插值口径**：``40%`` 处 **3**（与 ``<40%=3`` 连续）→ ``60%`` 处 10。
     """
-    if ratio >= 0.60:
+    if ratio >= cfg.strong_full:
         return 10.0
-    if ratio < 0.40:
+    if ratio < cfg.strong_low:
         return 3.0
-    return _lerp(ratio, 0.40, 0.60, 3.0, 10.0)
+    return _lerp(ratio, cfg.strong_low, cfg.strong_full, 3.0, 10.0)
 
 
 def score_topic_completeness(unit_count: int) -> float:
@@ -244,7 +279,9 @@ def score_topic_completeness(unit_count: int) -> float:
 # ═══════════════════════════════════════════════════════════════════
 
 
-def freshness_factor(days_since_publish: float | None) -> float:
+def freshness_factor(
+    days_since_publish: float | None, cfg: ScoreConfig
+) -> float:
     """同款发布间隔 → 调权系数。
 
     ADR-036 决策 4：``>30 天 ×1.0；15–30 天 ×0.95；7–15 天 ×0.9；<7 天 ×0.8``。
@@ -253,14 +290,14 @@ def freshness_factor(days_since_publish: float | None) -> float:
         ⇒ 返回 1.0（**不硬造发布时间**）。
     """
     if days_since_publish is None:
-        return 1.0
+        return cfg.freshness_over_30_days
     if days_since_publish > 30.0:
-        return 1.0
+        return cfg.freshness_over_30_days
     if days_since_publish >= 15.0:
-        return 0.95
+        return cfg.freshness_15_to_30_days
     if days_since_publish >= 7.0:
-        return 0.90
-    return 0.80
+        return cfg.freshness_7_to_15_days
+    return cfg.freshness_under_7_days
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -440,10 +477,39 @@ def correlation_matrix(
 # ═══════════════════════════════════════════════════════════════════
 
 
+def _load_score_config(path: Path) -> tuple[ScoreConfig, dict[str, float]]:
+    """从 ``config.toml [steps.score]`` 读打分参数。
+
+    :return: ``(配置对象, 权重映射)``
+    :raises SystemExit: 权重合计 ≠ 1.0（**报错停** —— 权重漂了分数没意义）
+    """
+    cfg = load_step_config(path, "score", ScoreConfig)
+    weights = {
+        "duration_fit": cfg.weight_duration_fit,
+        "selling_density": cfg.weight_selling_density,
+        "topic_entry": cfg.weight_topic_entry,
+        "unit_switch": cfg.weight_unit_switch,
+        "silence_ratio": cfg.weight_silence_ratio,
+        "selling_richness": cfg.weight_selling_richness,
+        "strong_selling": cfg.weight_strong_selling,
+        "topic_completeness": cfg.weight_topic_completeness,
+    }
+    total = sum(weights.values())
+    if abs(total - 1.0) > 1e-6:
+        raise SystemExit(
+            f"config.toml [steps.score] 的八维权重合计 = {total:.6f}（应为 1.0）"
+            " —— 报错停，不打分（权重漂了分数没意义）"
+        )
+    return cfg, weights
+
+
 def run(args: argparse.Namespace) -> int:
     checklist_path = Path(args.checklist)
     evidence_dir = Path(args.evidence)
     out_dir = Path(args.out)
+
+    # ⚠️ **参数从 config 读**（ADR-037 决策 4）—— 代码里不存权重/满分线
+    cfg, weights = _load_score_config(Path(args.config))
 
     checklist = _read_json(checklist_path)
     params = checklist.get("params", {})
@@ -478,7 +544,16 @@ def run(args: argparse.Namespace) -> int:
         if duration <= 0:
             continue
 
-        selling_points = list(entry.get("selling_points") or [])
+        raw_points = list(entry.get("selling_points") or [])
+        # ⚠️ **打分前先纠偏**（ADR-037 决策 3）：处理顺序 = **先纠偏、后匹配**。
+        # 强词表只收正词（「三蒸九煮十八晒」），错词变体归纠偏列
+        # （「三针九煮十八晒」）⇒ 不纠偏就命中不到 = 合并白做。
+        selling_points = [correct_text(word) for word in raw_points]
+        corrected = [
+            (raw, fixed)
+            for raw, fixed in zip(raw_points, selling_points, strict=True)
+            if raw != fixed
+        ]
         union_count = len(selling_points)
         unit_count = int(entry.get("unit_count") or 0)
         group_range = entry.get("group_range") or [0.0, 0.0]
@@ -495,7 +570,8 @@ def run(args: argparse.Namespace) -> int:
             input_duration = float(meta.get("input_s", input_duration))
         silence_ratio = (saved_seconds / input_duration) if input_duration > 0 else 0.0
 
-        # ── 强 / 弱词命中（子串命中，ADR-036 决策 5）──────────────────
+        # ── 强 / 载体 / 弱词命中（子串命中，ADR-036 决策 5）────────────
+        # ⚠️ **对纠偏后的词匹配**
         match = match_selling_points(
             selling_points,
             strong=strong_words,
@@ -525,17 +601,17 @@ def run(args: argparse.Namespace) -> int:
 
         # ── 八维分（0–10）────────────────────────────────────────────
         dim_scores = {
-            "duration_fit": score_duration_fit(duration),
-            "selling_density": score_selling_density(union_count, duration),
-            "topic_entry": score_topic_entry(entry_offset),
-            "unit_switch": score_unit_switch(unit_count, duration),
-            "silence_ratio": score_silence_ratio(silence_ratio),
-            "selling_richness": score_selling_richness(union_count),
-            "strong_selling": score_strong_selling(strong_ratio),
+            "duration_fit": score_duration_fit(duration, cfg),
+            "selling_density": score_selling_density(union_count, duration, cfg),
+            "topic_entry": score_topic_entry(entry_offset, cfg),
+            "unit_switch": score_unit_switch(unit_count, duration, cfg),
+            "silence_ratio": score_silence_ratio(silence_ratio, cfg),
+            "selling_richness": score_selling_richness(union_count, cfg),
+            "strong_selling": score_strong_selling(strong_ratio, cfg),
             "topic_completeness": score_topic_completeness(unit_count),
         }
 
-        quality = sum(dim_scores[k] * WEIGHTS[k] for k in WEIGHTS) * 10.0
+        quality = sum(dim_scores[k] * weights[k] for k in weights) * 10.0
 
         # ── 调权层（独立）────────────────────────────────────────────
         # ⚠️ 候选组的 sku 从 plan.json 的 ``style_code`` 取；本场为空
@@ -545,7 +621,7 @@ def run(args: argparse.Namespace) -> int:
         if sku and sku in upload_history:
             latest = max(upload_history[sku])
             days = _days_since(latest, args.now)
-        factor = freshness_factor(days)
+        factor = freshness_factor(days, cfg)
 
         over_n = duration > max_group_duration
         notes: list[str] = []
@@ -571,6 +647,9 @@ def run(args: argparse.Namespace) -> int:
                 "freshness_factor": factor,
                 "days_since_publish": days,
                 "final_score": round(quality * factor, 2),
+                "corrected_points": [
+                    {"raw": raw, "fixed": fixed} for raw, fixed in corrected
+                ],
                 "strong_hits": match["strong_hits"],
                 "carrier_hits": match["carrier_hits"],
                 "weak_hits": match["weak_hits"],
@@ -593,7 +672,7 @@ def run(args: argparse.Namespace) -> int:
                 "params": {
                     "gap_seconds": gap_seconds,
                     "max_group_duration": max_group_duration,
-                    "weights": WEIGHTS,
+                    "weights": weights,
                     "strong_word_count": len(strong_words),
                     "carrier_word_count": len(carrier_words),
                     "weak_word_count": len(weak_words),
@@ -620,9 +699,10 @@ def run(args: argparse.Namespace) -> int:
         strong_words,
         carrier_words,
         weak_words,
+        weights,
         baseline,
     )
-    _print_summary(rows, ledger_note, max_group_duration)
+    _print_summary(rows, ledger_note, max_group_duration, weights)
     print(f"\n质量分落盘 → {score_path}")
     print(f"分布报告 → {out_dir / 'scoring_report.md'}")
     return 0
@@ -651,10 +731,11 @@ def _write_report(
     strong_words: Sequence[str],
     carrier_words: Sequence[str],
     weak_words: Sequence[str],
+    weights: dict[str, float],
     baseline: dict[str, Any] | None = None,
 ) -> None:
     """分数分布报告（markdown）。"""
-    dim_keys = list(WEIGHTS)
+    dim_keys = list(weights)
     matrix = correlation_matrix(rows, dim_keys)
 
     quality = [r["quality_score"] for r in rows]
@@ -888,6 +969,7 @@ def _print_summary(
     rows: Sequence[dict[str, Any]],
     ledger_note: str,
     max_group_duration: float,
+    weights: dict[str, float],
 ) -> None:
     quality = [r["quality_score"] for r in rows]
     final = [r["final_score"] for r in rows]
@@ -909,7 +991,7 @@ def _print_summary(
     print("   Top10 组号：", [r["group_id"] for r in rows[:10]])
     print("   Bottom10 组号：", [r["group_id"] for r in rows[-10:]])
     print("")
-    matrix = correlation_matrix(rows, list(WEIGHTS))
+    matrix = correlation_matrix(rows, list(weights))
     print(
         "   「卖点密度」vs「卖点丰富度」相关系数 = "
         f"{matrix['selling_density']['selling_richness']:.3f}（原始值口径）"
@@ -937,6 +1019,11 @@ def main() -> int:
         "--ledger-dir",
         default="data/ledger",
         help="账本目录（upload.jsonl 在这里）",
+    )
+    parser.add_argument(
+        "--config",
+        default="config.toml",
+        help="config.toml 路径（打分参数在 [steps.score] 段）",
     )
     parser.add_argument(
         "--now",
