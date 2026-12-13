@@ -372,8 +372,18 @@ mode = "llm"
 # **必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、推理被截断、content 返回空
 # （ADR-007 代价表）
 max_tokens = 8000
-# 一次调用喂几帧（ADR-009）
+# **已停用**（ADR-038 取代 ADR-009 决策 1/3：帧选择改 LLM 自选，不再物理量预筛）
+# 保留仅为兼容既有配置，代码不再读它
 frames_per_call = 6
+# 一次匹配多少个组（ADR-038 §4 决策 2）。7 而非 5 是给「同款去重后置」留缓冲
+top_n = 7
+# 抽帧间隔（秒）。1.0 = 全片密集抽帧，不打分不预筛（ADR-038 决策 2）
+frame_interval = 1.0
+# 「无匹配」时的加密抽帧间隔（秒）—— 区分「库内漏匹配」与「真库外」
+retry_frame_interval = 0.5
+retry_on_no_match = true
+# 思考档位。low = 降耗主杠杆
+reasoning_effort = "low"
 model = "MiniMax-M4"
 
 [steps.ledger]

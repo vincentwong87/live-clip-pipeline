@@ -63,15 +63,20 @@ def run(ws: Workspace, cfg: GalleryConfig, report: ReportWriter) -> StepOutcome:
             cached += 1
             continue
 
-        token = product.image_tokens[0]
+        # **一款多图**（ADR-038 决策 4）：飞书一行可能挂多张附件 = 多个颜色。
+        # 全部下载 ⇒ 同款多色进图库 ⇒ 匹配时并排成一个候选单元。
         safe_sku = product.sku.replace("/", "_").replace("\\", "_")
-        dest = cache_dir / f"{safe_sku}.jpg"
-        try:
-            download_image(token, dest, table_id=cfg.table_id)
-        except FeishuError as exc:
-            report.warning("gallery", product.sku, f"主图下载失败（跳过该款）: {exc}")
-            continue
-        downloaded += 1
+        for order, token in enumerate(product.image_tokens, start=1):
+            dest = cache_dir / (f"{safe_sku}.jpg" if order == 1 else f"{safe_sku}_{order}.jpg")
+            if dest.exists() and dest.stat().st_size > 0:
+                cached += 1
+                continue
+            try:
+                download_image(token, dest, table_id=cfg.table_id)
+            except FeishuError as exc:
+                report.warning("gallery", product.sku, f"图片下载失败（跳过该图）: {exc}")
+                continue
+            downloaded += 1
 
     if no_image:
         report.warning(
@@ -104,14 +109,41 @@ def _existing(cache_dir: Path, sku: str) -> Path | None:
     return None
 
 
+def _variant_files(cache_dir: Path, sku: str) -> tuple[Path, ...]:
+    """该款的**全部**本地图片（多色变体）。
+
+    **命名约定**（ADR-038 决策 4）：
+
+    - ``<sku>.jpg`` —— 主图
+    - ``<sku>_<后缀>.jpg`` —— 同一款的其它颜色（``_black`` / ``_2`` / ``_red``…）
+
+    ⚠️ **分隔符是 ``_`` 不是空** —— 否则款号 ``101-25B3`` 会把
+    ``101-25B31.jpg`` 误认成自己的变体。款号集合本身来自飞书（权威），
+    这里只按「款号 + 下划线」匹配，冲突面很小。
+
+    :param cache_dir: 款图缓存目录
+    :param sku: 款号
+    """
+    safe_sku = sku.replace("/", "_").replace("\\", "_")
+    main = cache_dir / f"{safe_sku}.jpg"
+    out: list[Path] = []
+    if main.exists() and main.stat().st_size > 0:
+        out.append(main)
+    for extra in sorted(cache_dir.glob(f"{safe_sku}_*.jpg")):
+        if extra.stat().st_size > 0 and extra not in out:
+            out.append(extra)
+    return tuple(out)
+
+
 def _with_paths(products: Sequence[Product], cache_dir: Path) -> list[Product]:
-    """给产品补上已缓存的图片路径（供索引落盘）。"""
+    """给产品补上已缓存的图片路径（供索引落盘）。
+
+    **一款多图**（ADR-038 决策 4）：多色款的全部变体图都进索引 ⇒
+    匹配环节能把它们**并排成一个候选单元**（一个编号 = 一个款号）。
+    """
     from dataclasses import replace
 
     out: list[Product] = []
     for product in products:
-        safe_sku = product.sku.replace("/", "_").replace("\\", "_")
-        candidate = cache_dir / f"{safe_sku}.jpg"
-        paths = (candidate,) if candidate.exists() else ()
-        out.append(replace(product, image_paths=paths))
+        out.append(replace(product, image_paths=_variant_files(cache_dir, product.sku)))
     return out

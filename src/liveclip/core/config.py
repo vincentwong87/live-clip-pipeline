@@ -747,21 +747,33 @@ class GalleryConfig:
 
 @dataclass(frozen=True, slots=True)
 class MatchConfig:
-    """环节 2 后处理：LLM 款匹配（ADR-007）。
+    """环节 2 后处理：LLM 款匹配（ADR-007）+ 视觉一次调用（ADR-038）。
 
     :param mode: ``off`` / ``llm`` / ``embedding``。运行时可改（ADR-007 决策 3）
     :param max_tokens: **必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、
         推理被截断、content 返回空（ADR-007 代价表）
-    :param frames_per_call: 一次调用喂几帧（ADR-009）
+    :param frames_per_call: **已停用**（ADR-038 取代 ADR-009 决策 1/3）——
+        帧选择改 LLM 自选，不再有「一次喂几帧」的物理量预筛。
+        **保留字段只为兼容既有 config.toml**（删掉会让旧配置文件报未知字段）
     :param candidates_per_page: 候选拼图每页几格（ADR-007 决策 5：48 格/页）
+    :param top_n: 一次匹配多少个组（默认 7）—— 留缓冲给「同款去重后置」
+    :param frame_interval: 抽帧间隔（秒）。**1.0 = 全片密集抽帧**（ADR-038 决策 2）
+    :param retry_frame_interval: 「无匹配」时的加密抽帧间隔（秒），默认 0.5
+    :param retry_on_no_match: 无匹配时是否加密重跑一次（区分「库内漏匹配」/「真库外」）
+    :param reasoning_effort: 思考档位。默认 ``low`` —— 降耗主杠杆
     :param model: 模型 ID
     :param endpoint: 兼容 OpenAI 的 chat completions 端点
     """
 
     mode: str = "llm"
     max_tokens: int = 8000
-    frames_per_call: int = 6
+    frames_per_call: int = 6  # 已停用（ADR-038），仅保留兼容
     candidates_per_page: int = 48
+    top_n: int = 7
+    frame_interval: float = 1.0
+    retry_frame_interval: float = 0.5
+    retry_on_no_match: bool = True
+    reasoning_effort: str = "low"
     model: str = "MiniMax-M4"
     endpoint: str = "https://api.minimaxi.com/v1/chat/completions"
 

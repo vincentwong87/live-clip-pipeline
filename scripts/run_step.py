@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "只跑选中的组（逗号分隔，如 42,15,3,22,18）。"
-            "**仅 subcopy 步骤支持**。组号口径 = style_index == "
+            "**支持 subcopy 与 match 步骤**。组号口径 = style_index == "
             "quality_score.json 的 group_id（不重排、不转 0-based）"
         ),
     )
@@ -148,12 +148,12 @@ def _dispatch(
         assert isinstance(cfg, DownloadConfig)  # 类型收窄，非运行时校验
         return download.run(ws, cfg, report, replay_id=args.replay, url=args.url)
 
-    # ⚠️ **--only-styles 只对 subcopy 生效**（prompt §31.2）——其它步骤
-    # 忽略该参数（不静默接受 ⇒ 传了没效果会让人以为筛过了）。
+    # ⚠️ **--only-styles 只对 subcopy / match 生效**（prompt §31.2 / §32）——
+    # 其它步骤忽略该参数（不静默接受 ⇒ 传了没效果会让人以为筛过了）。
     only_styles = _parse_only_styles(args.only_styles)
-    if only_styles is not None and args.step != "subcopy":
+    if only_styles is not None and args.step not in ("subcopy", "match"):
         raise HardFailure(
-            f"--only-styles 只支持 subcopy 步骤（当前步骤 = {args.step}）"
+            f"--only-styles 只支持 subcopy / match 步骤（当前步骤 = {args.step}）"
         )
 
     fn = STEPS[args.step]
@@ -174,6 +174,15 @@ def _dispatch(
         from liveclip.steps import subcopy
 
         return subcopy.run(  # type: ignore[arg-type]
+            ws,
+            cfg,
+            report,
+            only_styles=only_styles,
+        )
+    if args.step == "match":
+        from liveclip.steps import match as match_step
+
+        return match_step.run(  # type: ignore[arg-type]
             ws,
             cfg,
             report,

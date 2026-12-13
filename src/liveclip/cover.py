@@ -40,6 +40,7 @@ from liveclip.copy import scan_risk
 from liveclip.core.ffmpeg import run_ffmpeg
 from liveclip.core.probe import ProbeError, probe
 from liveclip.frames import measure_frame_quality, select_frames
+from liveclip.match import frame_no_to_sec
 
 __all__ = [
     "CoverError",
@@ -204,11 +205,26 @@ def build_cover_prompt(
     )
 
 
-def pick_frame(video: Path, out_path: Path) -> Path:
-    """挑一帧并抽成 jpg —— **清晰度 + 稳定性**最高的那帧。
+def pick_frame(
+    video: Path,
+    out_path: Path,
+    *,
+    cover_frame: int | None = None,
+    frame_interval: float = 1.0,
+) -> Path:
+    """挑一帧并抽成 jpg。
+
+    **优先用 LLM 选的封面帧**（ADR-038 决策 5）：match 三合一产出的 ``cover_frame``
+    帧号 → 反推秒 → 抽那一帧。**帧号 → 秒的换算由代码算**（F_n → 第 n-1 秒，
+    与抽帧间隔一致），**不由模型报秒**。
+
+    **物理量选帧降级为兜底**：只有 ``cover_frame`` 缺失时才走
+    「清晰度 + 稳定性」最高帧（原逻辑）。
 
     **不做人脸/手部检测**（无依赖、也不可靠）；「去掉人脸和手」交给提示词。
 
+    :param cover_frame: LLM 报的封面帧号（F_n，1 起）。``None`` ⇒ 走物理量兜底
+    :param frame_interval: 抽帧间隔（秒）—— 帧号换算要用它，与 match 侧一致
     :raises CoverError: 视频无法探测 / 选帧失败 / 抽帧失败
     """
     try:
@@ -218,20 +234,31 @@ def pick_frame(video: Path, out_path: Path) -> Path:
     if info.duration_seconds <= 0:
         raise CoverError(f"视频时长非法：{video}")
 
-    try:
-        qualities = measure_frame_quality(video, start=0.0, end=info.duration_seconds)
-    except Exception as exc:  # frames 模块抛的是 QualityError
-        raise CoverError(f"选帧失败：{exc}") from exc
+    sec: float | None = None
+    if cover_frame is not None:
+        sec = frame_no_to_sec(cover_frame, interval=frame_interval)
+        if sec is not None and sec >= info.duration_seconds:
+            # 帧号超出片长 ⇒ LLM 报了个不存在的帧 ⇒ 退回物理量兜底，不静默用错帧
+            sec = None
 
-    picked = select_frames(qualities, top_n=1)
-    if not picked:
-        raise CoverError(f"选不出可用帧：{video}")
+    if sec is None:
+        try:
+            qualities = measure_frame_quality(
+                video, start=0.0, end=info.duration_seconds
+            )
+        except Exception as exc:  # frames 模块抛的是 QualityError
+            raise CoverError(f"选帧失败：{exc}") from exc
+
+        picked = select_frames(qualities, top_n=1)
+        if not picked:
+            raise CoverError(f"选不出可用帧：{video}")
+        sec = picked[0].sec
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     run_ffmpeg(
         [
             "-ss",
-            f"{picked[0].sec:.3f}",
+            f"{sec:.3f}",
             "-i",
             str(video),
             "-frames:v",

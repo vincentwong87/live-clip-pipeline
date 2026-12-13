@@ -59,6 +59,20 @@ class Workspace:
         return self.session_dir / "segments"
 
     @property
+    def recut(self) -> Path:
+        """**选片产物**目录（组素材 + 打分 + 匹配结果）。
+
+        选片（打分选组）产出的东西**不内聚到 ``sessions/<id>/``** ——
+        它是「重切候选池」，跨场次可复用（同一批组素材可以被不同场次引用）。
+        目录布局：``data/recut/<session_id>/``。
+
+        - ``group<NN>_素材.mp4`` —— 精剪后的组素材（match 的视频输入）
+        - ``scoring/quality_score.json`` —— 打分产物（match 的选组输入）
+        - ``match/match_result.json`` —— 款号 + 封面帧匹配结果
+        """
+        return self.root / "recut" / self.session_id
+
+    @property
     def clips(self) -> Path:
         """切片落盘目录。"""
         return self.session_dir / "clips"

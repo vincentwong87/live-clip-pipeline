@@ -39,16 +39,21 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "CandidateUnit",
     "Confirmed",
     "FrameMatch",
     "LLMUsage",
     "MatchError",
     "NeedsConfirm",
     "SkuAssignment",
+    "VisualParse",
     "build_candidate_grid",
+    "build_candidate_pages",
     "build_frame_grid",
+    "frame_no_to_sec",
     "match_frames",
     "parse_match_response",
+    "parse_visual_response",
 ]
 
 #: 禁传字段的关键词（spec §4.1）。出现在要发给模型的文本里就替换掉。
@@ -65,6 +70,26 @@ FORBIDDEN_FIELDS: tuple[str, ...] = (
 
 #: 候选拼图每页格数（ADR-007 决策 5：48 格/页）
 CANDIDATES_PER_PAGE = 48
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateUnit:
+    """一个**候选单元** = 一个款号（可含多张图 = 多色变体）。
+
+    ADR-038 决策 4：「同款多色并排」—— 一个编号 = 一个款号，
+    同款的不同颜色在拼图里并排呈现，**颜色是变体不是款差异**。
+
+    :param sku: 款号
+    :param images: 该款的一张或多张图（多色）
+    """
+
+    sku: str
+    images: tuple[Path, ...]
+
+    @property
+    def is_multicolor(self) -> bool:
+        """是否多色（多张图）款。"""
+        return len(self.images) > 1
 
 
 class MatchError(RuntimeError):
@@ -98,19 +123,35 @@ SkuAssignment = Confirmed | NeedsConfirm
 
 @dataclass(frozen=True, slots=True)
 class FrameMatch:
-    """一次匹配的结论。
+    """一次匹配的结论（**三合一**：款号 + 封面帧 + 画面语义，ADR-038 决策 5）。
 
     :param sec: 该结论对应的视频时间（秒）
     :param assignment: 款号归属（已确认 / 待确认）
     :param confidence: 模型自报置信度（高/中/低）。**不可靠** ——
         ADR-007 代价表：实测四次都回「高」，无校准依据
     :param raw_output: 模型原始输出（留档，便于事后核对）
+    :param reason: 款号归属的**证据链**（图A 特征 ↔ 图B 特征逐一对应，
+        ADR-038 决策 3）—— 对不上的特征要如实写出来
+    :param video_description: **画面语义**描述（这件衣服是什么）
+    :param selected_frames: 模型**自选**的优帧帧号（ADR-038 决策 1）
+    :param cover_frame: 模型自选的**封面帧**帧号（``None`` = 没给）
+    :param cover_sec: 封面帧对应的秒（**由代码换算**，不由模型报秒，
+        ADR-038 决策 5：帧号 F_n → 第 n-1 秒）
+    :param cover_desc: 选这帧当封面的理由
+    :param no_match: 模型明确判「无匹配」（≠ 候选不足）
     """
 
     sec: float
     assignment: SkuAssignment
     confidence: str
     raw_output: str
+    reason: str = ""
+    video_description: str = ""
+    selected_frames: tuple[int, ...] = ()
+    cover_frame: int | None = None
+    cover_sec: float | None = None
+    cover_desc: str = ""
+    no_match: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         assignment: dict[str, Any]
@@ -127,6 +168,13 @@ class FrameMatch:
             "sec": round(self.sec, 3),
             "assignment": assignment,
             "confidence": self.confidence,
+            "reason": self.reason,
+            "video_description": self.video_description,
+            "selected_frames": list(self.selected_frames),
+            "cover_frame": self.cover_frame,
+            "cover_sec": self.cover_sec,
+            "cover_desc": self.cover_desc,
+            "no_match": self.no_match,
             "raw_output": self.raw_output[:2000],
         }
 
@@ -138,22 +186,38 @@ class FrameMatch:
 MATCH_PROMPT = """你是服装商品匹配专家。
 
 【任务】
-图A 是从一段直播/展示视频里抽取的若干帧（按时间顺序 F1-F6），展示的是同一件（或少数几件）服装。
+图A 是一段直播/展示视频的**密集抽帧**（按时间顺序编号 F1、F2…；帧数可能很多，
+请自己从中挑出**衣服正面最完整、领型/门襟/下摆细节最清晰**的 3~6 帧作为优帧）。
 图B 是商品图库的候选主图，每张左上角有编号（字母）。
 
-请找出：图A 中展示的服装，对应图B 中的哪一个编号？
+请一次性给出四件事：
+1. 优帧：selected_frames（你自选的帧号）
+2. 画面语义：视频中商品描述（这件衣服是什么、颜色/面料/版型的客观描述）
+3. 封面帧：cover_frame（最适合当封面的帧号）+ cover_desc（理由）
+4. 匹配结果：候选编号 + 置信度 + 理由
 
-【判断依据】
+【匹配判断依据】
 - 面料图案（条纹/提花/刺绣/印花）是最强特征，优先级最高
 - 其次是颜色组合
 - 再次是款式廓形（领型、袖型、长度）
+- **颜色是变体不是款差异** —— 图B 中同一编号并排的多张图是同一件的不同颜色，
+  只要其中一张颜色对得上，就算命中该编号
 - 忽略：模特姿势、背景、灯光色差、图像清晰度、图库图上的文案横幅/水印/二维码
 - 注意：图库图可能是"营销拼贴图"，含文案和多个小图，要从中识别商品主体
 - 人台展示与真人穿着会造成长度视觉差，不要仅因长度不同就否定
 
+【证据链（必须写进「理由」）】
+逐条写出「图A 的 X 特征 ↔ 图B 该编号的 X 特征」的一一对应，至少覆盖
+**门襟扣型、领型、纹样/面料**各一条。
+**对不上就如实写「对不上」，并降低置信度或判「若无匹配」——
+禁止脑补图B 里并不存在的特征。**
+
+【封面帧要求】
+主体居中、主播仅在边缘或不入画、衣服完整可见。
+
 【输出】
 严格输出 JSON，不要其他文字：
-{"视频中商品描述":"","候选编号":[""],"置信度":"高/中/低","理由":"","若无匹配":false}"""
+{"selected_frames":["F3"],"视频中商品描述":"","cover_frame":"F3","cover_desc":"","候选编号":[""],"置信度":"高/中/低","理由":"","若无匹配":false}"""
 
 
 def _b64_image(path: Path) -> str:
@@ -174,16 +238,25 @@ def build_frame_grid(
     frame_paths: Sequence[Path],
     out: Path,
     *,
-    cols: int = 6,
+    cols: int | None = None,
     cell: int = 300,
 ) -> Path:
     """把多帧拼成**一张**帧拼图（ADR-007 决策 5）。
 
+    ⚠️ **列数自适应**（ADR-038 决策 2）：抽帧密度改成 1s 后，帧数随素材
+    时长线性涨（60s 素材 = 60 帧）⇒ 固定 6 列会把拼图拉成又高又窄的
+    长条（缩放后细节全丢）。⇒ **列数按帧数自适应**，让拼图接近方形。
+
     :param frame_paths: 帧图片路径，按时间升序
     :param out: 产出路径
+    :param cols: 列数；``None`` ⇒ 按帧数自适应
+    :param cell: 单格边长（px）
     """
     if not frame_paths:
         raise MatchError("帧列表为空")
+    count = len(frame_paths)
+    if cols is None:
+        cols = _adaptive_cols(count)
     _tile(
         [(f"F{i + 1}", p) for i, p in enumerate(frame_paths)],
         out,
@@ -193,8 +266,22 @@ def build_frame_grid(
     return out
 
 
+def _adaptive_cols(count: int) -> int:
+    """按帧数选列数 —— 让拼图接近方形（ADR-038 决策 2）。
+
+    帧数少（≤9）⇒ 3 列；中（≤36）⇒ 6 列；多 ⇒ 8 列。
+    上限 8 列是**成本闸**：拼图面积随列数×行数涨，
+    MiniMax 按图像面积计 token（实测 48~63 帧 ≈ 18k token/次）。
+    """
+    if count <= 9:
+        return 3
+    if count <= 36:
+        return 6
+    return 8
+
+
 def build_candidate_pages(
-    candidates: Sequence[tuple[str, Path]],
+    candidates: Sequence[CandidateUnit],
     out_dir: Path,
     *,
     cols: int = 8,
@@ -210,7 +297,11 @@ def build_candidate_pages(
     ⚠️ **编号全局唯一**：跨页连续编号（``A``…``Z``，``AA``…），
     所以「第1页-L」「第2页-FB」这种带页码的返回也能对上号。
 
-    :param candidates: ``(款号, 图片路径)`` 列表
+    **多色款并排成一个候选单元**（ADR-038 决策 4）：同款的多张图
+    （不同颜色）**拼成一张**再占一格 ⇒ **一个编号 = 一个款号**，
+    颜色是变体不是款差异。
+
+    :param candidates: 候选单元列表（每个单元 = 一个款号 + 其一张或多张图）
     :param out_dir: 拼图落盘目录
     :return: ``(各页拼图路径, {编号: 款号})``
     """
@@ -224,16 +315,116 @@ def build_candidate_pages(
         chunk = candidates[page_index : page_index + per_page]
         # 字母编号，**不暴露款号** —— 模型只该看图，不该看到答案
         tiles: list[tuple[str, Path]] = []
-        for offset, (sku, path) in enumerate(chunk):
+        for offset, unit in enumerate(chunk):
             absolute = page_index + offset
             label = _letter_label(absolute)
-            codes[label] = sku
-            tiles.append((label, path))
+            codes[label] = unit.sku
+            tiles.append((label, _compose_unit_images(unit, out_dir, cell, absolute)))
         page = out_dir / f"cand_p{page_index // per_page + 1}.jpg"
         _tile(tiles, page, cols=cols, cell=cell)
         pages.append(page)
 
     return tuple(pages), codes
+
+
+def _compose_unit_images(
+    unit: CandidateUnit,
+    out_dir: Path,
+    cell: int,
+    index: int,
+) -> Path:
+    """把一个候选单元的多张图**并排拼成一张**（多色款，ADR-038 决策 4）。
+
+    单图款直接返回原图（不重复编码）。
+
+    ⚠️ **多图并排 ⇒ 每张图只分到 1/n 的格宽** —— 这是「一个编号 =
+    一个款号」的代价（编号不能拆成两个，否则模型会把颜色当款差异）。
+    实测多色并排仍能命中（RES-035 黄金标准），代价可接受。
+    """
+    if not unit.images:
+        raise MatchError(f"候选单元 {unit.sku} 没有图片")
+    if len(unit.images) == 1:
+        return unit.images[0]
+
+    out = out_dir / f"unit{index:04d}_{_safe_name(unit.sku)}.jpg"
+    if out.exists():
+        return out
+
+    import subprocess
+    import tempfile
+
+    count = len(unit.images)
+    width = max(1, cell // count)
+
+    # ⚠️ **两步法（不能一步 filter_complex 搞定）**：实测把
+    #    ``scale+pad`` 写进同一个 filter_complex 的两路，第二路会报
+    #    「Padded dimensions cannot be smaller than input dimensions」
+    #    （pad 在多输入图里拿不到正确的参考尺寸）。
+    #    ⇒ 先各自归一化成同尺寸 PNG，再 hstack。
+    with tempfile.TemporaryDirectory(prefix="unitpng_") as tmp:
+        tmpdir = Path(tmp)
+        normalized: list[Path] = []
+        for i, path in enumerate(unit.images):
+            png = tmpdir / f"u{i}.png"
+            proc = subprocess.run(
+                [
+                    _ffmpeg_binary(),
+                    "-hide_banner",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-vf",
+                    f"scale={width}:{cell}:force_original_aspect_ratio=decrease,"
+                    f"pad={width}:{cell}:(ow-iw)/2:(oh-ih)/2:color=white,setsar=1",
+                    "-y",
+                    str(png),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not png.exists():
+                raise MatchError(
+                    f"多色候选归一化失败 {unit.sku}（{path.name}）\n{proc.stderr[-300:]}"
+                )
+            normalized.append(png)
+
+        inputs: list[str] = []
+        for png in normalized:
+            inputs += ["-i", str(png)]
+        proc = subprocess.run(
+            [
+                _ffmpeg_binary(),
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                *inputs,
+                "-filter_complex",
+                f"{''.join(f'[{i}:v]' for i in range(count))}hstack=inputs={count}[out]",
+                "-map",
+                "[out]",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                "-y",
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if proc.returncode != 0 or not out.exists():
+        raise MatchError(f"多色候选并排拼图失败 {unit.sku}\n{proc.stderr[-300:]}")
+    return out
+
+
+def _safe_name(sku: str) -> str:
+    """款号 → 文件名安全片段。"""
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in sku)
 
 
 def _letter_label(index: int) -> str:
@@ -247,7 +438,7 @@ def _letter_label(index: int) -> str:
 
 
 def build_candidate_grid(
-    candidates: Sequence[tuple[str, Path]],
+    candidates: Sequence[CandidateUnit],
     out: Path,
     *,
     cols: int = 8,
@@ -255,7 +446,7 @@ def build_candidate_grid(
 ) -> tuple[Path, dict[str, str]]:
     """把候选图拼成一张候选拼图，**编号与款号脱钩**（防答案泄漏）。
 
-    :param candidates: ``(款号, 图片路径)`` 列表
+    :param candidates: 候选单元列表（每个单元 = 一个款号 + 其一张或多张图）
     :param out: 产出路径
     :return: ``(拼图路径, {编号: 款号})``
     """
@@ -422,6 +613,129 @@ def _normalize_label(raw: str) -> str:
     return text.strip()
 
 
+@dataclass(frozen=True, slots=True)
+class VisualParse:
+    """三合一输出的解析结果（款号 + 封面帧 + 画面语义）。
+
+    ADR-038 决策 5：一次调用三合一。**封面帧帧号 → 秒的映射由代码算**
+    （帧号 F_n → 第 n-1 秒），**不由模型报秒**。
+
+    :param assignment: 款号归属（``Confirmed`` / ``NeedsConfirm``）
+    :param confidence: 模型自报的置信度（高/中/低）
+    :param reason: **证据链**（图A 特征 ↔ 图B 特征逐一对应）
+    :param video_description: 画面语义（这件衣服是什么）
+    :param selected_frames: 模型自选的优帧帧号（1-based）
+    :param cover_frame: 模型自选的封面帧帧号（1-based）
+    :param cover_sec: 封面帧对应的秒（**代码换算**，非模型输出）
+    :param cover_desc: 选这帧当封面的理由
+    :param no_match: 模型明确判「无匹配」
+    """
+
+    assignment: SkuAssignment
+    confidence: str
+    reason: str = ""
+    video_description: str = ""
+    selected_frames: tuple[int, ...] = ()
+    cover_frame: int | None = None
+    cover_sec: float | None = None
+    cover_desc: str = ""
+    no_match: bool = False
+
+
+def _parse_frame_no(raw: Any) -> int | None:
+    """把模型给的帧号解析成 1-based 整数。
+
+    模型可能回 ``"F3"`` / ``"3"`` / ``3`` ⇒ 统一成 ``3``。
+
+    ⚠️ **帧号 → 秒的映射不归模型管**（ADR-038 决策 5）——
+    这里只解析编号，秒由 :func:`frame_no_to_sec` 换算。
+
+    :return: 帧号（1-based）；解析不出来返回 ``None``
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        value = int(raw)
+        return value if value >= 1 else None
+    text = str(raw).strip()
+    match = re.search(r"\d+", text)
+    if match is None:
+        return None
+    value = int(match.group(0))
+    return value if value >= 1 else None
+
+
+def frame_no_to_sec(frame_no: int | None, *, interval: float = 1.0) -> float | None:
+    """帧号 → 秒（**代码换算**，ADR-038 决策 5）。
+
+    抽帧间隔 ``interval``、起点 0s ⇒ **帧号 F_n 对应第 (n-1)×interval 秒**。
+    默认间隔 1s（ADR-038 决策 2）⇒ F_n = 第 n-1 秒。
+
+    :param frame_no: 1-based 帧号
+    :param interval: 抽帧间隔（秒）。**加密重跑**时是 0.5s ⇒ 映射同步变密
+    :return: 秒；``frame_no`` 为 ``None`` 时返回 ``None``
+    """
+    if frame_no is None:
+        return None
+    return float(max(0, frame_no - 1) * interval)
+
+
+def parse_visual_response(
+    raw: str,
+    codes: dict[str, str],
+    *,
+    top_candidates: int = 3,
+    frame_interval: float = 1.0,
+) -> VisualParse:
+    """解析三合一输出（ADR-038 决策 5）。
+
+    **款号归属逻辑沿用 :func:`parse_match_response`**（代数类型不变），
+    额外解析：
+
+    - ``selected_frames``：模型自选的优帧帧号
+    - ``视频中商品描述``：画面语义
+    - ``cover_frame``：封面帧帧号 → **代码换算成秒**
+    - ``理由``：证据链
+
+    :param frame_interval: 本次抽帧间隔（秒）—— 帧号 → 秒的换算要用它
+    :raises MatchError: 输出无法解析为 JSON
+    """
+    payload = _extract_json(raw)
+    if payload is None:
+        raise MatchError(f"模型输出无法解析为 JSON：{raw[:200]}")
+
+    assignment, confidence = _assignment_from_payload(
+        payload,
+        codes,
+        top_candidates=top_candidates,
+    )
+
+    selected: list[int] = []
+    raw_frames = payload.get("selected_frames") or []
+    if isinstance(raw_frames, (str, int)):
+        raw_frames = [raw_frames]
+    for item in raw_frames:
+        no = _parse_frame_no(item)
+        if no is not None and no not in selected:
+            selected.append(no)
+
+    cover_frame = _parse_frame_no(payload.get("cover_frame"))
+
+    return VisualParse(
+        assignment=assignment,
+        confidence=confidence,
+        reason=str(payload.get("理由", "") or "").strip(),
+        video_description=str(payload.get("视频中商品描述", "") or "").strip(),
+        selected_frames=tuple(selected),
+        cover_frame=cover_frame,
+        cover_sec=frame_no_to_sec(cover_frame, interval=frame_interval),
+        cover_desc=str(payload.get("cover_desc", "") or "").strip(),
+        no_match=_as_bool(payload.get("若无匹配", False)),
+    )
+
+
 def parse_match_response(
     raw: str,
     codes: dict[str, str],
@@ -446,9 +760,38 @@ def parse_match_response(
     payload = _extract_json(raw)
     if payload is None:
         raise MatchError(f"模型输出无法解析为 JSON：{raw[:200]}")
+    return _assignment_from_payload(payload, codes, top_candidates=top_candidates)
 
+
+def _as_bool(raw: Any) -> bool:
+    """把模型给的「是/否」解析成布尔。
+
+    ⚠️ **不能直接用 ``bool()``** —— 模型可能回字符串 ``"false"`` / ``"否"``，
+    而非空字符串在 Python 里就是 True ⇒ 「明确说不是」会被读成「是」。
+
+    :param raw: 原始值（布尔 / 字符串 / 数字）
+    """
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    text = str(raw).strip().lower()
+    if text in ("false", "no", "否", "无", "0", ""):
+        return False
+    if text in ("true", "yes", "是", "有", "1"):
+        return True
+    return bool(text)
+
+
+def _assignment_from_payload(
+    payload: dict[str, Any],
+    codes: dict[str, str],
+    *,
+    top_candidates: int = 3,
+) -> tuple[SkuAssignment, str]:
+    """从已解析的 JSON 里取款号归属（判定规则见 :func:`parse_match_response`）。"""
     confidence = str(payload.get("置信度", "") or "")
-    no_match = bool(payload.get("若无匹配", False))
+    no_match = _as_bool(payload.get("若无匹配", False))
 
     picked = payload.get("候选编号") or []
     if isinstance(picked, str):
@@ -706,7 +1049,7 @@ def call_llm(
 
 def match_frames(
     frame_paths: Sequence[Path],
-    candidates: Sequence[tuple[str, Path]],
+    candidates: Sequence[CandidateUnit],
     *,
     tmp_root: Path,
     model_id: str = "MiniMax-M4",
@@ -714,15 +1057,21 @@ def match_frames(
     top_candidates: int = 3,
     candidate_pages: tuple[Path, ...] | None = None,
     codes: dict[str, str] | None = None,
+    reasoning_effort: str = "low",
+    prompt: str | None = None,
+    frame_interval: float = 1.0,
 ) -> FrameMatch:
-    """**一次调用**判定整段的款号归属。
+    """**一次调用**判定整段的款号归属 + 封面帧 + 画面语义（ADR-038 决策 5）。
 
-    :param frame_paths: 帧拼图素材（已预筛）
-    :param candidates: ``(款号, 图片路径)`` 候选
+    :param frame_paths: 帧图片路径（**已按 1s 密集抽全片**，不做物理量预筛）
+    :param candidates: 候选单元（每个 = 一个款号 + 其一张或多张图）
     :param tmp_root: 拼图落盘根（调用方负责清理）
     :param candidate_pages: **预先构建好的候选分页**。全量候选图库对所有片段是共享的，
         传进来可避免每段重建一遍（实测 168 张 × 10 段 = 10 倍重复渲染）
     :param codes: 与 ``candidate_pages`` 对应的 ``{编号: 款号}`` 映射
+    :param reasoning_effort: 思考档位。**默认 low** —— 降耗主杠杆（见模块头注释）
+    :param prompt: 覆盖默认 prompt（离线验证/回归用）
+    :param frame_interval: 本次抽帧间隔（秒）—— 帧号 → 秒换算要用它
     :raises MatchError: 调用失败或输出不可解析
     """
     if not frame_paths or not candidates:
@@ -736,7 +1085,7 @@ def match_frames(
     all_codes = dict(codes)
 
     parts: list[dict[str, Any]] = [
-        {"type": "text", "text": sanitize_for_llm(MATCH_PROMPT)},
+        {"type": "text", "text": sanitize_for_llm(prompt or MATCH_PROMPT)},
         {"type": "text", "text": "【图A 视频帧】"},
         {"type": "image_url", "image_url": {"url": _b64_image(frame_grid)}},
     ]
@@ -744,11 +1093,28 @@ def match_frames(
         parts.append({"type": "text", "text": f"【图B 候选商品图 第{index + 1}页】"})
         parts.append({"type": "image_url", "image_url": {"url": _b64_image(page)}})
 
-    raw = call_llm(parts, model_id=model_id, max_tokens=max_tokens)
-    assignment, confidence = parse_match_response(raw, all_codes, top_candidates=top_candidates)
+    raw = call_llm(
+        parts,
+        model_id=model_id,
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+    )
+    parsed = parse_visual_response(
+        raw,
+        all_codes,
+        top_candidates=top_candidates,
+        frame_interval=frame_interval,
+    )
     return FrameMatch(
         sec=0.0,
-        assignment=assignment,
-        confidence=confidence,
+        assignment=parsed.assignment,
+        confidence=parsed.confidence,
         raw_output=raw,
+        reason=parsed.reason,
+        video_description=parsed.video_description,
+        selected_frames=parsed.selected_frames,
+        cover_frame=parsed.cover_frame,
+        cover_sec=parsed.cover_sec,
+        cover_desc=parsed.cover_desc,
+        no_match=parsed.no_match,
     )
