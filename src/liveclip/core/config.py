@@ -420,6 +420,102 @@ class PreselectConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ScoreConfig:
+    """环节 4：选片八维质量分（ADR-036 决策 3，第 1 轮校准）。
+
+    ⚠️ **本段是「运行参数」的载体，不是词库** —— 词库在
+    **STD-005 md 文档**（ADR-037 决策 1「配置方便人改，不方便代码」：
+    运行参数 → config.toml；知识数据 → md）。
+
+    **八维权重**（校准后：节奏 50% > 内容 40% > 时长 10%）：
+
+    ================  ======  ==========================================
+    维度                权重    满分线（校准值）
+    ================  ======  ==========================================
+    duration_fit        10%    30–60s = 10（**未改**）
+    selling_density    15%    ≥12 个/分（原 ≥3）
+    topic_entry        17%    <5s = 10（**未改**）
+    unit_switch        10%    3–5 个/分（原 2–4）
+    silence_ratio       8%    <3%（原 <8%）
+    selling_richness   15%    ≥10（原 ≥6；3 处 = 5）
+    strong_selling     15%    ≥60%（**未改**）
+    topic_completeness 10%    2–4 单元（**未改**）
+    ================  ======  ==========================================
+
+    :param weight_*: 八维权重。**合计应为 1.0**（探针启动时校验）。
+    :param selling_density_full: 卖点密度满分线（个/分）
+    :param selling_density_low: 卖点密度「拖」区上限（个/分），低于此恒 2 分
+    :param unit_switch_full_min: 单元切换满分区间下沿（个/分）
+    :param unit_switch_full_max: 单元切换满分区间上沿（个/分）
+    :param unit_switch_high: 单元切换「碎」区下限（个/分），高于此恒 4 分
+    :param silence_full: 气口占比满分线（比例），低于此恒 10 分
+    :param silence_low: 气口占比下限（比例），高于此恒 3 分
+    :param richness_full: 卖点丰富度满分线（并集数）
+    :param richness_base: 卖点丰富度线性段起点（并集数），此处 = 5 分
+    :param richness_base_score: 线性段起点的分数
+    :param strong_full: 强卖点占比满分线（比例）
+    :param strong_low: 强卖点占比下限（比例），低于此恒 3 分
+    :param duration_ideal_min: 时长适配理想区间下沿（秒）
+    :param duration_ideal_max: 时长适配理想区间上沿（秒）
+    :param duration_short: 短于 ideal_min 的时长得分
+    :param duration_mid_min: 中段（20–30s）得分
+    :param duration_long_decay: 超出 ideal_max 后每超 1 秒扣分
+    :param duration_long_min: 扣分递减段下沿（秒）
+    :param duration_long_max: 扣分递减段上沿（秒）
+    :param duration_long_score_max: 递减段起点分
+    :param duration_long_score_min: 递减段终点分
+    :param duration_overlong_score: 超长段固定分
+    :param entry_fast: 进题速度满分线（秒）
+    :param entry_slow: 进题速度下限（秒），超过此恒 3 分
+    :param entry_slow_score: 进题速度下限分数
+    :param freshness_*: 同款发布间隔调权（ADR-036 决策 4）——
+        「该不该发」**不混进质量分**。
+    """
+
+    weight_duration_fit: float = 0.10
+    weight_selling_density: float = 0.15
+    weight_topic_entry: float = 0.17
+    weight_unit_switch: float = 0.10
+    weight_silence_ratio: float = 0.08
+    weight_selling_richness: float = 0.15
+    weight_strong_selling: float = 0.15
+    weight_topic_completeness: float = 0.10
+
+    selling_density_full: float = 12.0
+    selling_density_low: float = 1.0
+    unit_switch_full_min: float = 3.0
+    unit_switch_full_max: float = 5.0
+    unit_switch_high: float = 6.0
+    silence_full: float = 0.03
+    silence_low: float = 0.30
+    richness_full: float = 10.0
+    richness_base: float = 3.0
+    richness_base_score: float = 5.0
+    strong_full: float = 0.60
+    strong_low: float = 0.40
+
+    duration_ideal_min: float = 30.0
+    duration_ideal_max: float = 60.0
+    duration_short: float = 4.0
+    duration_mid_min: float = 7.0
+    duration_long_decay: float = 0.2
+    duration_long_min: float = 75.0
+    duration_long_max: float = 90.0
+    duration_long_score_max: float = 7.0
+    duration_long_score_min: float = 3.0
+    duration_overlong_score: float = 2.0
+
+    entry_fast: float = 5.0
+    entry_slow: float = 20.0
+    entry_slow_score: float = 3.0
+
+    freshness_over_30_days: float = 1.0
+    freshness_15_to_30_days: float = 0.95
+    freshness_7_to_15_days: float = 0.90
+    freshness_under_7_days: float = 0.80
+
+
+@dataclass(frozen=True, slots=True)
 class PackageConfig:
     """环节 3：包装与标题覆盖（ADR-012）。
 

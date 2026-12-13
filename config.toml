@@ -413,6 +413,80 @@ weight_dur = 0.2
 # 降权不排除（排除是 R5 的活）；配合台账的 selected_count 生效
 weight_repeat = 0.3
 
+[steps.score]
+# 选片八维质量分（ADR-036 决策 3，**第 1 轮校准** 2026-12-13）+ 新鲜度调权（决策 4）。
+#
+# ⚠️ **本段是「运行参数」的载体，不是词库** —— 词库在 **STD-005 md 文档**
+# （ADR-037 决策 1「配置方便人改，不方便代码」：运行参数 → config.toml；知识数据 → md）。
+# ⚠️ **权重合计必须 = 1.0**（探针启动时校验，不对就报错停）。
+#
+# ── 八维权重（校准后：节奏 50% > 内容 40% > 时长 10%）────────────────
+weight_duration_fit = 0.10
+weight_selling_density = 0.15
+weight_topic_entry = 0.17
+weight_unit_switch = 0.10
+weight_silence_ratio = 0.08
+weight_selling_richness = 0.15
+weight_strong_selling = 0.15
+weight_topic_completeness = 0.10
+
+# ── 满分线 / 插值锚点 ──────────────────────────────────────────────
+# 卖点密度：并集数÷时长×60（个/分）。**≥12 满分**（第 1 轮从 ≥3 抬上来，
+# 原阈值远低于本场实际水平 ⇒ 42/43 撞顶、零区分度）
+selling_density_full = 12.0
+# 低于此速率恒 2 分（「拖」区）
+selling_density_low = 1.0
+
+# 单元切换：单元数÷时长×60（个/分）。**3–5 满分**（原 2–4）
+unit_switch_full_min = 3.0
+unit_switch_full_max = 5.0
+# 高于此速率恒 4 分（「碎」区）
+unit_switch_high = 6.0
+
+# 气口占比：剪掉静音÷原时长。**<3% 满分**（原 <8%；本场中位 5% ⇒ 30/43 撞顶）
+silence_full = 0.03
+# 高于此比例恒 3 分
+silence_low = 0.30
+
+# 卖点丰富度：卖点并集数。**≥10 满分**（原 ≥6）；3 处 = 5，3–10 线性
+richness_full = 10.0
+richness_base = 3.0
+richness_base_score = 5.0
+
+# 强卖点占比：强词数÷卖点并集数。**≥60% 满分**（第 1 轮未改）
+strong_full = 0.60
+# 低于此比例恒 3 分
+strong_low = 0.40
+
+# 时长适配：30–60s 满分（**第 1 轮未改**；N=60 闸门把时长全压在此区间）
+duration_ideal_min = 30.0
+duration_ideal_max = 60.0
+# <20s 恒 4 分
+duration_short = 4.0
+# 20–30s 恒 7 分
+duration_mid_min = 7.0
+# 超出 ideal_max 后每超 1 秒扣分（60–75s 段）
+duration_long_decay = 0.2
+duration_long_min = 75.0
+duration_long_max = 90.0
+duration_long_score_max = 7.0
+duration_long_score_min = 3.0
+# >90s 恒 2 分
+duration_overlong_score = 2.0
+
+# 进题速度：第一个卖点出现点。**<5s 满分**（第 1 轮未改）
+entry_fast = 5.0
+# >此秒数恒 3 分
+entry_slow = 20.0
+entry_slow_score = 3.0
+
+# ── 调权层（同款发布间隔，ADR-036 决策 4）──────────────────────────
+# ⚠️ **不混进质量分** —— 「该不该发」是独立判断
+freshness_over_30_days = 1.0
+freshness_15_to_30_days = 0.95
+freshness_7_to_15_days = 0.90
+freshness_under_7_days = 0.80
+
 [steps.copy]
 # 环节 2.6 文案生成（ADR-016）。**0 豆级** —— 只调 MiniMax 文本
 # 判定链四级：smartedit lang → analysis._source 转写标记 → **转写文本本身**
