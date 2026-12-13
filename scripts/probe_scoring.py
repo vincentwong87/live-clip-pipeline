@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import sys
 from collections.abc import Sequence
@@ -503,6 +504,39 @@ def _load_score_config(path: Path) -> tuple[ScoreConfig, dict[str, float]]:
     return cfg, weights
 
 
+def _pick_baseline(out_dir: Path, explicit: str | None) -> Path | None:
+    """选一个**基线快照**做对比（**不自带词、只读 json**）。
+
+    ⚠️ **为什么可配置**（prompt §30）：基线是「上一轮跑出来的产物」，
+    轮次会漂（res030 → res031 → res032 → …）⇒ 写死文件名会让报告
+    永远对比一个陈旧快照。⇒ **默认取 `out_dir` 下最新的 `quality_score.res*-baseline.json`**，
+    `--baseline` 可显式指定。
+
+    :param out_dir: 产出目录
+    :param explicit: 显式指定的基线路径；``None`` = 自动挑最新
+    :return: 基线文件路径；找不到返回 ``None``
+    """
+    if explicit:
+        return Path(explicit)
+    candidates = sorted(out_dir.glob("quality_score.res*-baseline.json"))
+    if not candidates:
+        return None
+    # 文件名形如 quality_score.res032-baseline.json ⇒ 按 resNNN 排序取最大
+    def res_key(path: Path) -> int:
+        match = re.search(r"res(\d+)", path.name)
+        return int(match.group(1)) if match else -1
+
+    return max(candidates, key=res_key)
+
+
+def _baseline_label(path: Path | None) -> str:
+    """基线文件名 → 人类可读的标签（报告里用）。"""
+    if path is None:
+        return "（无基线）"
+    match = re.search(r"res(\d+)", path.name)
+    return f"RES-{match.group(1)}" if match else path.name
+
+
 def run(args: argparse.Namespace) -> int:
     checklist_path = Path(args.checklist)
     evidence_dir = Path(args.evidence)
@@ -686,9 +720,9 @@ def run(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
 
-    baseline_path = out_dir / "quality_score.res030-baseline.json"
+    baseline_path = _pick_baseline(out_dir, args.baseline)
     baseline = None
-    if baseline_path.exists():
+    if baseline_path is not None and baseline_path.exists():
         baseline = _read_json(baseline_path)
 
     _write_report(
@@ -701,6 +735,7 @@ def run(args: argparse.Namespace) -> int:
         weak_words,
         weights,
         baseline,
+        _baseline_label(baseline_path),
     )
     _print_summary(rows, ledger_note, max_group_duration, weights)
     print(f"\n质量分落盘 → {score_path}")
@@ -733,6 +768,7 @@ def _write_report(
     weak_words: Sequence[str],
     weights: dict[str, float],
     baseline: dict[str, Any] | None = None,
+    baseline_label: str = "（无基线）",
 ) -> None:
     """分数分布报告（markdown）。"""
     dim_keys = list(weights)
@@ -760,14 +796,14 @@ def _write_report(
     lines.append(f"| **极差（max−min）** | **{max(quality) - min(quality):.2f}** | {max(final) - min(final):.2f} |")
     lines.append("")
 
-    # ── vs 基线（RES-030）对比 ──
+    # ── vs 基线对比 ──
     if baseline:
         base_rows = baseline.get("scores") or []
         if base_rows:
             base_quality = [r["quality_score"] for r in base_rows]
-            lines.append("### 1b. vs RES-030 基线（阈值第 1 轮校准 + 词库三分类）")
+            lines.append(f"### 1b. vs {baseline_label} 基线")
             lines.append("")
-            lines.append("| 指标 | RES-030 | 本轮 | 变化 |")
+            lines.append(f"| 指标 | {baseline_label} | 本轮 | 变化 |")
             lines.append("|---|---|---|---|")
             lines.append(
                 f"| min | {min(base_quality):.2f} | {min(quality):.2f} | "
@@ -927,19 +963,24 @@ def _write_report(
             bs = sum(len(r.get("strong_hits", [])) for r in base_rows)
             bwk = sum(len(r.get("weak_hits", [])) for r in base_rows)
             bu = sum(len(r.get("unmatched_words", [])) for r in base_rows)
+            bc = sum(len(r.get("carrier_hits", [])) for r in base_rows)
             lines.append("")
-            lines.append("**vs RES-030**（旧表无载体词类，载体词被算进强词）：")
+            lines.append(f"**vs {baseline_label}**（词库四类命中对比）：")
             lines.append("")
-            lines.append("| 类别 | RES-030 | 本轮 | 变化 |")
+            lines.append(f"| 类别 | {baseline_label} | 本轮 | 变化 |")
             lines.append("|---|---|---|---|")
             lines.append(
                 f"| 强词 | {bs}（{bs / bw * 100:.1f}%） | "
                 f"{total_strong}（{total_strong / total_words * 100:.1f}%） | "
                 f"{total_strong - bs:+d} |"
             )
+            # ⚠️ **基线可能没有载体词类**（RES-030 之前载体词混在强词里）
             lines.append(
-                f"| 载体词 | —（混在强词里） | {total_carrier}"
-                f"（{total_carrier / total_words * 100:.1f}%） | 拆出 |"
+                f"| 载体词 | "
+                f"{f'{bc}（{bc / bw * 100:.1f}%）' if bc else '—（混在强词里）'} | "
+                f"{total_carrier}"
+                f"（{total_carrier / total_words * 100:.1f}%） | "
+                f"{f'{total_carrier - bc:+d}' if bc else '拆出'} |"
             )
             lines.append(
                 f"| 弱词 | {bwk} | {total_weak} | {total_weak - bwk:+d} |"
@@ -1029,6 +1070,14 @@ def main() -> int:
         "--now",
         default="2026-12-13T12:21:00+08:00",
         help="计算发布间隔用的「现在」时间（ISO 8601）",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help=(
+            "基线快照路径（json）。默认取 --out 下最新的 "
+            "quality_score.res*-baseline.json（轮次会漂，写死会对比陈旧快照）"
+        ),
     )
     args = parser.parse_args()
     return run(args)
