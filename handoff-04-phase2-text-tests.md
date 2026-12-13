@@ -821,6 +821,58 @@ ASR 句是**语义块**（实测 5–16s）不是声学边界 ⇒「句间长停
 会改排名 ⇒ 届时**按 §红线「03 改实现导致测试红时整理 proposal 交回」处理**，
 不要直接改断言。
 
+## 十四、2026-12-13 下午新增：**`subcopy.run()` 的 `only_styles` 参数**（prompt §31，RES-034）
+
+> 本轮生产代码改动只有一处（`run()` 多一个关键字参数 + 一处过滤），
+> **现有测试不受影响**（pytest 仍全绿）。但**这个参数没有任何回归点** ——
+> 组号口径一旦搞错（比如误转 0-based、或过滤位置放错），
+> **会静默跑错组**（真实烧 LLM 钱），所以必须补测。
+
+**AF-1 `subcopy.run(only_styles=...)` 的过滤行为**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S31-01 | `only_styles=None` | **全跑**（与改动前行为完全一致 ⇒ 回归点） |
+| T-S31-02 | `only_styles=[3, 15, 18, 22, 42]` | **只留这 5 组**（`style_index` 精确匹配） |
+| T-S31-03 | **过滤位置** | 断言过滤发生在**孤组过滤之后** ⇒ 孤组仍然被丢弃并落 `orphan_groups.json`（**不能因为筛了就跳过孤组判定**） |
+| T-S31-04 | **口径不重排** | 传入 `[42]` ⇒ 产出 `style_index == 42`，**不是 0**（防 0-based 误转） |
+| T-S31-05 | **不重排顺序** | 传入 `[22, 3]` ⇒ 产出仍是**升序**（`style_index` 排序），**不是按传入顺序** |
+| T-S31-06 | 组号不存在 | `only_styles=[999]` ⇒ **`HardFailure`**（不是静默跑 0 组、不是静默跑全部） |
+| T-S31-07 | 空列表 `[]` | 语义 = **筛不出任何组 ⇒ HardFailure**（与 999 同理；**注意 `None` 与 `[]` 语义不同**） |
+| T-S31-08 | **聚类口径不变** | 同一输入下，`only_styles=None` 与 `only_styles=[全部组号]` 产出的**每个组的 content 完全相同**（证明过滤只减工作量、不改产出逻辑） |
+
+**AF-2 `run_step.py --only-styles` 的参数解析**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S31-09 | `--only-styles 42,15,3` | ⇒ `[42, 15, 3]`（逗号分隔 → `list[int]`） |
+| T-S31-10 | `--only-styles "42, 15, 3"` | ⇒ `[42, 15, 3]`（容忍空格） |
+| T-S31-11 | `--only-styles 42,,15` | ⇒ `[42, 15]`（跳过空段） |
+| T-S31-12 | `--only-styles 42,42,15` | ⇒ `[42, 15]`（**去重**，不重复跑、不重复付费） |
+| T-S31-13 | `--only-styles abc` | ⇒ **HardFailure**「不是整数」 |
+| T-S31-14 | `--only-styles ""`（空串） | ⇒ `None`（= 不筛） |
+| T-S31-15 | `--only-styles` 未传 | ⇒ `None`（= 不筛） |
+| T-S31-16 | **非 subcopy 步骤 + `--only-styles`** | ⇒ **HardFailure**「只支持 subcopy 步骤」（防「传了没效果还以为筛过了」） |
+
+**AF-3 数据源布局（回归，防回退到旧布局）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S31-17 | `Workspace.segments` 路径 | = `data/sessions/<id>/segments`（**2.0 场次内聚**，ADR-018 决策 9 方案 B）—— **不是** `data/segments/` |
+| T-S31-18 | `subcopy.run()` 读的三个文件 | 断言只读 `analysis_llm.json` / `transcript.json` / `plan.json`（**不读** `dense.json` / `analysis.json` / `analysis_seg*.json`）—— 21-style 旧数据不得混入 |
+| T-S31-19 | **切组口径与打分一致** | 断言 `config.toml [steps.subcopy]` 的 `group_gap_seconds` / `max_group_duration` 与打分探针（`probe_scoring.py`）用的是**同一组值**（50.0 / 60.0）⇒ `style_index` 口径才可比 |
+
+**AF-4 Top5 文案产出快照（RES-034）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S31-20 | 5 组产出 | `copy.json` 恰 **5** 条，`style_index` = `[3, 15, 18, 22, 42]` |
+| T-S31-21 | **组号口径端到端** | 断言产出的 `style_index` **集合** == 打分 `quality_score.json` 的 Top5 `group_id` 集合（**跨产物口径一致**） |
+| T-S31-22 | 封面禁词 | 5 条 title **零命中**（STD-005 §4.5）⇒ `risk_flags` 全空 |
+| T-S31-23 | basis 越界 | 16 条 basis **零越界**（落组区间内） |
+| T-S31-24 | 标题长度 / 话题数 | 全部 ≤ `title_max_chars`（40）/ 在 `hashtag_min~max`（2–5）内 |
+| T-S31-25 | **组 3 超时标注** | 断言组 3 的成片时长 **62.31s > 60s** 且质检档为 ❌（**回归点**：改阈值/改闸门后此断言会红 ⇒ 届时按「03 改实现导致测试红 → 整理 proposal 交回」处理，**不要直接改断言**） |
+
 ## 八、边界
 
 - 03 **不写、不改** `tests/` 下任何文件（项目约定：03 只写实现，测试归 04）。
