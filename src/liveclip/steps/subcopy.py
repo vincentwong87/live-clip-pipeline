@@ -113,6 +113,7 @@ def run(
     *,
     client: UsageClient | None = None,
     dry_run: bool = False,
+    only_styles: list[int] | None = None,
 ) -> StepOutcome:
     """跑一遍**相邻组级**文案生成（阶段 2 · 文字侧）。
 
@@ -122,6 +123,11 @@ def run(
     :param client: LLM 客户端（``(prompt) -> (文本, usage)``）。
         ``None`` ⇒ 用 MiniMax 既有客户端。**注入口**——供离线验证与测试使用。
     :param dry_run: True 时**不调 LLM、不落盘**，只打印将要生成什么
+    :param only_styles: **只跑这几组**（``None`` = 全跑）。组号口径 =
+        ``style_index`` **==** 打分 ``quality_score.json`` 的 ``group_id``。
+        生效位置：**孤组过滤之后、LLM 循环之前** ⇒ 省的是 LLM 调用次数。
+        ⚠️ 走的是「**只减工作量、不改产出逻辑**」的路子 —— 聚类/孤组判定
+        仍跑全场，**保证选中的组拿到的是全场口径下同一个组**（不因缩量而变）。
     """
     seg_dir = ws.segments
     analysis_path = seg_dir / "analysis_llm.json"
@@ -219,6 +225,33 @@ def run(
         raise HardFailure(
             f"聚类后 {len(groups)} 个组**全部是孤组**（卖点并集 < "
             f"{cfg.top_selling_points}）—— 无可产出的文案"
+        )
+
+    # ── 只跑选中的组（§25 决策 3 / prompt §31.2）────────────────────
+    # ⚠️ **位置必须在孤组过滤之后、LLM 循环之前** —— 孤组先丢（不产文案），
+    # 再按选中的组缩量 ⇒ **省的是 LLM 调用次数**，不是切组逻辑。
+    # ⚠️ **组号口径**：`style_index` **==** 打分 `quality_score.json` 的
+    # `group_id`（`probe_scoring.py` 已确认）⇒ 直接匹配，**不重排、不转 0-based**。
+    if only_styles is not None:
+        wanted = set(only_styles)
+        before = len(kept_groups)
+        kept_groups = tuple(
+            g for g in kept_groups if g.style_index in wanted
+        )
+        if not kept_groups:
+            raise HardFailure(
+                f"only_styles={sorted(wanted)} 指定的组**一个都不在可产出的组里**"
+                f"（聚类得 {len(groups)} 组、孤组过滤后 {before} 组）—— "
+                "请核对组号口径（style_index == quality_score.json 的 group_id）"
+            )
+        report.warning(
+            "subcopy",
+            "only_styles",
+            f"**只跑选中的 {len(kept_groups)} 组**（only_styles={sorted(wanted)}）"
+            f"｜过滤前 {before} 组 ⇒ 少 {before - len(kept_groups)} 次 LLM 调用",
+            requested=sorted(wanted),
+            kept_before=before,
+            kept_after=len(kept_groups),
         )
 
     materials, empty = build_style_inputs(

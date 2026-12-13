@@ -74,6 +74,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="列出已注册步骤后退出",
     )
+    parser.add_argument(
+        "--only-styles",
+        default=None,
+        help=(
+            "只跑选中的组（逗号分隔，如 42,15,3,22,18）。"
+            "**仅 subcopy 步骤支持**。组号口径 = style_index == "
+            "quality_score.json 的 group_id（不重排、不转 0-based）"
+        ),
+    )
     return parser
 
 
@@ -138,6 +147,15 @@ def _dispatch(
 
         assert isinstance(cfg, DownloadConfig)  # 类型收窄，非运行时校验
         return download.run(ws, cfg, report, replay_id=args.replay, url=args.url)
+
+    # ⚠️ **--only-styles 只对 subcopy 生效**（prompt §31.2）——其它步骤
+    # 忽略该参数（不静默接受 ⇒ 传了没效果会让人以为筛过了）。
+    only_styles = _parse_only_styles(args.only_styles)
+    if only_styles is not None and args.step != "subcopy":
+        raise HardFailure(
+            f"--only-styles 只支持 subcopy 步骤（当前步骤 = {args.step}）"
+        )
+
     fn = STEPS[args.step]
     if args.dry_run:
         # ⚠️ 只有支持 dry_run 的步骤才有「不调 LLM、不落盘」的语义 ——
@@ -145,8 +163,57 @@ def _dispatch(
         from liveclip.steps import subcopy
 
         if args.step == "subcopy":
-            return subcopy.run(ws, cfg, report, dry_run=True)  # type: ignore[arg-type]
+            return subcopy.run(  # type: ignore[arg-type]
+                ws,
+                cfg,
+                report,
+                dry_run=True,
+                only_styles=only_styles,
+            )
+    if args.step == "subcopy":
+        from liveclip.steps import subcopy
+
+        return subcopy.run(  # type: ignore[arg-type]
+            ws,
+            cfg,
+            report,
+            only_styles=only_styles,
+        )
     return fn(ws, cfg, report)
+
+
+def _parse_only_styles(raw: str | None) -> list[int] | None:
+    """``--only-styles "42,15,3"`` → ``[42, 15, 3]``。
+
+    ⚠️ **不做 0-based 转换、不重排、不去重** —— 组号口径 =
+    ``style_index`` **==** 打分 ``quality_score.json`` 的 ``group_id``
+    （prompt §31.2）。只去重（同一个组号写两遍不该跑两次）。
+
+    :param raw: 逗号分隔字符串；``None``/空 ⇒ ``None``（不筛）
+    :raises HardFailure: 存在非整数项
+    """
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    out: list[int] = []
+    for piece in text.split(","):
+        token = piece.strip()
+        if not token:
+            continue
+        try:
+            value = int(token)
+        except ValueError as exc:
+            raise HardFailure(
+                f"--only-styles 的 {token!r} 不是整数（格式：逗号分隔的组号，"
+                "如 42,15,3,22,18）"
+            ) from exc
+        if value not in out:
+            out.append(value)
+    if not out:
+        raise HardFailure(f"--only-styles 解析后为空（原始值 {raw!r}）")
+    return out
 
 
 def _write_report(report: ReportWriter, path: Path | None) -> None:
