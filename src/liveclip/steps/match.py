@@ -19,8 +19,8 @@
 
 **款号两档 mode**（ADR-038 决策 6）：
 
-- ``manual``（**默认**）：款号由人送开拍前标注（``match/manual_sku.json``），
-  **零 LLM**、零抽帧、零拼图 —— 日常开发档，不烧 MiniMax 额度
+- ``manual``（**默认**）：款号由**对话层交互标注**取得 —— 段1 出待标注清单
+  （含代表画面），段2 由对话层 AI 用 ``--apply-labels`` 回填。**零 LLM** —— 日常开发档
 - ``llm``：LLM 三合一识别（决策 1~5 全保留），失败**直接交人工**（不再自动加密重跑）
 - ⚠️ **``off`` 档已取消** —— 款号在当前流程必填（同款去重 / 选片新鲜度调权 /
   发布回填账本三处都依赖），「款号为空」是非法状态；「不烧 LLM」请用 ``manual``
@@ -46,7 +46,7 @@ from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
 from liveclip.match import Confirmed
 
-__all__ = ["run"]
+__all__ = ["parse_labels", "run"]
 
 #: 打分产物在选片目录里的相对路径（组号口径 = ``quality_score.json`` 的 ``group_id``）
 SCORING_REL = "scoring/quality_score.json"
@@ -54,8 +54,9 @@ SCORING_REL = "scoring/quality_score.json"
 #: 匹配结果落盘（选片目录内，**与选片产物同源**）
 MATCH_REL = "match/match_result.json"
 
-#: **manual 档**的人工款号标注文件（选片目录内，与匹配结果同源）
-MANUAL_SKU_REL = "match/manual_sku.json"
+#: **manual 档**的待标注清单（选片目录内，与匹配结果同源）
+#: ⚠️ **不含款号** —— 款号由段2 的 ``--apply-labels`` 参数回填（用户不碰文件）
+MANUAL_PENDING_REL = "match/manual_pending.json"
 
 #: 合法 mode 取值（``off`` 已取消 —— ADR-038 决策 6）
 VALID_MODES = ("manual", "llm", "embedding")
@@ -67,13 +68,14 @@ def run(
     report: ReportWriter,
     *,
     only_styles: list[int] | None = None,
+    labels: dict[int, str] | None = None,
 ) -> StepOutcome:
     """给选片后的 Top N 组补款号归属 + 封面帧 + 画面语义。
 
     **两档 mode**（ADR-038 决策 6）：
 
-    - ``manual``（默认）：款号由人送开拍前标注（``match/manual_sku.json``），
-      **零 LLM**、零抽帧、零拼图 —— 日常开发档，不烧 MiniMax 额度
+    - ``manual``（默认）：款号由**对话层交互标注**取得 —— 段1 出待标注清单，
+      段2 用 ``labels`` 回填。**零 LLM**、零拼图 —— 日常开发档，不烧 MiniMax 额度
     - ``llm``：LLM 三合一识别（款号 + 封面帧 + 画面语义），决策 1~5 全保留
 
     ⚠️ **``off`` 档已取消**（款号必填）；非法 mode **报错停**，不静默短路。
@@ -83,6 +85,7 @@ def run(
     :param report: 报告写入器
     :param only_styles: **只跑这几组**（``None`` = 按打分取 Top N）。
         组号口径 = ``quality_score.json`` 的 ``group_id``
+    :param labels: **段2 补标入口** —— ``{组号: 款号}``。``None`` = 段1（出清单）
     """
     if cfg.mode not in VALID_MODES:
         raise HardFailure(
@@ -97,6 +100,9 @@ def run(
             "match.mode=embedding 尚未实现（ADR-005 降为兜底，P-8 明确 Step 1 不装 "
             "embedding 依赖）。当前只支持 manual / llm"
         )
+
+    if labels is not None and cfg.mode != "manual":
+        raise HardFailure("--apply-labels 只对 manual 档有效（llm 档的款号由模型判定）")
 
     recut_dir = ws.recut
     scoring_path = recut_dir / SCORING_REL
@@ -122,6 +128,7 @@ def run(
             report,
             groups=groups,
             recut_dir=recut_dir,
+            labels=labels,
         )
 
     return _run_llm(
@@ -140,25 +147,23 @@ def _run_manual(
     *,
     groups: list[dict[str, Any]],
     recut_dir: Path,
+    labels: dict[int, str] | None = None,
 ) -> StepOutcome:
-    """**manual 档**：款号由人送开拍前标注 —— **零 LLM**（ADR-038 决策 6）。
+    """**manual 档**：款号由**对话层交互标注**取得 —— **零 LLM**（ADR-038 决策 6 二次修订）。
 
-    **不抽帧、不建候选图库、不拼图** ⇒ 零 token、零 M4 调用。
+    **两段式**：
 
-    标注文件 ``match/manual_sku.json``：``{"group42": "101-25B31", ...}``（组号 → 款号）。
-    文件不存在 ⇒ 全部落 ``manual_pending``（**不报错、不阻塞**）。
+    - **段1**（无 ``labels``）：选组 → 每组抽 1 张**代表画面** → 全落 ``manual_pending``
+      → 落 ``match_result.json`` + **待标注清单** ``match/manual_pending.json`` → 结束。
+    - **段2**（有 ``labels``）：把指定组的 assignment 改成 ``confirmed``（其余保持
+      ``manual_pending``）→ 复用 ``_dedup_by_sku`` → ``_write_result`` 落盘。
+
+    ⚠️ **用户永远不碰文件** —— 款号由对话层 AI 问用户得到，再通过 ``--apply-labels``
+    参数回填（不落中间标注文件）。异构只发生在「谁填 sku」这一个点，
+    拿到 sku 之后的下游（去重 / 落盘 / 封面）与 llm 档**完全同构**。
 
     ⚠️ **款号是禁传字段** —— 只本地读写，绝不出现在任何发给模型的文本里。
     """
-    manual_path = recut_dir / MANUAL_SKU_REL
-    manual = _load_manual_sku(manual_path)
-    if not manual:
-        report.warning(
-            "match",
-            "manual",
-            f"未找到人工标注文件 {manual_path}，全部组落「待人工标注」（不阻塞）",
-        )
-
     # 款号是否在图库里（**只告警，不改归属**）—— 人工可能写错款号，
     # 而「误匹配不可逆」是 ADR-038 的核心顾虑。零成本（读本地索引，不调 LLM）。
     known_skus = {unit.sku for unit in _candidates(ws)}
@@ -170,7 +175,7 @@ def _run_manual(
     for group in groups:
         group_id = int(group["group_id"])
         label = f"group{group_id:02d}"
-        sku = manual.get(group_id, "")
+        sku = (labels or {}).get(group_id, "")
         record = _to_manual_record(group, sku)
         results.append(record)
         if sku:
@@ -201,55 +206,171 @@ def _run_manual(
 
     dedup = _dedup_by_sku(results)
 
+    # 段1 才出「待标注清单」—— 段2 是补标，清单已被消化，不必重写。
+    pending_path: Path | None = None
+    if labels is None:
+        pending_path = _write_pending_list(ws, groups, recut_dir, report)
+
     out_path = _write_result(
         recut_dir,
         results,
         dedup=dedup,
         cfg=cfg,
         session_id=ws.session_id,
+        labels_source="interactive" if labels is not None else "pending",
     )
 
     _cleanup(ws.cache / "match_tmp")
 
+    artifacts = (out_path,) if pending_path is None else (out_path, pending_path)
     return StepOutcome(
         status="warn" if pending else "ok",
         exit_code=0,
-        artifacts=(out_path,),
-        message=f"人工标注档完成：已标注 {confirmed}，待人工标注 {pending}（零 LLM 调用）",
+        artifacts=artifacts,
+        message=(f"人工标注档完成：已标注 {confirmed}，待人工标注 {pending}（零 LLM 调用）"),
     )
 
 
-def _load_manual_sku(path: Path) -> dict[int, str]:
-    """读人工标注的款号表 ⇒ ``{组号: 款号}``。
+def parse_labels(raw: str) -> dict[int, str]:
+    """解析 ``--apply-labels`` 的 JSON 款号映射 ⇒ ``{组号: 款号}``。
 
-    文件不存在 / 格式不对 ⇒ 返回空表（**不报错**，全组落 ``manual_pending``）。
+    **格式**：``{"group42": "101-25B31", "18": "101-25C10"}``
+    —— 键兼容 ``"group42"`` 与 ``"42"`` 两种写法（沿用上轮的键解析逻辑，
+    只是**读参数不读文件**）。
 
-    键可以是 ``42``（数字）或 ``"group42"``（字符串）—— 两种都认。
+    ⚠️ **款号是禁传字段** —— 这里解析出来的款号只进本地 JSON，
+    绝不进入任何发给模型的文本。
+
+    :param raw: JSON 字符串（命令行原样传入）
+    :raises HardFailure: JSON 格式非法
     """
-    if not path.exists():
-        return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HardFailure(
+            f'--apply-labels 不是合法 JSON：{exc}（格式：\'{{"group42": "101-25B31"}}\'）'
+        ) from exc
     if not isinstance(payload, dict):
-        return {}
+        raise HardFailure(
+            f"--apply-labels 必须是 JSON 对象（组号 → 款号），实际是 {type(payload).__name__}"
+        )
 
     out: dict[int, str] = {}
     for key, value in payload.items():
         if not isinstance(value, str):
-            continue
+            raise HardFailure(
+                f"--apply-labels 的 {key!r} 的值必须是款号字符串，实际是 {type(value).__name__}"
+            )
         sku = value.strip()
         if not sku:
             continue
-        raw = str(key).strip()
-        if raw.lower().startswith("group"):
-            raw = raw[5:]
+        raw_key = str(key).strip()
+        if raw_key.lower().startswith("group"):
+            raw_key = raw_key[5:]
         try:
-            group_id = int(raw)
-        except ValueError:
-            continue
+            group_id = int(raw_key)
+        except ValueError as exc:
+            raise HardFailure(
+                f'--apply-labels 的键 {key!r} 不是合法组号（应为 42 或 "group42"）'
+            ) from exc
         out[group_id] = sku
+    return out
+
+
+def _pick_representative_frame(
+    ws: Workspace,
+    video: Path,
+    group_id: int,
+) -> Path | None:
+    """抽**一张代表画面**（**等间隔取中点帧**，零 LLM、零 M4）。
+
+    ⚠️ **不做任何自动挑帧算法**（用户 2026-12-14 明确指示：「我看视频就行，
+    你不用帮我挑选帧，你也选不好」）—— 款号由人看视频判断，
+    脚本只负责给出「一条组 → 一张画面」的索引。
+
+    **为什么不做「物理量挑清晰帧」**（实测反证）：边缘密度（清晰度代理）会被
+    **高纹理画面**带偏 —— 42 组前 40s 是干花装饰（边缘密度 13.7~14.5）比衣服
+    本身（11.7~12.3）还锐 ⇒ 清晰度峰值落在装饰段而非商品段，用户拿到的画面
+    **认不出是哪款**，反而干扰标注。色彩离群度、中心边缘密度比也都验过，
+    同样不可靠 ⇒ 交给人眼。
+
+    :return: 代表画面路径；抽不出时返回 ``None``
+    """
+    from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
+    from liveclip.core.probe import ProbeError, probe
+
+    try:
+        info = probe(video)
+    except ProbeError:
+        return None
+
+    sec = max(0.0, info.duration_seconds / 2.0)
+
+    out_dir = ws.recut / "match" / "frames"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"group{group_id:02d}.jpg"
+    try:
+        run_ffmpeg(
+            [
+                "-ss",
+                f"{sec:.3f}",
+                "-i",
+                str(video),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                "-y",
+                str(out),
+            ],
+            timeout=300.0,
+        )
+    except FfmpegError:
+        return None
+    return out if out.exists() else None
+
+
+def _write_pending_list(
+    ws: Workspace,
+    groups: list[dict[str, Any]],
+    recut_dir: Path,
+    report: ReportWriter,
+) -> Path:
+    """落**待标注清单** ``match/manual_pending.json``（段1 产物）。
+
+    内容 = ``[{group_id, final_score, frame}]`` —— 供对话层 AI 读出来
+    逐条展示代表画面、问用户「这条是哪款」。
+
+    ⚠️ **只落一份清单，不落款号** —— 款号由段2 通过 ``--apply-labels`` 回填，
+    用户与 AI 之间不需要任何中间标注文件。
+    """
+    items: list[dict[str, Any]] = []
+    for group in groups:
+        group_id = int(group["group_id"])
+        video = recut_dir / f"group{group_id:02d}_素材.mp4"
+        if not video.exists():
+            video = recut_dir / f"group{group_id}_素材.mp4"
+        frame = ""
+        if video.exists():
+            picked = _pick_representative_frame(ws, video, group_id)
+            frame = str(picked) if picked else ""
+        items.append(
+            {
+                "group_id": group_id,
+                "final_score": group.get("final_score"),
+                "frame": frame,
+            }
+        )
+
+    out = recut_dir / MANUAL_PENDING_REL
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    report.success(
+        "match",
+        "pending_list",
+        f"待标注清单已落 {out}（{len(items)} 组，供对话层问用户取款号）",
+        path=str(out),
+    )
     return out
 
 
@@ -661,6 +782,7 @@ def _write_result(
     dedup: dict[str, Any],
     cfg: MatchConfig,
     session_id: str,
+    labels_source: str = "",
 ) -> Path:
     """落匹配结果（选片目录内 ``match/match_result.json``）。"""
     # 汇总 token 用量（成本对账用）—— manual 档恒为 0
@@ -678,6 +800,9 @@ def _write_result(
         "model": cfg.model,
         "params": {
             "mode": cfg.mode,
+            # 款号来源标记：manual 档「pending」= 段1 出清单待标注；
+            # 「interactive」= 段2 交互补标已回填。llm 档为空。
+            "labels_source": labels_source,
             "top_n": cfg.top_n,
             "frame_interval": cfg.frame_interval,
             "retry_frame_interval": cfg.retry_frame_interval,

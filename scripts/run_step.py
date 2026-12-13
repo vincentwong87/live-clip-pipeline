@@ -31,7 +31,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from liveclip.core.config import ConfigError, load_step_config
+from liveclip.core.config import ConfigError, MatchConfig, SubCopyConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE, HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
@@ -81,6 +81,16 @@ def build_parser() -> argparse.ArgumentParser:
             "只跑选中的组（逗号分隔，如 42,15,3,22,18）。"
             "**支持 subcopy 与 match 步骤**。组号口径 = style_index == "
             "quality_score.json 的 group_id（不重排、不转 0-based）"
+        ),
+    )
+    parser.add_argument(
+        "--apply-labels",
+        default=None,
+        help=(
+            "**match 步骤专用**：交互标注的款号映射（JSON），"
+            '如 \'{"group42": "101-25B31"}\'。'
+            "带此参数 = 段2（补标回填）；不带 = 段1（出待标注清单）。"
+            '键兼容 "42" 与 "group42"'
         ),
     )
     return parser
@@ -152,9 +162,11 @@ def _dispatch(
     # 其它步骤忽略该参数（不静默接受 ⇒ 传了没效果会让人以为筛过了）。
     only_styles = _parse_only_styles(args.only_styles)
     if only_styles is not None and args.step not in ("subcopy", "match"):
-        raise HardFailure(
-            f"--only-styles 只支持 subcopy / match 步骤（当前步骤 = {args.step}）"
-        )
+        raise HardFailure(f"--only-styles 只支持 subcopy / match 步骤（当前步骤 = {args.step}）")
+
+    # ⚠️ **--apply-labels 只对 match 生效**（manual 档段2 补标入口）。
+    if args.apply_labels is not None and args.step != "match":
+        raise HardFailure(f"--apply-labels 只支持 match 步骤（当前步骤 = {args.step}）")
 
     fn = STEPS[args.step]
     if args.dry_run:
@@ -163,7 +175,8 @@ def _dispatch(
         from liveclip.steps import subcopy
 
         if args.step == "subcopy":
-            return subcopy.run(  # type: ignore[arg-type]
+            assert isinstance(cfg, SubCopyConfig)  # 类型收窄，非运行时校验
+            return subcopy.run(
                 ws,
                 cfg,
                 report,
@@ -173,7 +186,8 @@ def _dispatch(
     if args.step == "subcopy":
         from liveclip.steps import subcopy
 
-        return subcopy.run(  # type: ignore[arg-type]
+        assert isinstance(cfg, SubCopyConfig)  # 类型收窄，非运行时校验
+        return subcopy.run(
             ws,
             cfg,
             report,
@@ -182,11 +196,16 @@ def _dispatch(
     if args.step == "match":
         from liveclip.steps import match as match_step
 
-        return match_step.run(  # type: ignore[arg-type]
+        assert isinstance(cfg, MatchConfig)  # 类型收窄，非运行时校验
+        labels = None
+        if args.apply_labels is not None:
+            labels = match_step.parse_labels(args.apply_labels)
+        return match_step.run(
             ws,
             cfg,
             report,
             only_styles=only_styles,
+            labels=labels,
         )
     return fn(ws, cfg, report)
 
@@ -215,8 +234,7 @@ def _parse_only_styles(raw: str | None) -> list[int] | None:
             value = int(token)
         except ValueError as exc:
             raise HardFailure(
-                f"--only-styles 的 {token!r} 不是整数（格式：逗号分隔的组号，"
-                "如 42,15,3,22,18）"
+                f"--only-styles 的 {token!r} 不是整数（格式：逗号分隔的组号，如 42,15,3,22,18）"
             ) from exc
         if value not in out:
             out.append(value)
