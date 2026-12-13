@@ -1191,3 +1191,41 @@ dry-run 数据回来由 02 拍死后再正式实现（RES-021 §5「不抢跑」
 
 交回时重点说明：① Top10/Bottom10 组号变化；② 11 组无强词的归属变化（归弱 vs 仍无）；
 ③ 「文化故事」子类命中数；④ 值域枚举是否同步加了「强·文化故事」。
+
+---
+
+## 31. 追加指令（2026-12-13 14:52，02 拍板 —— 选片拆两步 + 只跑选中的 B 文案）
+
+### 31.1 定案（用户 14:50「我在外面，不在电脑前」→ 14:52「继续推进」）
+
+用户不在电脑前（不能看视频选片），选片拆成两步，把「不依赖看视频」的环节先跑完：
+
+1. **打分自动预选 Top5**（`42 / 15 / 3 / 22 / 18`，按 `final_score` 降序）—— 预排序缩量，
+   **不破「放行权在人」红线**（最终开拍 + 发布仍等用户拍，需求定案 #5 不动）。
+2. **跑 B 文案**（纯文字产出，用户手机可看，不依赖看视频）。
+3. **开拍** —— 等用户回电脑前确认（真金白银 + 不可逆）。
+
+### 31.2 实现：`subcopy.run()` 加 `only_styles` 参数
+
+- `run()` 加可选参数 `only_styles: list[int] | None = None`，位置在**孤组过滤
+  （`split_orphan_groups`）之后、LLM 循环之前**：
+  `if only_styles is not None: kept_groups = [g for g in kept_groups if g.style_index in only_styles]`。
+- **组号口径**：`style_index` == 打分 `quality_score.json` 的 `group_id`（`probe_scoring.py`
+  L671 已确认），别搞错成 0-based 或重排。
+- **入口透传**：`scripts/run_step.py` 加 `--only-styles 42,15,3,22,18`（逗号分隔 → list[int]）。
+- ⚠️ 这是**正式落**（「只跑选中的」本就是 §25 决策 3 的设计意图），补测 proposal 交 04。
+
+### 31.3 跑 B 文案（Top5，Flash+low）
+
+- `only_styles = [42, 15, 3, 22, 18]`，产出 `copy.json`（5 组文案）+ `copy_usage.json`（token 用量）。
+- 模型 = `MiniMax-M3.1-Flash` + `reasoning_effort=low`（config 已定档，**别改**）。
+- 组 3 超时（62.3s）**照常跑文案**，但在报告里单独标注「超 60s、用户回来决定要不要」。
+- 文案产出后**过封面禁词质检**（title 层 `scan_cover_forbidden`），命中的标 `risk_flags`。
+
+### 31.4 红线
+
+1. **只跑 Top5**（`only_styles=[42,15,3,22,18]`），**不跑全部 43 组**（§25 决策 3：文案只给选中的跑）。
+2. 模型/档位用 config 现值，不擅自改。
+3. **不碰开拍**（出片等用户回来）。
+4. 补测 proposal 交 04，不自己改 `tests/`。
+5. 结果落 research（RES-034），交用户**手机 review 文案**（5 条标题 + 描述 + 超时标注）。
