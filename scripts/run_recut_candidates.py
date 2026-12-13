@@ -52,7 +52,7 @@ from liveclip.copy import (  # noqa: E402
     split_orphan_groups,
 )
 from liveclip.core.config import TrimConfig, load_step_config  # noqa: E402
-from liveclip.glossary import load_cover_forbidden  # noqa: E402
+from liveclip.glossary import load_cover_forbidden, load_style_switch_words  # noqa: E402
 from liveclip.subclip import SentenceSpan  # noqa: E402
 from liveclip.trim_silence import (  # noqa: E402
     SilenceParams,
@@ -74,25 +74,12 @@ DEFAULT_SOURCE = (
 #: 但**本地留存**）。
 DEFAULT_OUT = REPO / "data/recut/s25"
 
-#: **换款词初值**（⚠️ 待用户校准 —— ADR-011 §5 记「换款话术待用户提供」）
+#: **换款词** —— 已**收编进全局词库** `liveclip.glossary`（ADR-036 决策 5）。
 #:
-#: ⚠️ **这是初值，不是权威词表** —— 只用来标「需人看」，**不自动淘汰**。
-#: 命中任一词 ⇒ 该组可能混进了别的款 ⇒ 人工复核。
-STYLE_SWITCH_WORDS: tuple[str, ...] = (
-    "第一款",
-    "第二款",
-    "第三款",
-    "第四款",
-    "换个款式",
-    "换一款",
-    "另外一款",
-    "其他款式",
-    "别的款式",
-    "再看一个",
-    "我们看下一个",
-    "这个是另一个",
-    "不同款式",
-)
+#: ⚠️ **本模块保留同名常量做兼容**（不破坏现有调用方），
+#: 但**权威源在 glossary.py** ⇒ 换词只改一处。
+#: ⚠️ 初值待用户校准（ADR-011 §5 记「换款话术待用户提供」）。
+STYLE_SWITCH_WORDS: tuple[str, ...] = load_style_switch_words()
 
 
 # ══════════════════════════════════════════════════════════════════════════
