@@ -617,6 +617,72 @@ ASR 句是**语义块**（实测 5–16s）不是声学边界 ⇒「句间长停
 | T-S27-17 | `correct_text()` / `annotate()` | **不受词库新增影响**（新词表与「ASR 错词表」是两套东西，别混） |
 | T-S27-18 | `load_cover_forbidden()` | **不受影响**（禁词表 ≠ 强/弱词表） |
 
+## 十一、2026-12-13 午后续新增：**词库三分类 + 全局资产**（prompt §28.2，RES-031）
+
+> ⚠️ **本节是 03 交 04 的补测 proposal。03 未碰 `tests/`。**
+> ⚠️ **本节【覆盖】§十（强/弱两分类）的旧断言 —— 以本节为准。**
+> ⚠️ **打分函数仍未进生产代码**（只做探针 `scripts/probe_scoring.py`）⇒
+> 打分函数的测试待其正式化后另补；**本节只覆盖已落地的词库**。
+
+### AC. 契约变更（相对 §十）
+
+| 项 | 旧（§十） | **新（三分类）** |
+|---|---|---|
+| `STRONG_SELLING_POINTS` | `tuple[str, ...]`（平铺 91 词） | **`dict[str, tuple[str, ...]]`** —— **7 子类分组**（材质/工艺/花型纹样/版型款式/功能设计/做工标准/细节巧思） |
+| 载体词 | 无 | **`CARRIER_WORDS: tuple[str, ...]`**（25 词） |
+| `load_strong_selling_points()` | 返回平铺元组 | 仍返回平铺元组（**拍平后去重**）⇒ 兼容性 OK |
+| `load_strong_selling_point_groups()` | 无 | **新增** —— 返回 `{子类名: 词元组}` |
+| `load_carrier_words()` | 无 | **新增** —— 25 词 |
+| `load_style_switch_words()` | 无 | **新增** —— 换款词 13 词（从 `scripts/run_recut_candidates.py` 收编） |
+| `match_selling_points()` | 返回 3 类 | 返回 **4 类** —— 多 `carrier_hits` |
+| `match_selling_points()` 分母 | strong+weak+unmatched | **strong+carrier+weak+unmatched**（4 类） |
+| `STYLE_SWITCH_WORDS` | 在 `scripts/run_recut_candidates.py` | **迁到 `glossary.py`**；脚本侧保留同名常量做兼容（`= load_style_switch_words()`） |
+
+### AD. 建议测试点
+
+**AD-1 三表结构**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S28-1 | `STRONG_SELLING_POINTS` | 是 **dict**，**恰好 7 个键**，键名 = 7 子类名 |
+| T-S28-2 | 每个子类 | 值是 **tuple**，**内部无重复** |
+| T-S28-3 | **三表零交集** | 强 ∩ 载体 = ∅、强 ∩ 弱 = ∅、载体 ∩ 弱 = ∅ ⇒ **命中优先级无歧义** |
+| T-S28-4 | `load_strong_selling_points()` | = 7 子类**拍平去重**后的元组；**长度** = 各子类长度之和 − 子类内重复 |
+| T-S28-5 | `load_strong_selling_point_groups()` | 返回的 dict **键序与 `STRONG_SELLING_POINTS` 一致** |
+| T-S28-6 | `load_carrier_words()` | **25 词**，无重复 |
+| T-S28-7 | `load_weak_selling_points()` | **24 词**，无重复（**不含「好/不错」等空修饰**） |
+| T-S28-8 | `load_style_switch_words()` | **13 词**，无重复 |
+
+**AD-2 `match_selling_points`（四类）**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S28-9 | 命中载体词 | 「好的面料」⇒ 进 **`carrier_hits`**（**不进** `strong_hits`） |
+| T-S28-10 | **载体词 + 空修饰 = 中性** | 「版型好」⇒ 进 `carrier_hits`（「好」**不在任何表** ⇒ 不单独成类） |
+| T-S28-11 | **载体词 + 具体品质 = 强** | 「版型合体」⇒ 进 **`strong_hits`**（命中强词「合体」） |
+| T-S28-12 | **强词优先于载体词** | 某词同时含强词与载体词（如「桑蚕丝面料」）⇒ 算**强** |
+| T-S28-13 | 四类互斥 | 一个词**只进一类**（**不进两类**） |
+| T-S28-14 | **分母含全部四类** | `strong_ratio` 分母 = strong+carrier+weak+unmatched |
+| T-S28-15 | 空输入 | `[]` ⇒ `strong_ratio == 0.0`，四个列表都空 |
+| T-S28-16 | 空白词 | `""` / `"   "` ⇒ 跳过 |
+| T-S28-17 | 重复词 | 传两次只算一次 |
+| T-S28-18 | 自定义词表 | 传 `strong=` / `carrier=` / `weak=` 覆盖内置表 |
+
+⚠️ **T-S28-14 是最易写错的** —— 分母漏掉 carrier 会让强占比**虚高**
+（这正是 RES-030 §4.3 发现的问题）。
+⚠️ **T-S28-10 / T-S28-11 是「载体词+空修饰=中性」这条规则的命门** ——
+**不应有任何组合判定逻辑**（用户 12:54 明确要求零额外逻辑），
+⇒ 测试要验证的是「**自然命中结果**」而非某个新函数。
+
+**AD-3 回归点**
+
+| # | 场景 | 期望 |
+|---|---|---|
+| T-S28-19 | `correct_text()` / `annotate()` | **不受**新词表影响（新词表 ≠ ASR 错词表） |
+| T-S28-20 | `load_cover_forbidden()` | **不受影响**（禁词表独立） |
+| T-S28-21 | `scripts/run_recut_candidates.py` 的 `STYLE_SWITCH_WORDS` | **等于** `load_style_switch_words()`（兼容常量，不是第二份拷贝） |
+| T-S28-22 | `match_selling_points()` 旧调用（只传 `strong`/`weak`） | **仍可工作**（`carrier` 默认走内置表） |
+
 ## 八、边界
 
 - 03 **不写、不改** `tests/` 下任何文件（项目约定：03 只写实现，测试归 04）。
