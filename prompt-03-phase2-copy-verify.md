@@ -967,3 +967,44 @@ dry-run 数据回来由 02 拍死后再正式实现（RES-021 §5「不抢跑」
 2. **不改生产代码**（`snap_bounds` / `group_dense_units_into_adjacent_groups` 暂不动）。
 3. 探针脚本放 /tmp 或作 reference 副本进 evidence/，**不进 scripts/**。
 4. 结果落 research（RES-029），交 02 拍 X，**不自己拍 X 也不自己 commit 生产代码**。
+
+---
+
+## 27. 追加指令（2026-12-13 12:21，02 拍板 —— 选片打分 dry-run + 强卖点词库初始化）
+
+### 27.1 定案（ADR-036 已拍，不复述论证）
+
+选片范式从「闸门淘汰」改为「**八维打分排序 + 新鲜度调权**」，否决 ADR-002 决策 3 的
+`floor ∧ quota` 双闸门。三层结构：**前置硬过滤**（黑帧/静音/孤组/隐私，一票否决、不进分）
+→ **八维质量分**（0–100）→ **同款发布间隔调权**（该不该发，不混进质量分）。八维与权重、
+调权系数、强卖点词库初值见 [ADR-036](docs/adr/036-scoring-ranking-instead-of-gate.md) 决策 3/4/5。
+
+### 27.2 本轮的产出
+
+1. **强卖点词库正式落 `glossary.py`**（用户要 review 词库内容，故正式落、非探针）：
+   新增 `STRONG_SELLING_POINTS`（材质/工艺/部位版型/功能设计/细节五类，见 ADR-036 决策 5）
+   与 `WEAK_SELLING_POINTS`（泛形容词反例），配套 `load_strong_selling_points()` /
+   `load_weak_selling_points()`。⚠️ **匹配用子串命中**（卖点词是 A-2b 转述，如
+   「精心挑选那种玉石扣」要能命中「玉石扣」），不是精确等于——与 RES-023「卖点词是转述
+   不是摘抄」同一个坑（严格不命中会退化）。
+
+2. **打分探针（先探针，不抢跑生产代码）**：写探针脚本，对现有 **43 条候选**
+   （`data/recut/s25/quality_checklist.json` + `docs/research/evidence/028-s25-full-recut/analysis_llm.json`）
+   逐条算八维分 + 调权，输出：
+   - `quality_score.json`（探针版）：每条 group_id / 八维原始值 / 八维分 / 质量分 / 调权系数 / 最终选片分
+   - 分数分布报告：min/中位/max、top10、bottom10、**八维两两相关性**（重点看「卖点密度」vs
+     「卖点丰富度」是否 >0.9 冗余——两者分子都是并集数，ADR-036「最可能错的地方」第 1 条）
+   ⚠️ **气口占比数据源**：去气口省时若未随候选落盘，从 `data/recut/s25/_work/` 重算或
+   从 trim_silence 输出取，别拍脑袋填。
+
+3. **调权系数**：同款发布间隔读账本 `ledger/upload.jsonl`（sku + updated_at）。若账本为空
+   （首场无历史）则全部 ×1.0，**并在报告里显式注明「首场无发布历史，调权未生效」**。
+
+### 27.3 红线
+
+1. 0 豆、0 LLM（纯计算 + 已落盘数据）。
+2. **打分函数先探针、不进生产代码**（等 review 分数合理再正式化成 `scoring.py`）——
+   词库正式落 `glossary.py` 是例外（用户要 review 词库内容）。
+3. **不碰 tests/**，补测 proposal 交 04。
+4. 分开 commit（词库 / 探针脚本 / 文档）。
+5. 结果落 research（RES-030），交 02 review 分数分布，**阈值/权重/词库都是初值，不自己改**。
