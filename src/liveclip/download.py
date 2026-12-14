@@ -60,6 +60,11 @@ DEFAULT_CONNECT_TIMEOUT = 15.0
 #: 现改为逐片下 ts + 断点续传，单片超时无需很大。
 DEFAULT_HLS_TIMEOUT = 60.0
 #: HLS 分片并发下载线程数。实测单片 1.7–2.4MB，6 并发几分钟下完 986 片。
+#:
+#: ⚠️ 2026-12-15 起**由内存 tier 决定**（``liveclip.core.memguard``）：
+#: low=2 / mid=4 / high=6。**默认值 = high 档**（保持原行为不变）。
+#: ⇒ 这里是**兜底默认**，配置侧走 ``DownloadConfig.concurrency``，
+#: **不保留第二套独立默认值**（tier 表里的 high 档 = 6 = 本常量）。
 DEFAULT_HLS_CONCURRENCY = 6
 #: **读超时（秒）—— 这是"卡住"的判定线**：单片连续这么久收不到任何字节即判失败并重试。
 #: 浏览器没有这条线，所以会无限期挂着。

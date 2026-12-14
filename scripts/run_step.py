@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from liveclip.core.config import (
@@ -38,6 +39,12 @@ from liveclip.core.config import (
     load_step_config,
 )
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE, HardFailure
+from liveclip.core.memguard import (
+    MemoryGuardError,
+    MemTier,
+    check_asr_memory,
+    tier_settings,
+)
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
@@ -106,6 +113,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=6,
         help=("**match 段1 专用**：每组抽多少张候选帧（等间隔覆盖全片，不做质量判断）。默认 6"),
     )
+    parser.add_argument(
+        "--mem-tier",
+        choices=list(MemTier.ALL),
+        default=None,
+        help=(
+            "**内存档位**（覆盖自动探测）—— low/mid/high。"
+            "影响 download 并发 / asr 分片长度 / ffmpeg 预设"
+        ),
+    )
     return parser
 
 
@@ -127,6 +143,22 @@ def main(argv: list[str] | None = None) -> int:
 
     ws = Workspace(root=args.root, session_id=args.session)
 
+    # ── 内存预检（2026-12-15 T56）────────────────────────────────────
+    # ASR 是唯一真会被 OOM 杀的步骤 ⇒ **跑前**就拒绝，别跑到一半被杀。
+    # ⚠️ 探测失败**不阻塞**（探测不到内存 ≠ 内存不够）—— 但要在 stderr 留痕。
+    tier: str | None = None
+    try:
+        tier, total_gb = check_asr_memory(cli_tier=args.mem_tier)
+        print(f"[memguard] tier={tier} 物理内存 {total_gb:.1f}GB")
+    except MemoryGuardError as exc:
+        print(f"内存预检拒绝：{exc}", file=sys.stderr)
+        return EXIT_FAILED
+    except ValueError as exc:
+        print(f"参数错误：{exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except RuntimeError as exc:
+        print(f"[memguard] 探测物理内存失败（不阻塞）：{exc}", file=sys.stderr)
+
     try:
         config_cls = step_config_class(args.step)
         cfg = load_step_config(args.config, args.step, config_cls)
@@ -136,6 +168,21 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
+
+    # ── tier 覆盖旋钮（CLI > 环境变量 > 自动探测 > config）──────────
+    # config.toml 的现有值作为 mid/high 基线；low 档才降 ASR 片长 + 换预设。
+    if tier is not None:
+        try:
+            settings = tier_settings(tier)
+        except ValueError:
+            settings = None
+        if settings is not None:
+            if args.step == "asr":
+                cfg = replace(cfg, chunk_seconds=settings.asr_chunk_seconds)
+            if args.step == "download":
+                cfg = replace(cfg, concurrency=settings.download_concurrency)
+            if args.step in {"cut", "subclip"}:
+                cfg = replace(cfg, preset=settings.ffmpeg_preset)
 
     report = ReportWriter(
         run_id=f"{args.step}-{args.root.name}",

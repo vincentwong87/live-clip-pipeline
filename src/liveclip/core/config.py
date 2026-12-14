@@ -64,6 +64,12 @@ class DownloadConfig:
     :param connect_timeout: 建连超时（秒）
     :param read_timeout: 读超时（秒）—— 卡住判定线，浏览器没有这条线
     :param user_agent: 请求 UA。httpx 默认库 UA 会被 CDN 回 503
+    :param concurrency: **mp4 直链分片并发数**（HLS 走 ffmpeg 拉流，不走这里）。
+
+        ⚠️ 2026-12-15 起由**内存 tier** 决定（``liveclip.core.memguard``）：
+        low=2 / mid=4 / high=6。**默认值 = high 档**（= 原来的代码常量
+        ``DEFAULT_HLS_CONCURRENCY = 6``，不改变现有行为）。
+        ⇒ **别再留两套默认值** —— 代码常量已改为引用本字段。
     """
 
     chunk_bytes: int = 8 * 1024 * 1024
@@ -71,6 +77,7 @@ class DownloadConfig:
     backoff_base: float = 2.0
     connect_timeout: float = 15.0
     read_timeout: float = 30.0
+    concurrency: int = 6
     user_agent: str = (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -931,9 +938,7 @@ def load_hashtag_config(path: Path) -> HashtagConfig:
     payload = load_config(path)
     raw = payload.get("hashtag", {})
     if not isinstance(raw, dict):
-        raise ConfigError(
-            f"config.toml 的 [hashtag] 必须是表，实际是 {type(raw).__name__}"
-        )
+        raise ConfigError(f"config.toml 的 [hashtag] 必须是表，实际是 {type(raw).__name__}")
     return _build(HashtagConfig, raw, "hashtag")
 
 

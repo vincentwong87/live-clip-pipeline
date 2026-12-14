@@ -61,6 +61,11 @@ import sys
 from pathlib import Path
 
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.memguard import (
+    MemoryGuardError,
+    MemTier,
+    check_asr_memory,
+)
 
 #: 人工关口名
 GATE_PRESELECT = "预选确认"
@@ -114,6 +119,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="package 真出片（8 豆/条，不可退）",
     )
+    parser.add_argument(
+        "--mem-tier",
+        choices=list(MemTier.ALL),
+        default=None,
+        help=(
+            "**内存档位**（覆盖自动探测）—— low/mid/high。"
+            "影响 download 并发 / asr 分片长度 / ffmpeg 预设"
+        ),
+    )
     return parser
 
 
@@ -128,12 +142,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"参数错误：--session 有重复（{sessions}）", file=sys.stderr)
         return EXIT_USAGE
 
+    # ── 内存预检（2026-12-15 T56）────────────────────────────────────
+    # 跑之前就知道「这台机器扛不扛得住 ASR」⇒ 别跑到一半被 OOM 杀。
+    try:
+        tier, total_gb = check_asr_memory(cli_tier=args.mem_tier)
+        print(f"[memguard] tier={tier} 物理内存 {total_gb:.1f}GB")
+    except MemoryGuardError as exc:
+        print(f"内存预检拒绝：{exc}", file=sys.stderr)
+        return EXIT_FAILED
+    except ValueError as exc:
+        print(f"参数错误：{exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except RuntimeError as exc:
+        print(f"[memguard] 探测物理内存失败（不阻塞）：{exc}", file=sys.stderr)
+
     # 多场批量（2.0）：逐场跑。**每场跑到人工关口就停** ——
     # 人工关口是「放行权在人」（ADR-015 决策 3），不该被批量自动跨过。
     occupied_path: Path | None = None
     for index, session in enumerate(sessions):
         if len(sessions) > 1:
-            print(f"\n{'=' * 60}\n【第 {index + 1}/{len(sessions)} 场】session={session}\n{'=' * 60}")
+            print(
+                f"\n{'=' * 60}\n【第 {index + 1}/{len(sessions)} 场】session={session}\n{'=' * 60}"
+            )
         args.session = session
         code = _run_session(args, session, occupied_path)
         if code != EXIT_OK:
@@ -149,9 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     return EXIT_OK
 
 
-def _write_occupied(
-    args: argparse.Namespace, session: str, previous: Path | None
-) -> Path | None:
+def _write_occupied(args: argparse.Namespace, session: str, previous: Path | None) -> Path | None:
     """把本场已排的 ``scheduled_at`` 汇总成「已占用清单」，供下一场避开。
 
     ⚠️ **「每天最多 1 个」是账号级约束** —— 多场各自从 now 起排会撞同一槽位。
@@ -202,11 +230,10 @@ def _write_occupied(
     return out
 
 
-def _run_session(
-    args: argparse.Namespace, session: str, occupied_path: Path | None = None
-) -> int:
+def _run_session(args: argparse.Namespace, session: str, occupied_path: Path | None = None) -> int:
     """跑一场的完整链路。返回退出码。"""
     steps = _build_steps(args, session, occupied_path)
+    steps = _apply_mem_tier(steps, args.mem_tier)
     names = [name for name, _, _, _ in steps]
     if args.resume_from:
         if args.resume_from not in names:
@@ -512,6 +539,31 @@ def _build_steps(
             [packaged],
         ),
     ]
+
+
+def _apply_mem_tier(
+    steps: list[tuple[str, list[str], str, list[Path]]], tier: str | None
+) -> list[tuple[str, list[str], str, list[Path]]]:
+    """把 ``--mem-tier`` 透传给**所有 run_step 子命令**（2026-12-15 T56）。
+
+    ⚠️ 只透传给 ``run_step.py`` —— 其它脚本（``run_preselect`` /
+    ``run_copy`` / ``run_package`` / ``run_cover`` / ``run_upload_prepare``）
+    不吃这个参数，硬塞会报「unrecognized arguments」。
+
+    ⚠️ **没显式指定 tier 时不传** ⇒ 子步骤自己探测（保持「子步骤可单独跑」的
+    语义 —— 单独跑 ``run_step.py asr`` 不该被 batch 的参数绑死）。
+    """
+    if not tier:
+        return steps
+    out: list[tuple[str, list[str], str, list[Path]]] = []
+    for name, argv_, gate_after, needs in steps:
+        # ⚠️ 用 `any(... in x for x in argv_)` —— argv_ 是**列表**，
+        # `"run_step.py" in argv_` 是成员判断（精确等于），永远 False
+        # （元素实际是 "scripts/run_step.py"）。
+        if any("run_step.py" in part for part in argv_):
+            argv_ = [*argv_, "--mem-tier", tier]
+        out.append((name, argv_, gate_after, needs))
+    return out
 
 
 def _missing(needs: list[Path]) -> str:

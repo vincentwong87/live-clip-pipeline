@@ -370,7 +370,7 @@ download_images = true
 # embedding = ADR-005 兜底路线，**Step 1 不装 embedding 依赖**（P-8），未实现
 # ⚠️ **off 已取消**（ADR-038 决策 6）—— 款号必填（同款去重/选片调权/发布回填三处依赖），
 #    「off」想解决的「不烧 LLM」已被 manual 接管（manual = 零 LLM + 款号必填）
-mode = "manual"
+mode = "llm"
 # **必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、推理被截断、content 返回空
 # （ADR-007 代价表）
 max_tokens = 8000
