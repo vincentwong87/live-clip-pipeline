@@ -133,6 +133,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--category",
+        default=None,
+        choices=("上装", "连体", "下装"),
+        help=(
+            "**品类档位**（T47）—— 决定视觉识别问哪些字段、封面保真清单写哪几行："
+            "``上装``=通用4+上身4 / ``连体``=通用4+上身4+长度/腰线 / "
+            "``下装``=通用4+长度/腰线/裤腿。"
+            "**不给 ⇒ 硬失败**（不静默猜品类）"
+        ),
+    )
+    parser.add_argument(
         "--recut-session",
         default=None,
         help=(
@@ -148,6 +159,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     ws = Workspace(root=args.root, session_id=args.session)
+
+    # ⚠️ **品类必填**（T47）—— 字段框架按品类分派，不给就硬失败（不静默猜）。
+    if not args.category:
+        print(
+            "硬失败：必须给 --category（上装/连体/下装）—— "
+            "字段框架按品类分派，**不静默猜品类**",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
 
     cfg: CoverConfig | None = None
     try:
@@ -213,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
                 vision=args.vision,
                 torso_frames=args.torso_frames,
                 mode=args.mode,
+                category=args.category or "",
             )
         except CoverError as exc:
             failed += 1
@@ -242,6 +263,7 @@ def _handle_one(
     vision: bool = False,
     torso_frames: int = 6,
     mode: str = "manual",
+    category: str | None = None,
 ) -> None:
     """处理一条：定位切片 → 生成两行文案 → 拼提示词 → 选参考图 → 出图。
 
@@ -298,6 +320,7 @@ def _handle_one(
         attrs = extract_visual_attrs(
             product_img,
             torso_img,
+            category=category or "上装",
             model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
             max_tokens=(cfg.vision_max_tokens if cfg else 8000),
             reasoning_effort=(cfg.vision_reasoning_effort if cfg else "low"),
@@ -307,7 +330,9 @@ def _handle_one(
                 f"  ⚠️ 识别字段缺失={attrs.missing} 模糊={attrs.vague}（不脑补，照标注值出图）",
                 file=sys.stderr,
             )
-        prompt = build_cover_prompt_from_attrs(attrs, lines[0], lines[1])
+        prompt = build_cover_prompt_from_attrs(
+            attrs, lines[0], lines[1], category=category or "上装"
+        )
         # usage 落盘（ADR-016）
         _write_vision_usage(work_dir, key, attrs, torso_img)
     else:

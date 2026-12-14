@@ -54,14 +54,20 @@ __all__ = [
     "COVER_BLACKLIST_TERMS",
     "COVER_COPY_PROMPT",
     "COVER_VISION_ATTRS",
+    "COVER_VISION_CATEGORIES",
+    "COVER_VISION_FIELD_GROUPS",
     "COVER_VISION_PROMPT",
+    "COVER_VISION_PROMPT_TEMPLATE",
     "CoverError",
     "VisualAttrs",
     "build_cover_prompt",
     "build_cover_prompt_from_attrs",
+    "build_cover_prompt_template",
+    "build_vision_prompt",
     "cover_lines",
     "detect_attr_issues",
     "extract_visual_attrs",
+    "fields_for_category",
     "generate_cover",
     "generate_cover_copy",
     "locate_torso_frame",
@@ -321,20 +327,117 @@ COVER_FIDELITY_BLOCK = """【参考图 —— 唯一标准，逐项严格照它�
 """
 
 
-#: **通用视觉属性字段框架**（9 项，按「服装通用维度」设计）。
+#: **通用视觉属性字段框架**（11 项，按「服装通用维度」设计，T47 定稿）。
 #:
 #: ⚠️ **通用原则，不做 case 补丁** —— 任何款都这么切，跟款号无关。
+#:
+#: **三组**（通用 4 + 上身 4 + 下身 3）：
+#:
+#: | 组 | 字段 |
+#: |---|---|
+#: | 通用（4） | ``color`` / ``silhouette`` / ``fabric_texture`` / ``hem`` |
+#: | 上身（4） | ``collar`` / ``placket`` / ``sleeve`` / ``fastening`` |
+#: | 下身（3） | ``length`` / ``waist`` / ``leg`` |
+#:
+#: **相对 9 字段版的两个语义修正**：
+#:
+#: - 砍 ``inner_color`` —— 封面呈现形态是上人台（ADR-040），内里不可见；
+#: - ``buttons`` → ``fastening`` —— ``buttons`` 语义是「纽扣」，而中式盘扣是
+#:   **绳结扣不是纽扣**，字段名有偏差 ⇒ 改中性名 + prompt 里枚举闭合方式。
 COVER_VISION_ATTRS: tuple[str, ...] = (
+    # 通用
     "color",
-    "inner_color",
     "silhouette",
+    "fabric_texture",
+    "hem",
+    # 上身
     "collar",
     "placket",
-    "buttons",
     "sleeve",
-    "hem",
-    "fabric_texture",
+    "fastening",
+    # 下身
+    "length",
+    "waist",
+    "leg",
 )
+
+#: **字段分组**（通用 / 上身 / 下身）—— 品类分派的底座。
+COVER_VISION_FIELD_GROUPS: dict[str, tuple[str, ...]] = {
+    "common": ("color", "silhouette", "fabric_texture", "hem"),
+    "upper": ("collar", "placket", "sleeve", "fastening"),
+    "lower": ("length", "waist", "leg"),
+}
+
+#: **品类档位 → 适用字段组**（T47 定稿）。
+#:
+#: | category | 字段 | 数 |
+#: |---|---|---|
+#: | ``上装`` | 通用4 + 上身4 | 8 |
+#: | ``连体`` | 通用4 + 上身4 + ``length``/``waist`` | 10 |
+#: | ``下装`` | 通用4 + ``length``/``waist``/``leg`` | 7 |
+COVER_VISION_CATEGORIES: tuple[str, ...] = ("上装", "连体", "下装")
+
+_CATEGORY_GROUPS: dict[str, tuple[str, ...]] = {
+    "上装": ("common", "upper"),
+    "连体": ("common", "upper", "length", "waist"),
+    "下装": ("common", "length", "waist", "leg"),
+}
+
+
+def fields_for_category(category: str) -> tuple[str, ...]:
+    """品类档位 → 该品类**适用**的字段（按框架顺序）。
+
+    ⚠️ **不拿「领型」去问一条裤子** —— 分派后只问适用字段，
+    避免模型对不适用字段瞎编（T47）。
+
+    :param category: ``上装`` / ``连体`` / ``下装``
+    :raises CoverError: 品类非法
+    """
+    key = (category or "").strip()
+    if key not in _CATEGORY_GROUPS:
+        raise CoverError(
+            f"品类 {category!r} 非法 —— 只支持 {'/'.join(COVER_VISION_CATEGORIES)}"
+            "（**不静默猜**：请显式传 --category）"
+        )
+    out: list[str] = []
+    for group in _CATEGORY_GROUPS[key]:
+        for field in COVER_VISION_FIELD_GROUPS.get(group, (group,)):
+            if field not in out:
+                out.append(field)
+    return tuple(out)
+
+
+#: **字段 → 识别口径描述**（进识别 prompt 的 JSON 骨架）。
+COVER_VISION_FIELD_DESCRIPTIONS: dict[str, str] = {
+    "color": "主色（具体色名，如「深炭灰黑」）",
+    "silhouette": "廓形/版型：肩→腰→下摆的宽窄变化（收腰？伞摆？直筒？），只看图B",
+    "fabric_texture": "材质质感（织造/印花/提花光泽）",
+    "hem": "下摆形状",
+    "collar": "领型（圆领？立领？交领？）",
+    "placket": "门襟线的位置与走势（从领口到下摆，线在什么位置、怎么走），只看图A",
+    "sleeve": "袖型（袖长 + 袖型）",
+    "fastening": (
+        "闭合方式：盘扣（绳结扣，沿门襟排列）/ 纽扣 / 拉链 / 松紧带 / 系带 —— "
+        "写实际看到的那一种及其排列位置"
+    ),
+    "length": "长度（裙长/裤长/衣长落在什么位置：膝下？脚踝？九分？）",
+    "waist": "腰型/腰线（高腰？低腰？腰头有无？是否收腰）",
+    "leg": "裤腿/裙摆廓形（A字？直筒？阔腿？微喇？）",
+}
+
+#: **下装档的字段口径微调**（同一字段在不同品类下的说法不同）。
+_CATEGORY_FIELD_DESC_OVERRIDES: dict[str, dict[str, str]] = {
+    "下装": {
+        "hem": "裙摆/裤脚形状（开叉？收口？波浪？平直？）",
+        "silhouette": "廓形/版型：腰→下摆/裤脚的宽窄变化（阔腿？直筒？A字？），只看图B",
+    },
+}
+
+
+def field_description(field: str, category: str = "") -> str:
+    """字段的识别口径描述（按品类取覆盖）。"""
+    override = _CATEGORY_FIELD_DESC_OVERRIDES.get((category or "").strip(), {})
+    return override.get(field, COVER_VISION_FIELD_DESCRIPTIONS.get(field, field))
 
 #: **字段来源分工**（方案级核心，ADR-041 决策 2）。
 #:
@@ -346,37 +449,52 @@ COVER_VISION_ATTRS: tuple[str, ...] = (
 #: 切分依据是**「图里有没有这个信息」**，不是某一款的特例。
 COVER_VISION_SILHOUETTE_SOURCE = "torso"
 
-#: **双图视觉识别 prompt**（通用版，禁止给单个字段加码）。
+#: **双图视觉识别 prompt 模板**（通用版，禁止给单个字段加码）。
 #:
 #: ⚠️ **不给某个字段单独写判定步骤** —— 02 实测：给「门襟」单独加判定步骤后，
 #: 模型对**别的**字段也开始套先验；通用版反而更稳。
-COVER_VISION_PROMPT = """这是同一件中式女装上衣的两张图：
-- 图A 是商品图（挂衣架拍的平面图）：颜色、门襟、盘扣、领型等平面细节清晰，但挂衣架状态看不出立体廓形。
+#:
+#: ⚠️ **字段清单按品类动态注入**（T47）—— 不拿「领型」去问一条裤子，
+#: 避免模型对不适用字段瞎编或写「无」。
+COVER_VISION_PROMPT_TEMPLATE = """这是同一件中式女装的两张图：
+- 图A 是商品图（挂衣架拍的平面图）：颜色、门襟、闭合方式、领型等平面细节清晰，但挂衣架状态看不出立体廓形。
 - 图B 是同一件衣服穿在人台上的直播画面：能看出穿上身之后的立体廓形（收腰、伞摆、直筒等）。
 
 请结合两张图提取具体视觉属性。**字段来源分工（严格）**：
 - silhouette（廓形/版型）—— 只看图B（图B是人台立体上身效果，能看出肩→腰→下摆的宽窄变化）；
-- 其余所有字段（color / inner_color / collar / placket / buttons / sleeve / hem / fabric_texture）—— 只看图A，完全忽略图B。
+- 其余所有字段（{other_fields}）—— 只看图A，完全忽略图B。
 
 【识别总要求 —— 通用】
 1. 只描述确实看到的，不推测不脑补；
 2. 每个字段给具体可核对描述，禁「一般/常见/普通」模糊词；
 3. 警惕「常见形态」先验：图里衣服实际是什么就写什么，不要套「直筒」「对襟」这种默认形态；
-4. 拿不准写「看不清」。
+4. 拿不准写「看不清」；
+5. **只输出下列字段，不要增删字段名**。
 
 只输出 JSON 对象，字段：
-{
-  "color": "主色",
-  "inner_color": "内里颜色",
-  "silhouette": "廓形/版型：肩→腰→下摆的宽窄变化（收腰？伞摆？直筒？），只看图B",
-  "collar": "领型",
-  "placket": "门襟线的位置与走势（从领口到下摆，线在什么位置、怎么走），只看图A",
-  "buttons": "盘扣数量+样式+点缀",
-  "sleeve": "袖型",
-  "hem": "下摆形状",
-  "fabric_texture": "材质质感"
-}
+{json_skeleton}
 """
+
+
+def build_vision_prompt(category: str) -> str:
+    """按品类渲染识别 prompt（**字段清单随品类变**）。
+
+    :param category: ``上装`` / ``连体`` / ``下装``
+    :raises CoverError: 品类非法
+    """
+    fields = fields_for_category(category)
+    others = [f for f in fields if f != "silhouette"]
+    skeleton = "\n".join(
+        f'  "{f}": "{field_description(f, category)}",' for f in fields
+    )
+    return COVER_VISION_PROMPT_TEMPLATE.format(
+        other_fields=" / ".join(others),
+        json_skeleton="{\n" + skeleton + "\n}",
+    )
+
+
+#: **默认（上装）识别 prompt** —— 保留常量形态供直接引用。
+COVER_VISION_PROMPT = build_vision_prompt("上装")
 
 #: **模糊/缺失字段的占位词**（识别结果命中这些词 ⇒ 视为「没识别出来」）。
 _VAGUE_MARKERS: frozenset[str] = frozenset(
@@ -469,15 +587,21 @@ def _str_list(raw: object) -> list[str]:
     return [str(x) for x in raw]
 
 
-def detect_attr_issues(values: dict[str, str]) -> tuple[list[str], list[str]]:
+def detect_attr_issues(
+    values: dict[str, str],
+    *,
+    fields: tuple[str, ...] | None = None,
+) -> tuple[list[str], list[str]]:
     """检出**缺失**与**模糊**字段（**不脑补**，只标出来）。
 
     :param values: 字段 → 描述文本
+    :param fields: 只检查这些字段（**默认 = 品类适用字段**）。
+        ⚠️ **不检查不适用字段** —— 下装不查 ``collar``，否则会误报缺失。
     :return: ``(缺失字段名, 模糊字段名)``
     """
     missing: list[str] = []
     vague: list[str] = []
-    for key in COVER_VISION_ATTRS:
+    for key in fields if fields is not None else COVER_VISION_ATTRS:
         text = str(values.get(key, "") or "").strip()
         if not text:
             missing.append(key)
@@ -514,6 +638,7 @@ def extract_visual_attrs(
     product_img: Path,
     torso_img: Path,
     *,
+    category: str = "上装",
     model_id: str = "MiniMax-M4",
     max_tokens: int = 8000,
     reasoning_effort: str = "low",
@@ -540,16 +665,20 @@ def extract_visual_attrs(
 
     :param product_img: 商品图（平面细节来源）
     :param torso_img: 直播人台帧（廓形来源）
-    :raises CoverError: 图片不存在 / LLM 调用失败 / 输出不是合法 JSON
+    :param category: 品类档位（``上装``/``连体``/``下装``）—— **只问适用字段**
+    :raises CoverError: 图片不存在 / LLM 调用失败 / 输出不是合法 JSON / 品类非法
     """
     from liveclip.match import MatchError, _b64_image, call_llm_with_usage
+
+    fields = fields_for_category(category)
+    prompt = build_vision_prompt(category)
 
     for path, name in ((product_img, "商品图"), (torso_img, "人台帧")):
         if not path.exists():
             raise CoverError(f"{name}不存在：{path}")
 
     parts: list[dict[str, Any]] = [
-        {"type": "text", "text": COVER_VISION_PROMPT},
+        {"type": "text", "text": prompt},
         {"type": "text", "text": "【图A 商品图】"},
         {"type": "image_url", "image_url": {"url": _b64_image(product_img)}},
         {"type": "text", "text": "【图B 直播人台帧】"},
@@ -566,8 +695,8 @@ def extract_visual_attrs(
         raise CoverError(f"视觉识别失败：{exc}") from exc
 
     payload = _parse_attrs_json(raw)
-    values = {key: str(payload.get(key, "") or "").strip() for key in COVER_VISION_ATTRS}
-    missing, vague = detect_attr_issues(values)
+    values = {key: str(payload.get(key, "") or "").strip() for key in fields}
+    missing, vague = detect_attr_issues(values, fields=fields)
     return VisualAttrs(values, missing=missing, vague=vague, usage=usage)
 
 
@@ -575,18 +704,14 @@ def extract_visual_attrs(
 #:
 #: ⚠️ **每个字段写死具体值**（如「主色深灰黑」「门襟偏襟，领口右偏→斜线→下摆回前中」），
 #: 不是「照参考图」泛指令 —— v3 手写死具体事实的做法，正是要自动化的对象。
-COVER_PROMPT_FROM_ATTRS_TEMPLATE = """这是一件中式女装上衣的商品图，是这款衣服的唯一标准。请以它为原型，生成一张竖版短视频封面图（9:16）。
+#:
+#: ⚠️ **保真清单按品类裁剪**（T47）—— 下装不写领型/门襟/袖子，连体不写裤腿。
+COVER_PROMPT_FROM_ATTRS_TEMPLATE = """这是一件中式女装的商品图，是这款衣服的唯一标准。请以它为原型，生成一张竖版短视频封面图（9:16）。
 
 【服装保真清单 —— 逐项严格照参考图，任何一项都不得改变】
-1. 颜色：主色{color}，内里{inner_color}，不得改色。
-2. 廓形/版型（本款核心设计点）：{silhouette}，必须严格按这个宽窄变化走，不得改成直筒；
-3. 领型：{collar}，不得加立领、交领或任何参考图上没有的领子。
-4. 门襟（本款核心设计点）：{placket}；必须严格按这条走势排列，不得画成其它形式。
-5. 盘扣：{buttons}，数量与排列路线照参考图。
-6. 袖子：{sleeve}。
-7. 下摆：{hem}。
-8. 面料质感：{fabric_texture}，不得画成印花或刺绣质感。
-9. 参考图中没有的元素（立领、口袋、腰带、印花图案、额外盘扣），一律不得添加。
+{fidelity_list}
+【不得添加参考图里没有的元素】
+1. 参考图中没有的任何设计元素（额外领子/口袋/腰带/印花/多余扣件/配饰），一律不得添加。
 
 【呈现要求】
 1. 把衣服穿在无头人台（人体模型架）上，肩部撑开、袖子自然下垂，完整展示上身效果；
@@ -609,23 +734,63 @@ COVER_PROMPT_FROM_ATTRS_TEMPLATE = """这是一件中式女装上衣的商品图
 【禁止项】
 1. 中文字必须完全正确，不得错字、乱码、缺笔画、繁简混用；
 2. 不得添加上述两行之外的任何文字；
-3. 服装款式、颜色、门襟、盘扣严格照参考图，不得改变；
+3. 服装款式、颜色、廓形、闭合方式严格照参考图，不得改变；
 4. 不得把面料画成印花或刺绣质感。
 
 不需要提案，请直接生成并输出图片。"""
+
+#: **保真清单每行的口径**（字段 → 该行怎么写）。
+#:
+#: ⚠️ **逐字段写死**（不是「照参考图」泛指令）—— v3 手写死具体事实的做法，
+#: 正是要自动化的对象。
+_FIDELITY_LINE_TEMPLATES: dict[str, str] = {
+    "color": "颜色：主色{color}，不得改色。",
+    "silhouette": "廓形/版型（本款核心设计点）：{silhouette}，必须严格按这个宽窄变化走，不得改成直筒；",
+    "fabric_texture": "面料质感：{fabric_texture}，不得画成印花或刺绣质感。",
+    "hem": "下摆/裙摆/裤脚：{hem}。",
+    "collar": "领型：{collar}，不得加立领、交领或任何参考图上没有的领子。",
+    "placket": "门襟（本款核心设计点）：{placket}；必须严格按这条走势排列，不得画成其它形式。",
+    "sleeve": "袖子：{sleeve}。",
+    "fastening": "闭合方式：{fastening}，数量与排列路线照参考图。",
+    "length": "长度：{length}。",
+    "waist": "腰型/腰线：{waist}。",
+    "leg": "裤腿/裙摆廓形：{leg}。",
+}
+
+
+def build_cover_prompt_template(category: str) -> str:
+    """按品类渲染封面 prompt 模板（保真清单按适用字段裁剪）。
+
+    ⚠️ **用 ``replace`` 而不是 ``format``** —— 保真清单里的 ``{color}``
+    等字段占位符必须**原样保留**给最后一步填值，``format`` 会当场炸掉。
+
+    :param category: ``上装`` / ``连体`` / ``下装``
+    :raises CoverError: 品类非法
+    """
+    fields = fields_for_category(category)
+    lines = [
+        f"{i}. {_FIDELITY_LINE_TEMPLATES[field]}" for i, field in enumerate(fields, start=1)
+    ]
+    return COVER_PROMPT_FROM_ATTRS_TEMPLATE.replace(
+        "{fidelity_list}", "\n".join(lines)
+    )
 
 
 def build_cover_prompt_from_attrs(
     attrs: VisualAttrs | dict[str, str],
     title: str,
     subtitle: str,
+    *,
+    category: str = "上装",
 ) -> str:
-    """把视觉识别结果**逐项填进**详细 prompt（ADR-041 决策 3）。
+    """把视觉识别结果**逐项填进**详细 prompt（ADR-041 决策 3 + T47 品类分派）。
 
     :param attrs: :func:`extract_visual_attrs` 的结果（或等价的字段 dict）
     :param title: 主标题（钩子）
     :param subtitle: 副标题
-    :raises CoverError: 文案缺失 / 文案命中合规红线 / 关键字段缺失
+    :param category: 品类档位（``上装``/``连体``/``下装``）—— 决定问哪些字段、
+        保真清单写哪几行
+    :raises CoverError: 文案缺失 / 文案命中合规红线 / 关键字段缺失 / 品类非法
     """
     title = title.strip()
     subtitle = subtitle.strip()
@@ -636,8 +801,9 @@ def build_cover_prompt_from_attrs(
     if hits:
         raise CoverError("封面文案命中合规红线（**不静默改写**，需人决定）：" + "、".join(hits))
 
+    fields = fields_for_category(category)
     values = attrs.values if isinstance(attrs, VisualAttrs) else dict(attrs)
-    missing, vague = detect_attr_issues(values)
+    missing, vague = detect_attr_issues(values, fields=fields)
 
     # ⚠️ **silhouette 缺失是硬失败** —— 商品图上没有这个信息，
     #    识别不出来就等于没有廓形约束 ⇒ 出图必然退化成直筒。
@@ -648,8 +814,9 @@ def build_cover_prompt_from_attrs(
             "或人工把廓形写进 prompt"
         )
 
-    filled = {key: (str(values.get(key, "")).strip() or "（未识别）") for key in COVER_VISION_ATTRS}
-    return COVER_PROMPT_FROM_ATTRS_TEMPLATE.format(
+    filled = {key: (str(values.get(key, "")).strip() or "（未识别）") for key in fields}
+    template = build_cover_prompt_template(category)
+    return template.format(
         title=title,
         subtitle=subtitle,
         **filled,
