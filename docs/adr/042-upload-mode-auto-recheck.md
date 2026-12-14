@@ -4,7 +4,7 @@
 **日期**：2026-12-14
 **决策者**：用户（2026-12-14 定「发布也自动化，mode=auto 自动发 / mode=recheck 人工确认」）
 **关联**：[ADR-015](015-uploader-semi-auto.md)（决策 1、决策 3 被本 ADR 取代）、[STD-009](../standards/009-tiktok-publish-sop.md)（全机制唯一权威）、[RES-009](../research/009-file-input-cdp-injection.md)（选文件注入实测）、[ADR-018](018-pipeline-orchestration.md) 决策 5（2.0 发布要更自动化）
-**影响范围**：`upload.py`（或新增 `uploader.py`）；新增 `scripts/reconcile_upload.py`（对账回填，决策 6）；`config.toml` `[steps.upload]`；ADR-015 决策 1/3 的 supersede 标注
+**影响范围**：`upload.py`（或新增 `uploader.py`）；新增 `scripts/reconcile_upload.py`（对账回填，决策 6）；`src/liveclip/publish.py` + `scripts/run_publish.py`（决策 7：hashtag 失败重试 + 退化 recheck）；`config.toml` `[steps.upload]`；ADR-015 决策 1/3 的 supersede 标注
 
 ---
 
@@ -83,6 +83,17 @@ recheck 模式的真实运行语义（对决策 2 的澄清，非翻转）：
 
 匹配键方向 = 款号 `style_code`（账本以款为 key，ADR-008 数据契约）；后台作品列表链接文本 = 标题+描述+hashtags 拼接，若款号不在其中则回退标题文案匹配，**唯一性细节交 03 真跑验证**。`record_upload.py` 手动回填保留作兜底。
 
+### 决策 7：hashtag 点选失败 → 重试一次 → 退化为 recheck（2026-12-15 补，T55 容错）
+
+auto 模式「不裸发」（决策 4）在 hashtag 环节的落法，从「fail-stop 抛错终止」升级为「容错退化」：
+
+1. **重试一次**：`add_hashtag` 点选失败（候选找不到 / 点完 mention 不增）→ 自动重试一次 → 仍失败**返回 False**（不 raise 终止），跳过该 hashtag、流程继续走到停在点发布前。
+2. **退化为 recheck**：hashtag 没点全（回读 mention 数 ≠ 预期）⇒ **即使 `mode=auto` + `--confirm` 也强制不点发布**，停在点发布前、账本写 `PENDING` 交人。**红线**：绝不「带 hashtag 不对的正文」硬发。
+
+**理由**：T55（候选「存在但点击不生效」，偶发约 1/3）根因是平台侧候选点击竞态，深挖不划算，靠「重试 + 人工兜底」容错。与决策 3「放行权在人」一致 —— auto 放行以「P0–P3 校验通过」为前提，hashtag 点选未全成功即校验不过，自然退回到人。**不再是「整条失败」，而是「部分失败交人」（正文已填，人补 hashtag 再点）。**
+
+**影响**：`add_hashtag`（重试一次 + 失败返回 False）+ `_publish_one`（mention 校验升级为 auto 也强制不点发布）。
+
 ## supersede
 
 - **ADR-015 决策 1**（不写浏览器自动化代码）→ 作废，改为 CDP 自动化落代码
@@ -103,6 +114,7 @@ recheck 模式的真实运行语义（对决策 2 的澄清，非翻转）：
 - auto：`--mode auto` 跑一次，AI 点发布，回读回填 video_id。
 - 两 mode 都验「回读失败 → SUBMITTED_UNVERIFIED」路径。
 - 对账回填（决策 6）：recheck 预填 N 条 → 人点发布 → 跑对账命令，验证 `PENDING` 条目正确回填 `SUCCEEDED` + `platform_video_id`；再验「匹配不上」路径（不自动回填、列出交人）。
+- hashtag 退化（决策 7）：故意让某个 hashtag 点选失败 → 验证「重试一次」发生；再验「重试后仍失败 → auto 也不点发布、账本 `PENDING` 交人」。
 
 ## 不在本 ADR 范围内
 
