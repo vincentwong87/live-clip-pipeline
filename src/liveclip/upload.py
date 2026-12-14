@@ -113,6 +113,9 @@ class UploadRecord:
     :param status: 结果状态
     :param platform_video_id: 平台返回的视频 ID，成功时应有值
     :param published_sha256: 待发布文件 hash（只记不判）
+    :param title: **发布标题**（caption 首行）。⚠️ **对账回填的匹配键** ——
+        作品列表链接文本 = 标题 + 描述 + hashtags 拼接，**不含款号** ⇒
+        账本不存 title 就没法把作品列表里的某条对回这条记录（ADR-042 决策 6）。
     :param message: 描述
     :param updated_at: 时间戳（ISO 8601）
     """
@@ -123,6 +126,7 @@ class UploadRecord:
     status: UploadStatus
     platform_video_id: str = ""
     published_sha256: str = ""
+    title: str = ""
     message: str = ""
     updated_at: str = ""
 
@@ -142,6 +146,7 @@ class UploadRecord:
             "status": self.status.value,
             "platform_video_id": self.platform_video_id,
             "published_sha256": self.published_sha256,
+            "title": self.title,
             "message": self.message,
             "updated_at": self.updated_at,
         }
@@ -155,6 +160,8 @@ class UploadRecord:
             status=UploadStatus(str(payload["status"])),
             platform_video_id=str(payload.get("platform_video_id", "")),
             published_sha256=str(payload.get("published_sha256", "")),
+            # ⚠️ **老账本没有 title 字段** —— 兼容读取为空串（不报错）
+            title=str(payload.get("title", "") or ""),
             message=str(payload.get("message", "")),
             updated_at=str(payload.get("updated_at", "")),
         )

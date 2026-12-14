@@ -341,6 +341,8 @@ def _publish_one(
         work_dir=work_dir,
     )
     result.style_code = str(meta.get("style_code", "") or "")
+    # ⚠️ **title 是对账回填的匹配键**（ADR-042 决策 6）
+    result.title = title
     result.source_sha256 = source_sha
     result.published_sha256 = published_sha
     result.mode = mode
@@ -420,6 +422,10 @@ def _record(
         else UploadStatus.PENDING,
         platform_video_id=result.platform_video_id,
         published_sha256=result.published_sha256,
+        # ⚠️ **title 是对账回填的匹配键**（ADR-042 决策 6）—— 作品列表里
+        # 只有「标题+描述+hashtags」，**不含款号** ⇒ 账本不存 title
+        # 就没法把作品列表的某条对回这条记录。
+        title=result.title,
         message=result.message,
         updated_at=now,
     )

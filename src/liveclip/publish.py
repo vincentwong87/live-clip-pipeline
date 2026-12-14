@@ -77,6 +77,7 @@ class PublishResult:
     """一次发布尝试的结果。
 
     :param style_code: 款号
+    :param title: **发布标题**（caption 首行）—— 对账回填的匹配键
     :param source_sha256: 开拍原片 hash（幂等身份）
     :param published_sha256: 待发布文件 hash（只记不判）
     :param mode: 实际跑的 mode
@@ -92,6 +93,7 @@ class PublishResult:
     """
 
     style_code: str = ""
+    title: str = ""
     source_sha256: str = ""
     published_sha256: str = ""
     mode: str = "recheck"
@@ -108,6 +110,7 @@ class PublishResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "style_code": self.style_code,
+            "title": self.title,
             "source_sha256": self.source_sha256,
             "published_sha256": self.published_sha256,
             "mode": self.mode,

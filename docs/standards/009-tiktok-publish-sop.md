@@ -149,3 +149,39 @@ CDP `DOM.setFileInputFiles` 直接把文件路径注入隐藏 `<input type="file
 
 > 若实现时发现「披露作品内容」的实际语义与本表不符（如不是商业披露），回报 02 再定，不擅自改处置。
 
+
+---
+
+## 5. 对账回填（recheck 的第三段）
+
+recheck 是三段式（ADR-042 决策 6）：**批量预填 → 人点发布 → 对账回填**。人点发布后账本停 `PENDING`，缺「回填 `platform_video_id` + `SUCCEEDED`」这一步 ⇒ 幂等只拦 `SUCCEEDED`/`SUBMITTED_UNVERIFIED`、**不拦 `PENDING`** ⇒ 重跑会重复预填，且 `video_id` 缺失断掉 D-3 的依据。
+
+### 5.1 命令
+
+```bash
+uv run python scripts/reconcile_upload.py --ledger data/ledger/upload.json --account <账号>
+```
+
+`--dry-run` 只打印不写账本。
+
+### 5.2 匹配键 = **title**（不是款号）
+
+- 账本 `UploadRecord` 有 `style_code` 但**没有 title** ⇒ 已补字段（`to_dict`/`from_dict` 同步，老账本兼容读空串）。
+- 作品列表（`/tiktokstudio/content`）每条 `<a href="/@账号/video/<19位ID>">`，**链接文本 = 标题 + 描述 + hashtags 拼接**，**不含款号**。
+- ⇒ `style_code` 在作品列表里找不到 ⇒ **唯一可行的桥梁是 title**。
+  （⚠️ ADR-042 决策 6 原文写的「style_code 回退标题」有瑕疵 —— 只能按标题。）
+
+### 5.3 三条红线
+
+1. **匹配不上 ⇒ 保持 `PENDING` + 列出交人**，绝不猜（回填错了 = 账本说谎 ⇒ 影响后续判重与 D-3 删除回填）。
+2. **唯一性存疑（匹配到多条）⇒ 不回填**，列出交人（同名作品可能是重发或改标题再发）。
+3. **标题太短会误匹配** —— 标题是链接文本的**前缀**（「上新」能命中一堆）⇒ 最短 **8 字**，不够则直接判「无法匹配」。
+
+### 5.4 ⚠️ 标题的权威来源是**成片 meta**，不是账本
+
+账本里的 title 由 recheck 写入，而 **recheck 可能失败**（hashtag 联想间歇不触发，台账 T50）⇒ 失败的记录**根本没写进账本** ⇒ 账本里那条老记录的 title 仍是空。
+⇒ 对账时从 `_packaged/<key>.json` 的 `title` 补（剪辑台账 `edited.json` 用 `sku` 把 key 对上款号）。
+
+### 5.5 实测（2026-12-15）
+
+真实作品列表上：标题「马面裙的宋锦山水纹是织出来的」→ **唯一命中** `7717550030629997830`；不存在的标题 → **0 命中**。端到端（注入探针记录跑真回填）→ 正确回填 `SUCCEEDED` + `video_id`，匹配不上的正确保持 `PENDING` 列出交人。
