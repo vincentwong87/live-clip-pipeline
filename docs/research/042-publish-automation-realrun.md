@@ -171,7 +171,7 @@ input 的内联样式**只有** `appearance: none;`（**没有** `height:0`）�
 
 | 项 | STD-009 §4.2 / prompt 描述 | 03 实测 | 处置 |
 |---|---|---|---|
-| input 内联 `height:0; overflow:hidden` | 有 | ❌ **没有**（只有 `appearance:none`） | **已回写 §4.2.1 更正** |
+| input 内联 `height:0; overflow:hidden` | 有 | ❌ **没有**（只有 `appearance:none`） | **已回写 §4.2 更正** |
 | 「不是折叠，开关就在可见区」 | 是 | ❌ **是折叠**（祖先 `display:none`） | 同上 |
 | 几何判据取父容器 `Switch__content` | 要 | ✅ **采纳**（展开后 input 与父容器同为 28×16，取父容器更稳） | 代码已改 |
 | 仍需先展开「显示更多」 | 不需要 | ✅ **需要**（折叠态父容器 rect=0，点不到） | **保留展开逻辑**（prompt 的方案 B） |

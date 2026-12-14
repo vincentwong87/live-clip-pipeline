@@ -112,40 +112,21 @@ CDP `DOM.setFileInputFiles` 直接把文件路径注入隐藏 `<input type="file
 
 `role=switch` 的 JS `.click()` 无效，须 CDP 真实鼠标点击（同 hashtag 点选）。首次打开有「用户级首次使用」模态框挡点击，人点掉后后续不弹，脚本才可继续（2026-12-10 实测：模态框未确认时开关点不动，确认后真实鼠标一点即开）。
 
-### 4.2 「AI 生成的内容」开关的 input 是 height:0（2026-12-15 实测，关键）
+### 4.2 「更多」折叠区（2026-12-15 实测定论）
 
-⚠️ **「AI 生成的内容」这个 switch 的 `<input>` 元素带内联 `style="height:0px; overflow:hidden"`** —— 这是 TikTok 把 aria 绑定与视觉渲染分离的实现（input 只做无障碍，视觉开关是**父容器 `Switch__content`**，`getBoundingClientRect()` 实测 `28×16` 可见）。**这不是「折叠」，开关就在可见区。**
+**「AI 生成的内容」「披露作品内容」「观众控制」三个开关在「显示更多」折叠区里**，不在默认可见那一排（默认可见的是高清上传 / 音乐版权检查 / 内容快速检查）。
 
-**据此两条硬约束**：
+折叠态下，这三项的祖先 `jsx-… options-form` 是 `display:none` ⇒ 整条链（`<input>` → `Switch__content` → `Switch__root` → … → `options-form`）**全部 0×0**，点不到。点「显示更多」（class `more-btn`，展开后变「收起」）后，input 与父容器同为 28×16，才可点。
 
-1. **判可见性 / 找点击坐标必须用父容器 `Switch__content` 的 rect，不能用 `<input>` 本身** —— 用 input 会把「AI 生成的内容」误判成「不可见」（input 恒 height=0）⇒ 走「展开折叠区」路径 ⇒ 找不到入口 ⇒ 死循环。03 现实现 `_switch_visible`/`_switch_position` 用 `s.getBoundingClientRect()`（input 本身）就是绕圈根因。
-2. **读开关状态用父容器 class**（`Switch__content--checked-true/false`），这个是对的，不用改。
+**三条硬约束**：
 
-**实测铁证（2026-12-15 真实鼠标）**：点父容器中心（`x=416, y=646`）⇒ 开关 `checked-false → checked-true` 一次成功。
+1. **先展开「显示更多」**：折叠态父容器 rect = 0，点不到；`apply_switch_policy` 前置调 `expand_more_section()`。
+2. **判可见性 / 找点击坐标必须用父容器 `Switch__content` 的 rect，不能用 `<input>` 本身** —— 展开后两者重合，但取父容器最稳（`_switch_state` 已用父容器 class 判 checked，与之配套）。
+3. **判据是可见性（父容器 `w>0 && h>0`），不是「switch 数」** —— `[role=switch]` 数量**恒为 6**，折叠前后不变。
 
-**红线**：`apply_switch_policy` **找不到 / 开不了「AI 生成的内容」开关必须报错停**（`PublishError`），**不得静默跳过继续跑** —— 否则等于「不披露 AI 就停在点发布前」，违反「必须披露」的拍板。
+**红线**：`apply_switch_policy` 找不到 / 开不了「AI 生成的内容」开关必须 `PublishError` **报错停**，不得静默跳过 —— 否则等于「不披露 AI 就停在点发布前」，违反「必须披露」的拍板。
+
+> 更正留档：本节初版（02，2026-12-15 早）误判「不是折叠、input 带 `height:0`」，被 03 真跑实测推翻（取证见 [RES-042 §4.3](../research/042-publish-automation-realrun.md)）——真因是祖先 `options-form` 的 `display:none`。**结论层（必须展开、几何取父容器、报错停）始终未变**。
 
 > 若实现时发现「披露作品内容」的实际语义与本表不符（如不是商业披露），回报 02 再定，不擅自改处置。
-
-#### 4.2.1 机制更正（03 实测，2026-12-15）—— §4.2 的**结论对，机制描述错**
-
-03 按 §4.2 改完几何判据后真跑，发现 §4.2 描述的机制与页面实际不符，**如实更正**（取证见 [RES-042 §4.3](../research/042-publish-automation-realrun.md)）：
-
-| §4.2 的描述 | 实测真相 |
-|---|---|
-| `<input>` 带内联 `style="height:0px; overflow:hidden"` | ❌ **没有**。input 的内联样式只有 `appearance: none;` |
-| 「这不是折叠，开关就在可见区」 | ❌ **是折叠**。折叠态下祖先 `jsx-… options-form` 是 `display:none` ⇒ 整棵子树（input → `Switch__content` → `Switch__root` → …）**全部 0×0** |
-| 父容器 `Switch__content` 实测 `28×16` 可见 | ✅ **展开后**才是 28×16（折叠态是 0×0） |
-
-**⇒ 正确的机制**：TikTok 用**祖先 `options-form` 的 `display:none`** 折叠整块「更多」选项（AI 生成的内容 / 披露作品内容 / 观众控制三项同在 `options-form` 内），**不是**给 input 加 `height:0`。
-
-**⇒ 对实现的净影响（与 §4.2 一致，不冲突）**：
-
-1. **几何/可见性判据仍必须取父容器 `Switch__content`**，不能用 input —— 折叠态两者都是 0，但展开后 input 的 rect 与父容器重合，取父容器更稳（且 `_switch_state` 已用父容器 class，与之配套）。
-2. **仍需先点「显示更多」展开**（折叠入口文案「显示更多」，class `more-btn`，展开后变「收起」）—— 折叠态父容器 rect 为 0，点不到。
-3. **判据是可见性（父容器 w/h > 0），不是「switch 数增加」** —— `[role=switch]` 数量**恒为 6**，折叠前后不变。
-
-**⚠️ 红线不变**：`apply_switch_policy` 找不到 / 开不了「AI 生成的内容」必须 `PublishError` 报错停，不得静默跳过。
-
-> 本节是 03 的实测更正（不是 02 的决策变更）。若 02 认为 §4.2 的机制描述应保留原样，请推翻本节并告知 03 —— **结论层（必须展开、几何取父容器、红线）未变**。
 
