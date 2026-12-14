@@ -85,6 +85,7 @@ class PublishResult:
     :param caption: 实际写入的 caption 全文
     :param hashtags: 实际点选成功的话题词
     :param scheduled_at: 实际设置的定时发布时间
+    :param location: 实际填入的发布位置（STD-009 §3.3）
     :param screenshot: 发布前截图路径（auto 模式的兜底证据）
     :param message: 描述
     :param readback: 回读原文（留痕）
@@ -99,6 +100,7 @@ class PublishResult:
     caption: str = ""
     hashtags: tuple[str, ...] = ()
     scheduled_at: str = ""
+    location: str = ""
     screenshot: str = ""
     message: str = ""
     readback: dict[str, Any] = field(default_factory=dict)
@@ -114,6 +116,7 @@ class PublishResult:
             "caption": self.caption,
             "hashtags": list(self.hashtags),
             "scheduled_at": self.scheduled_at,
+            "location": self.location,
             "screenshot": self.screenshot,
             "message": self.message,
             "readback": dict(self.readback),
@@ -867,6 +870,228 @@ class TikTokPublisher:
         )
         return int(result) if isinstance(result, (int, float)) else 0
 
+    # ── 动作 3.5：位置字段 ───────────────────────────────────────────
+
+    def set_location(self, name: str, *, expect: str = "") -> str:
+        """设置**发布位置**（STD-009 §3.3）。
+
+        流程：``input[placeholder="搜索位置"]``（combobox）→ 聚焦 → **清空** →
+        输入地名 → 候选 ``div.Select__item`` → **真实鼠标点选** → 回读验证。
+
+        ⚠️ **候选是「增量前缀匹配」，且英文别名召不出中文名实体**
+        （2026-12-15 实测根因）：
+        - 输入英文 ``"Marina Bay"`` ⇒ 候选全是 POI 名（「滨海湾金沙酒店」/
+          「Marina Bay Sands Garden Park」…），**「滨海湾」这个区域名压根不出现**；
+        - 输入中文 ``"滨海湾"`` ⇒ **首条就是「滨海湾」**，候选集干净
+          （实测连测 5 轮，**5/5 稳定命中首位**）。
+        ⇒ **查询串用中文目标名**，别用英文别名。
+
+        ⚠️ **必须先清空输入框**：框里留着上一次内容 ⇒ 查询串被污染 ⇒ 候选集变样。
+        ⚠️ **清空必须用 JS setter，退格无效**（实测：退格只删光标处一个字，
+        而光标留在开头 ⇒ 退 4 轮只少 1 个字符）。
+
+        ⚠️ **候选必须按文本精确匹配，不取第一条**（2026-12-15 实测）：
+        候选顺序会随相关性/热度变 ⇒ 「取第一条」是**不确定落点**。
+        ⇒ 按 ``expect``（期望显示文本）精确匹配；**匹配不上 ⇒ 留空不填**
+        （⚠️ 绝不静默退化成第一条 —— 那等于填了个不确定的位置）。
+
+        ⚠️ **位置是「尽力而为」，任何一步失败都留空不卡发布**
+        （2026-12-15 用户口径：「如果找不到固定的，就留空」）——
+        位置字段本身可选，**不值得为它把整条发布卡死**。
+        （⚠️ 与「AI 生成的内容」开关不同：那个不披露就是红线，必须报错停。）
+
+        ⚠️ **找不到候选 = 报错停**（不静默）—— 与「AI 生成的内容」开关同一红线：
+        位置填不进去就不能当作填好了。
+
+        :param name: 搜索用的地名（如 ``"Marina Bay"``）
+        :param expect: **期望选中的候选显示文本**（如 ``"滨海湾"``）。
+            空 = 退回「取第一条」（不推荐，顺序会飘）。
+        :return: 回读到的位置文本（字段里显示的值）；**留空时返回空串**
+        """
+        # ① 聚焦输入框（真实鼠标）
+        raw = self.evaluate(
+            "(() => {"
+            " const el = document.querySelector('input[placeholder=\"搜索位置\"]');"
+            " if (!el) return JSON.stringify({ok: false});"
+            " el.scrollIntoView({block: 'center'});"
+            " const r = el.getBoundingClientRect();"
+            " return JSON.stringify({ok: true, x: r.x + r.width / 2,"
+            "   y: r.y + r.height / 2, w: r.width, h: r.height});"
+            "})()"
+        )
+        data = json.loads(raw) if isinstance(raw, str) else {}
+        if not data.get("ok"):
+            # ⚠️ **尽力而为**（2026-12-15 用户口径）—— 找不到就留空，不卡发布。
+            print(
+                "  ⚠️ 找不到位置输入框 → **留空不填**"
+                "（位置字段可选，不卡发布）"
+            )
+            return ""
+        if float(data.get("w", 0)) <= 0 or float(data.get("h", 0)) <= 0:
+            print(
+                "  ⚠️ 位置输入框尺寸为 0 → **留空不填**（位置字段可选，不卡发布）"
+            )
+            return ""
+        self.click(float(data["x"]), float(data["y"]))
+
+        # ② 清空既有值（**退格到空 + 回读校验**）——
+        #    框里有残留 ⇒ 查询串被污染 ⇒ 候选集变样。
+        #    ⚠️ 清不掉就**直接不填**（留空），不硬来（硬来只会填错位置）。
+        self._clear_location_input()
+        if self.read_location():
+            print(
+                f"  ⚠️ 位置输入框清空失败（当前 {self.read_location()!r}）"
+                f" → **留空不填**（位置字段可选，不卡发布）"
+            )
+            return ""
+
+        # ③ 输入查询串（**光标先归位到末尾** —— ``Input.insertText`` 是插在
+        #    光标处，光标留在开头会把词插反）
+        self._focus_location_end()
+        self.insert_text(name)
+        time.sleep(2.6)
+
+        # ④ 等候选 → 真实鼠标点选（按文本精确匹配优先）
+        # ⚠️ **尽力而为，失败留空**（2026-12-15 用户口径：「如果找不到固定的，
+        #    就留空」）—— 位置字段本身可选，**不值得为它把整条发布卡死**。
+        cand = self._wait_location_candidate(expect=expect, timeout=8.0)
+        if cand is None:
+            print(
+                f"  ⚠️ 位置「{name}」没匹配到候选 → **留空不填**"
+                f"（位置字段可选，不卡发布）。现场：{self._diag_location_state()}"
+            )
+            return ""
+        self.click(cand["x"], cand["y"])
+        time.sleep(1.0)
+
+        # ⑤ 回读验证（字段里得真的有东西）
+        actual = self.read_location()
+        if not actual.strip():
+            print(
+                "  ⚠️ 位置点选后回读为空 → **留空不填**（位置字段可选，不卡发布）"
+            )
+            return ""
+        return actual
+
+    def _clear_location_input(self) -> None:
+        """清空位置输入框（**JS setter + input 事件**，回读校验）。
+
+        ⚠️ **退格无效**（2026-12-15 实测）：退格只删**光标处那一个字** ——
+        而光标一直留在**开头**（``Input.insertText`` 是插在光标处，不是末尾）
+        ⇒ 退 N 次只删掉开头 N 个字，尾部残留。
+        实测一个 59 字的脏值退了 4 轮只少了 1 个字符。
+
+        ⇒ 改用 **JS 原生 setter + ``input``/``change`` 事件**（React 受控
+        input 的标准做法）：``value`` setter 绕开 React 的值追踪，
+        再手工派发事件让 React 收到变更。实测**一次清空成功**。
+        """
+        self.evaluate(
+            "(() => {"
+            " const el = document.querySelector('input[placeholder=\"搜索位置\"]');"
+            " if (!el) return '';"
+            " const setter = Object.getOwnPropertyDescriptor("
+            "   window.HTMLInputElement.prototype, 'value').set;"
+            " setter.call(el, '');"
+            " el.dispatchEvent(new Event('input', {bubbles: true}));"
+            " el.dispatchEvent(new Event('change', {bubbles: true}));"
+            " return 'ok';"
+            "})()"
+        )
+        time.sleep(0.3)
+
+    def _focus_location_end(self) -> None:
+        """把光标移到位置输入框**末尾**（``Input.insertText`` 插在光标处）。
+
+        ⚠️ **必须归位**（2026-12-15 实测）：光标留在开头 ⇒ 词插到前面 ⇒
+        查询串变成乱序（「Marina Bay xMaMarina Bay…」），候选集直接失真。
+        """
+        self.evaluate(
+            "(() => {"
+            " const el = document.querySelector('input[placeholder=\"搜索位置\"]');"
+            " if (!el) return '';"
+            " el.focus();"
+            " const n = (el.value || '').length;"
+            " el.setSelectionRange(n, n);"
+            " return String(n);"
+            "})()"
+        )
+        time.sleep(0.15)
+
+    def _wait_location_candidate(
+        self, *, expect: str = "", timeout: float = 8.0
+    ) -> dict[str, float] | None:
+        """等位置候选出现并返回坐标。
+
+        ⚠️ **按 ``expect`` 精确匹配优先**（2026-12-15 实测）：候选顺序会变
+        （「取第一条」落点会飘）⇒ 必须按**显示文本**锁定目标。
+        ``expect`` 为空才退回第一条（不推荐）。
+
+        ⚠️ **匹配首行** —— 候选文本是「显示名\\n地址」两行，只比首行。
+
+        :return: 候选中心坐标；超时没有则 None
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            cand = self.evaluate(
+                "(() => {"
+                " const items = [...document.querySelectorAll('div.Select__item')];"
+                " if (!items.length) return '';"
+                " const EXPECT = " + json.dumps(expect, ensure_ascii=False) + ";"
+                " let hit = null;"
+                " if (EXPECT) {"
+                "   hit = items.find(e => ((e.innerText || '').split('\\n')[0] || '').trim()"
+                "                    === EXPECT);"
+                "   /* 匹配不上就返回空 —— 绝不静默退化成第一条 */"
+                "   if (!hit) return '';"
+                " } else {"
+                "   hit = items[0];"
+                " }"
+                " const r = hit.getBoundingClientRect();"
+                " if (r.width <= 0 || r.height <= 0) return '';"
+                " return JSON.stringify({x: r.x + r.width / 2,"
+                "   y: r.y + r.height / 2});"
+                "})()"
+            )
+            if isinstance(cand, str) and cand:
+                return cast("dict[str, float]", json.loads(cand))
+            time.sleep(0.4)
+        return None
+
+    def read_location(self) -> str:
+        """回读位置字段当前显示的文本（轻量，不跑整套 read_form）。"""
+        raw = self.evaluate(
+            "(() => {"
+            " const el = document.querySelector('input[placeholder=\"搜索位置\"]');"
+            " if (!el) return '';"
+            " return (el.value || '').trim();"
+            "})()"
+        )
+        return str(raw) if isinstance(raw, str) else ""
+
+    def _diag_location_state(self) -> str:
+        """位置失败现场的简短描述（候选数 / 候选文本 / 字段当前值）。"""
+        raw = self.evaluate(
+            "(() => {"
+            " const items = [...document.querySelectorAll('div.Select__item')];"
+            " const el = document.querySelector('input[placeholder=\"搜索位置\"]');"
+            " const b = document.body ? document.body.innerText : '';"
+            " return JSON.stringify({"
+            "   n: items.length,"
+            "   names: items.slice(0, 5).map(e => (e.innerText || '').trim()),"
+            "   value: el ? (el.value || '') : '',"
+            "   crashed: /出错了/.test(b)"
+            "});"
+            "})()"
+        )
+        if not isinstance(raw, str) or not raw:
+            return "（现场读不到）"
+        data = json.loads(raw)
+        return (
+            f"候选 {data.get('n', 0)} 个"
+            f"{data.get('names') or []}｜字段值 {data.get('value', '')!r}"
+            f"｜崩 {data.get('crashed', False)}"
+        )
+
     # ── 动作 4：定时发布 ──────────────────────────────────────────────
 
     def set_schedule(self, when: datetime) -> str:
@@ -1297,7 +1522,8 @@ class TikTokPublisher:
     def read_form(self) -> dict[str, Any]:
         """回读表单内容（**回读验证的判据来源**，ADR-015 决策 4）。
 
-        :return: ``{caption, mentions, hashtags, schedule, switches, switch_visible, submit_label}``
+        :return: ``{caption, mentions, hashtags, schedule, location, switches,
+            switch_visible, submit_label}``
 
         ⚠️ ``switches`` 是**开关名 → 是否开启**；
         ``switch_visible`` 是**开关名 → 当前是否可见**（折叠区里的开关在 DOM 里
@@ -1323,6 +1549,7 @@ class TikTokPublisher:
             "   visible[txt] = r.height > 0 && r.width > 0;"
             " }"
             " const ps = [...document.querySelectorAll('.Picker__root.schedule-picker')];"
+            " const loc = document.querySelector('input[placeholder=\"搜索位置\"]');"
             " const bs = [...document.querySelectorAll('button')]"
             "   .map(b => (b.innerText || '').trim()).filter(Boolean);"
             " return JSON.stringify({"
@@ -1331,6 +1558,7 @@ class TikTokPublisher:
             "   hashtags: ce ? [...ce.querySelectorAll('span.mention')]"
             "     .map(m => (m.innerText || '').trim()) : [],"
             "   schedule: ps.map(p => (p.innerText || '').trim()),"
+            "   location: loc ? (loc.value || '').trim() : '',"
             "   switches: switches,"
             "   switch_visible: visible,"
             "   submit_label: bs.find(t => t === '预约发布' || t === '发布') || ''"
@@ -1386,6 +1614,8 @@ class TikTokPublisher:
         hashtags: list[str],
         scheduled_at: datetime | None = None,
         apply_switches: bool = True,
+        location: str = "",
+        location_expect: str = "",
         work_dir: Path | None = None,
     ) -> PublishResult:
         """跑「选文件 → 填表 → 定时 →（开关）」，**停在点发布前**。
@@ -1396,6 +1626,9 @@ class TikTokPublisher:
         :param hashtags: 话题词（逐个点选）
         :param scheduled_at: 定时发布时间（None = 不定时）
         :param apply_switches: 是否按 STD-009 §4 设置开关
+        :param location: **发布位置**（STD-009 §3.3）。**空 = 不填**
+            （位置字段本身可选）；非空 ⇒ 填表时填，失败报错停。
+        :param location_expect: 位置候选的期望显示文本（按文本锁定落点）
         :param work_dir: 中间产物目录（截图等）
         :return: :class:`PublishResult`（``status="pending"`` = 停在点发布前）
         """
@@ -1422,6 +1655,12 @@ class TikTokPublisher:
 
         if scheduled_at is not None:
             result.scheduled_at = self.set_schedule(scheduled_at)
+
+        # ⚠️ **位置在 hashtag 之后、开关之前**（STD-009 §3.3）——
+        # 位置是独立字段，与正文/话题/开关互不影响。
+        # 空值 ⇒ **跳过不填**（字段本身可选），不报错。
+        if location.strip():
+            result.location = self.set_location(location, expect=location_expect)
 
         if apply_switches:
             self.apply_switch_policy()

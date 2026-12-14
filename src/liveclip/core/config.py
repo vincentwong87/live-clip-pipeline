@@ -711,6 +711,11 @@ class UploadConfig:
     :param mode: **发布 mode**（ADR-042 决策 2）—— ``recheck``（默认，停点发布前）
         / ``auto``（AI 点发布，**必须人显式授权**）。⚠️ **auto 不是默认** ——
         批量自动发布只在人明确要时才开。
+    :param location: **发布位置**（账号级）。空 = 不填位置（字段本身可选）；
+        非空 ⇒ 填表时填（STD-009 §3.3）。换账号改这里，代码零改动。
+    :param location_expect: **位置候选的期望显示文本**（如 ``"滨海湾"``）。
+        ⚠️ 候选顺序会变（实测同一查询不同轮次首条不同）⇒ **必须按文本锁定
+        目标**，不能取第一条。空 = 退回取第一条（不推荐）。
     """
 
     account: str = ""
@@ -721,6 +726,8 @@ class UploadConfig:
     schedule_slots: tuple[str, ...] = ("12:00", "20:00")
     max_per_day: int = 1
     mode: str = "recheck"
+    location: str = ""
+    location_expect: str = ""
 
 
 @dataclass(frozen=True, slots=True)

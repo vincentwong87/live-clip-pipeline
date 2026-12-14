@@ -4,6 +4,10 @@
 > 为什么 → ADR；我怎么错了 → `.workbuddy/memory/` 工作日志；待拍板 → `docs/README.md`。
 > 单日条目 >8 条 → 合并成功能级描述，不逐文件罗列。
 
+## 2026-12-15
+- **位置字段 `set_location` 实现 + 真跑通（prompt-03-publish-location-reconcile 改动 1，STD-009 §3.3）**：2.0 `publish.py` 补 `set_location`（`input[placeholder="搜索位置"]` → 候选 `div.Select__item` → **真实鼠标点选** → 回读验证），账号级配置 `[steps.upload].location` + `location_expect`。**三条实测钉死的机制**：① **查询串用中文目标名**（位置联想是增量前缀匹配，英文别名 `"Marina Bay"` 召出来的全是 POI 名、**中文区域名「滨海湾」压根不出现**；中文查 ⇒ 首条即「滨海湾」，连测 5 轮 5/5 稳定）；② **清空必须用 JS setter + `input`/`change` 事件**（退格只删光标处一个字、光标留在开头 ⇒ 退 4 轮只少 1 字符；CDP `Meta+A` 在普通 input 里也选不中）；③ **输入前光标归位到末尾**（`Input.insertText` 插在光标处，不归位会把查询串搞成 `Marina Bay xMaMarina Bay…`）。**候选按 `location_expect` 精确匹配，不取第一条**（候选顺序随相关性变 ⇒ 取第一条 = 不确定落点）；**匹配不上绝不静默退化成第一条**。⚠️ **位置是「尽力而为」，任何一步失败都留空不卡发布**（用户口径：「如果找不到固定的，就留空」）—— 找不到输入框 / 清空失败 / 匹配不上 / 回读为空 ⇒ 一律留空 + 打印警告，其余动作照常（⚠️ 与「AI 生成的内容」开关不同：那个是红线，必须报错停）。另：`read_form()` 加 `location` 回读字段、`PublishResult` 加 `location`、CLI 加 `--location`。真跑：`位置：滨海湾` ✅，留空路径验证 ✅（不卡发布，其余全对）。
+- **⚠️ 踩坑：JS 片段里的 `//` 注释在 Python 隐式拼接后吃掉后续代码** —— `"... // 注释" "...更多代码"` 拼成**同一行** ⇒ `//` 把后面全注释掉 ⇒ JS `SyntaxError: Unexpected end of input`（实测在位置候选匹配里踩到）。⇒ JS 注释一律用 `/* */`，不用 `//`。
+
 ## 2026-12-14
 - **发布位置字段补默认值（02 拍板，STD-009 §3.3 补）**：用户反馈 1.0 发布时指定过「地址」（位置字段 location），2.0 `publish.py` 漏实现。02 连 9222 实测：`input[placeholder="搜索位置"]` 输入「Marina Bay」候选第一条「滨海湾/新加坡」⇒ 确认 1.0 填的就是位置字段 = Marina Bay（滨海湾）。落：STD-009 §3.3 补「默认值 = 账号级配置 `[steps.upload].location`，当前 `"Marina Bay"`」；交 03 补 `set_location`（与 reconcile 对账命令同一 prompt）
 - **recheck 补「对账回填」三段式（02 拍板，ADR-042 决策 6）**：用户问 recheck 业务流程（N 款=N tab 停留？人点发布后 AI 接不接？）⇒ 明确 recheck =「批量预填 → 人点发布 → 对账回填」，但「人点发布后」缺回填（账本停 `PENDING`、幂等只拦 `SUCCEEDED`/`SUBMITTED_UNVERIFIED` 不拦 `PENDING` ⇒ 重跑重复预填 + `video_id` 缺失断 D-3 依据）。落：新增独立对账命令（读 T22 作品列表匹配 `PENDING` → 回填 `SUCCEEDED`+`video_id`），`record_upload.py` 手动兜底；匹配键 = `style_code` 回退标题文案，唯一性交 03 真跑验证。⏸ 交 03

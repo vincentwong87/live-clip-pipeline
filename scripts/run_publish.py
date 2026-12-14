@@ -58,6 +58,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", default="data", type=Path, help="落盘根目录（默认 data）")
     parser.add_argument("--session", required=True, help="场次 ID（如 20261207）")
     parser.add_argument("--account", default=None, help="目标账号（覆盖 config）")
+    parser.add_argument(
+        "--location",
+        default=None,
+        help=(
+            "发布位置（覆盖 config 的 ``[steps.upload].location``）—— "
+            "给空串 = 不填位置"
+        ),
+    )
     parser.add_argument("--config", default=Path("config.toml"), type=Path, help="配置文件路径")
     parser.add_argument(
         "--only",
@@ -140,6 +148,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"参数错误：mode={mode!r} 非法（只支持 {'/'.join(PUBLISH_MODES)}）", file=sys.stderr)
         return EXIT_USAGE
 
+    # ⚠️ **位置是账号级配置**（STD-009 §3.3）—— 换账号改 config，代码零改动。
+    # 空 = 不填位置（字段本身可选）。
+    location = args.location if args.location is not None else cfg.location
+    location_expect = cfg.location_expect
+
     packaged_dir = ws.clips / "_packaged"
     items = _collect_items(packaged_dir, args.only, ws.ledger / "edited.json")
     if not items:
@@ -215,6 +228,8 @@ def main(argv: list[str] | None = None) -> int:
                 when=when,
                 work_dir=ws.clips / "_publish" / key,
                 close_tab=args.close_tab,
+                location=location,
+                location_expect=location_expect,
             )
         except PublishError as exc:
             failed += 1
@@ -277,6 +292,8 @@ def _echo_form(result: PublishResult) -> None:
     schedule = readback.get("schedule", []) or []
     if schedule:
         print(f"  定时：{', '.join(str(s) for s in schedule)}")
+    location = str(readback.get("location", "") or "")
+    print(f"  位置：{location or '(未填)'}")
     switches = readback.get("switches", {}) or {}
     if switches:
         print("  开关：")
@@ -297,6 +314,8 @@ def _publish_one(
     when: datetime | None,
     work_dir: Path,
     close_tab: bool = False,
+    location: str = "",
+    location_expect: str = "",
 ) -> PublishResult:
     """跑一条的完整发布流程。"""
     title = str(meta.get("title", "") or "")
@@ -317,6 +336,8 @@ def _publish_one(
         description=description,
         hashtags=hashtags,
         scheduled_at=when,
+        location=location,
+        location_expect=location_expect,
         work_dir=work_dir,
     )
     result.style_code = str(meta.get("style_code", "") or "")
