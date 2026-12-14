@@ -412,6 +412,15 @@ max_tokens = 4000
 reasoning_effort = "low"
 # 款图库目录 —— **商品图参考**的查找位置（ADR-040 决策 2）
 gallery_dir = "data/cache/feishu_img"
+# **视觉识别**（双图：商品图 + 直播人台帧）—— ADR-041 决策 2
+# ⚠️ **必须 ≥8000**：实测 2000 时 reasoning token 撞上限、content 返回空
+vision_model = "MiniMax-M4"
+vision_max_tokens = 8000
+vision_reasoning_effort = "low"
+# 定位人台帧时抽几帧候选（切片里不一定每帧都是人台 ⇒ 必须有「挑」这一步）
+torso_frame_count = 6
+# 人台帧网格单格边长（px）—— 编号要清晰可见，它是模型回答的坐标系
+torso_cell_px = 300
 
 [steps.ledger]
 # 累计出片数提醒阈值。同款 ≥ 此值 → 提醒「已剪过 N 次」（spec §3.7）

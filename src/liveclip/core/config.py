@@ -756,12 +756,24 @@ class CoverConfig:
     :param max_tokens: 钩子生成的输出上限
     :param reasoning_effort: 思考档位。默认 ``low``
     :param gallery_dir: 款图库目录（**商品图参考**的查找位置，ADR-040 决策 2）
+    :param vision_model: **视觉识别**模型（双图 M4 调用）。与钩子文案分开 ——
+        钩子是 Flash（结构化输出够用），视觉识别要旗舰推理。
+    :param vision_max_tokens: 视觉识别输出上限。**必须 ≥8000** ——
+        实测 2000 时 reasoning token 撞上限、content 返回空（ADR-007 代价表）
+    :param vision_reasoning_effort: 视觉识别思考档位
+    :param torso_frame_count: 定位人台帧时抽几帧候选
+    :param torso_cell_px: 人台帧网格单格边长（px）
     """
 
     model: str = "MiniMax-M3.1-Flash"
     max_tokens: int = 4000
     reasoning_effort: str = "low"
     gallery_dir: str = "data/cache/feishu_img"
+    vision_model: str = "MiniMax-M4"
+    vision_max_tokens: int = 8000
+    vision_reasoning_effort: str = "low"
+    torso_frame_count: int = 6
+    torso_cell_px: int = 300
 
 
 @dataclass(frozen=True, slots=True)

@@ -43,20 +43,28 @@ import contextlib
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from liveclip.copy import scan_risk
 from liveclip.core.ffmpeg import run_ffmpeg
 from liveclip.core.probe import ProbeError, probe
-from liveclip.match import frame_no_to_sec
+from liveclip.match import LLMUsage, frame_no_to_sec
 
 __all__ = [
     "COVER_BLACKLIST_TERMS",
     "COVER_COPY_PROMPT",
+    "COVER_VISION_ATTRS",
+    "COVER_VISION_PROMPT",
     "CoverError",
+    "VisualAttrs",
     "build_cover_prompt",
+    "build_cover_prompt_from_attrs",
     "cover_lines",
+    "detect_attr_issues",
+    "extract_visual_attrs",
     "generate_cover",
     "generate_cover_copy",
+    "locate_torso_frame",
     "pick_frame",
     "resolve_cover_reference",
     "scale_cover",
@@ -306,7 +314,494 @@ COVER_FIDELITY_BLOCK = """【参考图 —— 唯一标准，逐项严格照它�
 5. 面料质感：织造/印花，一眼区分，不得画成印花或刺绣质感。
 参考图里有的（颜色/款式/门襟）逐项保持；参考图里没有的（立领/口袋/腰带/印花）一律不加。
 
+【呈现形态 —— 不照参考图的摆放方式】
+6. 把衣服穿在无头人台（人体模型架）上，肩部撑开、袖子自然下垂，完整展示上身效果；
+   衣服必须「穿起来」呈现，不得复刻参考图的挂衣架/平铺形态。
+
 """
+
+
+#: **通用视觉属性字段框架**（9 项，按「服装通用维度」设计）。
+#:
+#: ⚠️ **通用原则，不做 case 补丁** —— 任何款都这么切，跟款号无关。
+COVER_VISION_ATTRS: tuple[str, ...] = (
+    "color",
+    "inner_color",
+    "silhouette",
+    "collar",
+    "placket",
+    "buttons",
+    "sleeve",
+    "hem",
+    "fabric_texture",
+)
+
+#: **字段来源分工**（方案级核心，ADR-041 决策 2）。
+#:
+#: | 字段 | 数据源 | 为什么 |
+#: |---|---|---|
+#: | ``silhouette`` | **直播人台帧** | 穿上身才有的立体信息，商品图（挂衣架）没有 |
+#: | 其余 8 项 | **商品图** | 挂衣架图细节清晰、无水印 |
+#:
+#: 切分依据是**「图里有没有这个信息」**，不是某一款的特例。
+COVER_VISION_SILHOUETTE_SOURCE = "torso"
+
+#: **双图视觉识别 prompt**（通用版，禁止给单个字段加码）。
+#:
+#: ⚠️ **不给某个字段单独写判定步骤** —— 02 实测：给「门襟」单独加判定步骤后，
+#: 模型对**别的**字段也开始套先验；通用版反而更稳。
+COVER_VISION_PROMPT = """这是同一件中式女装上衣的两张图：
+- 图A 是商品图（挂衣架拍的平面图）：颜色、门襟、盘扣、领型等平面细节清晰，但挂衣架状态看不出立体廓形。
+- 图B 是同一件衣服穿在人台上的直播画面：能看出穿上身之后的立体廓形（收腰、伞摆、直筒等）。
+
+请结合两张图提取具体视觉属性。**字段来源分工（严格）**：
+- silhouette（廓形/版型）—— 只看图B（图B是人台立体上身效果，能看出肩→腰→下摆的宽窄变化）；
+- 其余所有字段（color / inner_color / collar / placket / buttons / sleeve / hem / fabric_texture）—— 只看图A，完全忽略图B。
+
+【识别总要求 —— 通用】
+1. 只描述确实看到的，不推测不脑补；
+2. 每个字段给具体可核对描述，禁「一般/常见/普通」模糊词；
+3. 警惕「常见形态」先验：图里衣服实际是什么就写什么，不要套「直筒」「对襟」这种默认形态；
+4. 拿不准写「看不清」。
+
+只输出 JSON 对象，字段：
+{
+  "color": "主色",
+  "inner_color": "内里颜色",
+  "silhouette": "廓形/版型：肩→腰→下摆的宽窄变化（收腰？伞摆？直筒？），只看图B",
+  "collar": "领型",
+  "placket": "门襟线的位置与走势（从领口到下摆，线在什么位置、怎么走），只看图A",
+  "buttons": "盘扣数量+样式+点缀",
+  "sleeve": "袖型",
+  "hem": "下摆形状",
+  "fabric_texture": "材质质感"
+}
+"""
+
+#: **模糊/缺失字段的占位词**（识别结果命中这些词 ⇒ 视为「没识别出来」）。
+_VAGUE_MARKERS: frozenset[str] = frozenset(
+    {
+        "看不清",
+        "不清楚",
+        "未知",
+        "无",
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "不确定",
+        "无法辨认",
+        "无法确定",
+        "-",
+        "—",
+    }
+)
+
+
+class VisualAttrs:
+    """视觉识别结果 + 字段质量标记。
+
+    **为什么单独一个类型**：识别结果里「哪些字段没识别出来」是**一等信息**
+    —— 缺失字段必须标出来交人，**不能脑补**（prompt §八 第 5 点）。
+
+    :param values: 字段 → 描述文本
+    :param missing: 空值字段名
+    :param vague: 「看不清」这类占位词命中的字段名
+    """
+
+    __slots__ = ("missing", "usage", "vague", "values")
+
+    def __init__(
+        self,
+        values: dict[str, str],
+        *,
+        missing: list[str] | None = None,
+        vague: list[str] | None = None,
+        usage: LLMUsage | None = None,
+    ) -> None:
+        self.values = dict(values)
+        self.missing = list(missing or [])
+        self.vague = list(vague or [])
+        self.usage = usage
+
+    def __getitem__(self, key: str) -> str:
+        return self.values[key]
+
+    def get(self, key: str, default: str = "") -> str:
+        return self.values.get(key, default)
+
+    def to_dict(self) -> dict[str, object]:
+        """落盘形态（**含 usage**，沿 ADR-016 token/豆用量落盘要求）。"""
+        payload: dict[str, object] = {
+            "values": dict(self.values),
+            "missing": list(self.missing),
+            "vague": list(self.vague),
+        }
+        if self.usage is not None:
+            payload["usage"] = self.usage.to_dict()
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, object]) -> VisualAttrs:
+        """从落盘形态读回。"""
+        values = payload.get("values")
+        if not isinstance(values, dict):
+            values = {}
+        return cls(
+            {str(k): str(v) for k, v in values.items()},
+            missing=[str(x) for x in _str_list(payload.get("missing"))],
+            vague=[str(x) for x in _str_list(payload.get("vague"))],
+        )
+
+    @property
+    def ok(self) -> bool:
+        """所有字段都有可用值（无缺失、无模糊）？"""
+        return not self.missing and not self.vague
+
+    def __repr__(self) -> str:  # pragma: no cover —— 调试用
+        return f"VisualAttrs(values={len(self.values)}, missing={self.missing}, vague={self.vague})"
+
+
+def _str_list(raw: object) -> list[str]:
+    """把任意值转成字符串列表（读落盘 JSON 时用）。"""
+    if not isinstance(raw, list):
+        return []
+    return [str(x) for x in raw]
+
+
+def detect_attr_issues(values: dict[str, str]) -> tuple[list[str], list[str]]:
+    """检出**缺失**与**模糊**字段（**不脑补**，只标出来）。
+
+    :param values: 字段 → 描述文本
+    :return: ``(缺失字段名, 模糊字段名)``
+    """
+    missing: list[str] = []
+    vague: list[str] = []
+    for key in COVER_VISION_ATTRS:
+        text = str(values.get(key, "") or "").strip()
+        if not text:
+            missing.append(key)
+        elif text.lower() in _VAGUE_MARKERS or text in _VAGUE_MARKERS:
+            vague.append(key)
+    return missing, vague
+
+
+def _parse_attrs_json(raw: str) -> dict[str, str]:
+    """解析识别输出 JSON（容忍 ```json 包裹 + 前后废话）。"""
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text[3:]
+        if text.lower().startswith("json"):
+            text = text[4:]
+        if "```" in text:
+            text = text.split("```")[0]
+    text = text.strip().strip("`").strip()
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        raise CoverError(f"视觉识别输出不是合法 JSON —— 模型返回：{raw[:300]}")
+    try:
+        payload = json.loads(text[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise CoverError(f"视觉识别 JSON 解析失败：{exc} —— 模型返回：{raw[:300]}") from exc
+    if not isinstance(payload, dict):
+        raise CoverError(f"视觉识别 JSON 根节点必须是对象 —— 模型返回：{raw[:300]}")
+    return {str(k): str(v) for k, v in payload.items()}
+
+
+def extract_visual_attrs(
+    product_img: Path,
+    torso_img: Path,
+    *,
+    model_id: str = "MiniMax-M4",
+    max_tokens: int = 8000,
+    reasoning_effort: str = "low",
+) -> VisualAttrs:
+    """**双图视觉识别** —— 商品图 + 直播人台帧 ⇒ 该款具体视觉属性。
+
+    **为什么要双图**（ADR-041 决策 2，02 实测）：
+
+    - 商品图是**挂衣架**拍的，看不出立体廓形 ⇒ 单商品图识别 ``silhouette``
+      **必错成「直筒」**（图里根本没这个信息，再怎么仔细看也看不到）；
+    - 直播切片里**有「衣服穿在人台」**的画面 ⇒ 能看出收腰 / 伞摆。
+
+    ⇒ 商品图管平面细节，人台帧管立体廓形，**两者结合才完整**。
+
+    ⚠️ **识别文字只是辅助**（ADR-041 决策 3）：平面细节（门襟/盘扣/颜色）
+    最终靠「商品图参考」保真 —— 02 实测门襟识别文字偶发退化成「对襟」，
+    但开拍以商品图为原型时仍画对了偏襟。
+    ⇒ **真正必须写死进 prompt 的是 ``silhouette``**（商品图上没有）。
+
+    ⚠️ **款号 sku 不进 prompt**（禁传红线）—— 只传两张图。
+
+    ⚠️ **``max_tokens`` 必须 ≥8000** —— 实测 2000 时 reasoning token 撞上限、
+    content 返回空（ADR-007 代价表），哪怕只是要一段 JSON。
+
+    :param product_img: 商品图（平面细节来源）
+    :param torso_img: 直播人台帧（廓形来源）
+    :raises CoverError: 图片不存在 / LLM 调用失败 / 输出不是合法 JSON
+    """
+    from liveclip.match import MatchError, _b64_image, call_llm_with_usage
+
+    for path, name in ((product_img, "商品图"), (torso_img, "人台帧")):
+        if not path.exists():
+            raise CoverError(f"{name}不存在：{path}")
+
+    parts: list[dict[str, Any]] = [
+        {"type": "text", "text": COVER_VISION_PROMPT},
+        {"type": "text", "text": "【图A 商品图】"},
+        {"type": "image_url", "image_url": {"url": _b64_image(product_img)}},
+        {"type": "text", "text": "【图B 直播人台帧】"},
+        {"type": "image_url", "image_url": {"url": _b64_image(torso_img)}},
+    ]
+    try:
+        raw, usage = call_llm_with_usage(
+            parts,
+            model_id=model_id,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+    except MatchError as exc:
+        raise CoverError(f"视觉识别失败：{exc}") from exc
+
+    payload = _parse_attrs_json(raw)
+    values = {key: str(payload.get(key, "") or "").strip() for key in COVER_VISION_ATTRS}
+    missing, vague = detect_attr_issues(values)
+    return VisualAttrs(values, missing=missing, vague=vague, usage=usage)
+
+
+#: **按识别结果拼装的封面 prompt 模板**（ADR-041 决策 3）。
+#:
+#: ⚠️ **每个字段写死具体值**（如「主色深灰黑」「门襟偏襟，领口右偏→斜线→下摆回前中」），
+#: 不是「照参考图」泛指令 —— v3 手写死具体事实的做法，正是要自动化的对象。
+COVER_PROMPT_FROM_ATTRS_TEMPLATE = """这是一件中式女装上衣的商品图，是这款衣服的唯一标准。请以它为原型，生成一张竖版短视频封面图（9:16）。
+
+【服装保真清单 —— 逐项严格照参考图，任何一项都不得改变】
+1. 颜色：主色{color}，内里{inner_color}，不得改色。
+2. 廓形/版型（本款核心设计点）：{silhouette}，必须严格按这个宽窄变化走，不得改成直筒；
+3. 领型：{collar}，不得加立领、交领或任何参考图上没有的领子。
+4. 门襟（本款核心设计点）：{placket}；必须严格按这条走势排列，不得画成其它形式。
+5. 盘扣：{buttons}，数量与排列路线照参考图。
+6. 袖子：{sleeve}。
+7. 下摆：{hem}。
+8. 面料质感：{fabric_texture}，不得画成印花或刺绣质感。
+9. 参考图中没有的元素（立领、口袋、腰带、印花图案、额外盘扣），一律不得添加。
+
+【呈现要求】
+1. 把衣服穿在无头人台（人体模型架）上，肩部撑开、袖子自然下垂，完整展示上身效果；
+   衣服必须「穿起来」呈现，不得复刻参考图的挂衣架/平铺形态；
+2. 衣服是画面主体；
+3. 背景简洁暖色调，适度虚化，整体干净有高级感；
+4. 顶部三分之一留出文字区，不得遮挡服装；
+5. 画面中不得出现人物脸部或手。
+
+【文案要求 —— 逐字照写，一个字都不能改】
+1. 第一行（主标题，超大字号）：{title}
+2. 第二行（副标题，中等字号）：{subtitle}
+
+【版式要求】
+1. 两行文字放画面上方三分之一，不得遮挡服装主体；
+2. 主标题暖金色粗体大字加深色描边，副标题白色；
+3. 主副标题字号层级明显拉开，手机小图主标题一眼看清；
+4. 文字与背景足够对比度，必要时加深色衬底。
+
+【禁止项】
+1. 中文字必须完全正确，不得错字、乱码、缺笔画、繁简混用；
+2. 不得添加上述两行之外的任何文字；
+3. 服装款式、颜色、门襟、盘扣严格照参考图，不得改变；
+4. 不得把面料画成印花或刺绣质感。
+
+不需要提案，请直接生成并输出图片。"""
+
+
+def build_cover_prompt_from_attrs(
+    attrs: VisualAttrs | dict[str, str],
+    title: str,
+    subtitle: str,
+) -> str:
+    """把视觉识别结果**逐项填进**详细 prompt（ADR-041 决策 3）。
+
+    :param attrs: :func:`extract_visual_attrs` 的结果（或等价的字段 dict）
+    :param title: 主标题（钩子）
+    :param subtitle: 副标题
+    :raises CoverError: 文案缺失 / 文案命中合规红线 / 关键字段缺失
+    """
+    title = title.strip()
+    subtitle = subtitle.strip()
+    if not title or not subtitle:
+        raise CoverError("封面文案缺失 —— **不编造**")
+
+    hits = scan_risk(f"{title} {subtitle}")
+    if hits:
+        raise CoverError("封面文案命中合规红线（**不静默改写**，需人决定）：" + "、".join(hits))
+
+    values = attrs.values if isinstance(attrs, VisualAttrs) else dict(attrs)
+    missing, vague = detect_attr_issues(values)
+
+    # ⚠️ **silhouette 缺失是硬失败** —— 商品图上没有这个信息，
+    #    识别不出来就等于没有廓形约束 ⇒ 出图必然退化成直筒。
+    if "silhouette" in missing or "silhouette" in vague:
+        raise CoverError(
+            "silhouette（廓形）未识别出来 —— 它只能来自直播人台帧，"
+            "商品图上没有这个信息。**不脑补**：请换一张人台帧重试，"
+            "或人工把廓形写进 prompt"
+        )
+
+    filled = {key: (str(values.get(key, "")).strip() or "（未识别）") for key in COVER_VISION_ATTRS}
+    return COVER_PROMPT_FROM_ATTRS_TEMPLATE.format(
+        title=title,
+        subtitle=subtitle,
+        **filled,
+    )
+
+
+#: **人台帧定位 prompt**（单一问题，低 token）。
+#:
+#: ⚠️ **只问一个问题** —— 「哪张是衣服穿在人台、遮挡最少」，
+#: 不问别的（问多了模型会开始答非所问）。
+TORSO_FRAME_PROMPT = """下面是同一段直播切片抽出的若干帧，每帧左上角有编号（F1、F2…）。
+
+请只回答一个问题：**哪一帧是「这件衣服完整穿在人台/模特身上、衣服展示得最完整、被遮挡最少」的帧？**
+
+判据（逐条检查）：
+1. 画面里能明显看到**一件完整的衣服**（不是空人台、不是花艺/背景特写、不是主播脸部特写）；
+2. 衣服**穿在**人台或模特身上（不是挂着、不是平铺）；
+3. 上身部分（领口、门襟、盘扣、袖子、下摆）**尽量都露出来**，没有被主播的手或身体挡住；
+4. 画面里只有这一件衣服（没有别的款混进来）。
+
+只输出那个编号本身（例如 ``F5``），不要任何解释。如果**没有任何一帧**满足上述条件，输出 ``NONE``。
+
+可用编号：{labels}
+"""
+
+#: 定位不到时的哨兵值（模型回「没有合格帧」）。
+_TORSO_NONE = "NONE"
+
+
+def locate_torso_frame(
+    clip: Path,
+    work_dir: Path,
+    *,
+    frame_count: int = 6,
+    model_id: str = "MiniMax-M4",
+    max_tokens: int = 8000,
+    reasoning_effort: str = "low",
+    cols: int | None = None,
+    cell: int = 300,
+) -> Path | None:
+    """定位「衣服完整穿在人台、遮挡少」的帧（ADR-041 决策 2 的数据源）。
+
+    **为什么必须挑，不能随便取一帧**（02 实测）：切片里**不一定每帧都是人台**
+    —— 实测 42 组候选帧里 f_001 是空人台、f_003/f_004 是主播讲话遮挡、
+    只有 f_004/f_005 才看得清衣服 ⇒ **必须有「挑」这一步**。
+
+    **流程**：等间隔抽 ``frame_count`` 帧 → 拼成**带编号**网格（编号 F1..Fn）
+    → M4 单问挑一帧 → 返回该帧原图。
+
+    ⚠️ **挑不出来就返回 ``None``**（不瞎猜、不静默用一张不合格的帧）——
+    ``silhouette`` 只能来自人台帧，用错帧 = 廓形错 = 出图退化。
+
+    ⚠️ **``max_tokens`` 必须 ≥8000** —— 实测 2000 时 reasoning token 撞上限、
+    content 返回空（ADR-007 代价表），哪怕只是要一个编号。
+
+    ⚠️ **本函数不挑「商品帧」** —— 它只管「人台帧」（轮廓来源）；
+    商品图管平面细节，两者分工见 :data:`COVER_VISION_ATTRS`。
+
+    :param clip: 直播切片
+    :param work_dir: 中间产物目录（帧 + 网格 + stdout 留痕）
+    :param frame_count: 抽几帧候选
+    :return: 人台帧路径；**挑不出时返回 ``None``**
+    :raises CoverError: 视频探测失败 / 抽帧失败 / LLM 调用失败
+    """
+    from liveclip.core.ffmpeg import FfmpegError
+    from liveclip.core.probe import ProbeError
+    from liveclip.match import MatchError, build_frame_grid, call_llm_with_usage
+
+    try:
+        info = probe(clip)
+    except ProbeError as exc:
+        raise CoverError(f"切片探测失败：{exc}") from exc
+    if info.duration_seconds <= 0:
+        raise CoverError(f"切片时长非法：{clip}")
+
+    if frame_count <= 0:
+        return None
+
+    frames_dir = work_dir / "torso_frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    # 等间隔采样点（铺满全片，避免最后一帧越界）
+    step = info.duration_seconds / frame_count
+    secs = [min(info.duration_seconds - 0.001, i * step + step / 2.0) for i in range(frame_count)]
+
+    frames: list[Path] = []
+    for index, sec in enumerate(secs):
+        out = frames_dir / f"f_{index + 1:03d}.jpg"
+        if not out.exists():
+            try:
+                run_ffmpeg(
+                    [
+                        "-ss",
+                        f"{sec:.3f}",
+                        "-i",
+                        str(clip),
+                        "-frames:v",
+                        "1",
+                        "-q:v",
+                        "2",
+                        "-y",
+                        str(out),
+                    ],
+                    timeout=300.0,
+                )
+            except FfmpegError as exc:
+                raise CoverError(f"抽帧失败（{sec:.3f}s）：{exc}") from exc
+        if out.exists():
+            frames.append(out)
+
+    if not frames:
+        return None
+
+    # 带编号的网格 —— **编号是模型回答的坐标系**，必须清晰可见
+    grid = build_frame_grid(frames, work_dir / "torso_grid.jpg", cols=cols, cell=cell)
+    labels = [f"F{i + 1}" for i in range(len(frames))]
+
+    parts: list[dict[str, Any]] = [
+        {"type": "text", "text": TORSO_FRAME_PROMPT.format(labels="、".join(labels))},
+        {"type": "image_url", "image_url": {"url": _b64_image_local(grid)}},
+    ]
+    try:
+        raw, _usage = call_llm_with_usage(
+            parts,
+            model_id=model_id,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+    except MatchError as exc:
+        raise CoverError(f"人台帧定位失败：{exc}") from exc
+
+    answer = raw.strip().upper().replace("图", "").replace("帧", "").strip()
+    # 容忍模型回「F5」「第5帧」这类变体
+    digits = ""
+    for ch in answer:
+        if ch.isdigit():
+            digits += ch
+        elif digits:
+            break
+    if not digits:
+        return None
+    index = int(digits) - 1
+    if index < 0 or index >= len(frames):
+        return None
+    return frames[index]
+
+
+def _b64_image_local(path: Path) -> str:
+    """图片转 data URL（复用 match 模块的既有实现，避免重复实现）。"""
+    from liveclip.match import _b64_image
+
+    return _b64_image(path)
 
 
 def cover_lines(

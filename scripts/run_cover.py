@@ -31,13 +31,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from liveclip.core.config import CoverConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.workspace import Workspace
 from liveclip.cover import (
     CoverError,
     build_cover_prompt,
+    build_cover_prompt_from_attrs,
     cover_lines,
+    extract_visual_attrs,
     generate_cover,
+    locate_torso_frame,
     pick_frame,
     resolve_cover_reference,
 )
@@ -97,12 +101,49 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只打印提示词与将用的输入帧，**不调开拍、不扣豆**",
     )
+    parser.add_argument(
+        "--config",
+        default=Path("config.toml"),
+        type=Path,
+        help="配置文件路径（读 ``[steps.cover]`` 段）",
+    )
+    parser.add_argument(
+        "--vision",
+        action="store_true",
+        help=(
+            "**双图视觉识别链路**（ADR-041）：商品图 + 直播人台帧 ⇒ "
+            "识别具体视觉属性 ⇒ 填进详细 prompt。"
+            "**不给这个开关就走旧的「空参数」路径**（颜色/款式描述是空的）"
+        ),
+    )
+    parser.add_argument(
+        "--torso-frames",
+        default=6,
+        type=int,
+        help="定位人台帧时抽几帧候选（默认 6）",
+    )
+    parser.add_argument(
+        "--recut-session",
+        default=None,
+        help=(
+            "选片目录名（如 ``s25``）—— **切片路径来源**。"
+            "``copy.json`` 里没有 path 字段，切片要按 group 号从选片目录找："
+            "``<root>/recut/<recut-session>/group<NN>_素材.mp4``。"
+            "不给就用 ``copy.json`` 的 path 字段（1.0 时代才有）"
+        ),
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     ws = Workspace(root=args.root, session_id=args.session)
+
+    cfg: CoverConfig | None = None
+    try:
+        cfg = load_step_config(args.config, "cover", CoverConfig)
+    except Exception as exc:  # 配置读不到不该阻断（默认值兜底）
+        print(f"⚠️ 读配置失败（用默认值）：{exc}", file=sys.stderr)
 
     copy_path = ws.segments / "copy.json"
     if not copy_path.exists():
@@ -128,7 +169,12 @@ def main(argv: list[str] | None = None) -> int:
             "fabric_term": str(copy_item.get("fabric_term", "")),
             "color_and_style": str(copy_item.get("color_and_style", "")),
             "group_id": copy_item.get("group_id"),
+            "style_index": _style_index,
         }
+        if args.recut_session:
+            style["path"] = str(
+                args.root / "recut" / args.recut_session / f"group{int(_style_index):02d}_素材.mp4"
+            )
         targets.append((key, style, copy_item))
 
     if not targets:
@@ -153,6 +199,9 @@ def main(argv: list[str] | None = None) -> int:
                 sku=args.sku,
                 color=args.color,
                 cover_sec=args.cover_sec,
+                cfg=cfg,
+                vision=args.vision,
+                torso_frames=args.torso_frames,
             )
         except CoverError as exc:
             failed += 1
@@ -178,8 +227,18 @@ def _handle_one(
     sku: str = "",
     color: str | None = None,
     cover_sec: float | None = None,
+    cfg: CoverConfig | None = None,
+    vision: bool = False,
+    torso_frames: int = 6,
 ) -> None:
     """处理一条：定位切片 → 生成两行文案 → 拼提示词 → 选参考图 → 出图。
+
+    **两条链路**（ADR-041）：
+
+    - ``vision=True``（**新**）：商品图 + 直播人台帧 ⇒ **双图视觉识别** ⇒
+      具体视觉属性逐项填进详细 prompt ⇒ 出图。
+    - ``vision=False``（旧）：``build_cover_prompt`` 的「空参数」路径 ——
+      ``color_and_style`` 没颜色 ⇒ 开拍空猜（v1 虚构的根因）。
 
     **参考图优先级（ADR-040 决策 2）**：sku 商品图（首选）→ 切片帧（兜底）。
     """
@@ -194,17 +253,66 @@ def _handle_one(
 
     # ── 参考图：商品图优先，切片帧兜底 ──────────────────────────────────
     product_img = resolve_cover_reference(sku, color) if sku else None
-    prompt = build_cover_prompt(
-        lines,
-        fabric_term=str(style.get("fabric_term", "")),
-        color_and_style=str(style.get("color_and_style", "")),
-        product_reference=product_img is not None,
-    )
+
+    work_dir = ws.clips / "_cover" / key
+    torso_img: Path | None = None
+    attrs = None
+
+    if vision:
+        if product_img is None:
+            raise CoverError(
+                "--vision 需要商品图（sku 在图库有图）—— "
+                "双图识别的平面细节来源是商品图，没有它整条链路不成立"
+            )
+        # ① 定位人台帧（廓形来源）
+        torso_img = locate_torso_frame(
+            clip,
+            work_dir,
+            frame_count=torso_frames,
+            model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
+            max_tokens=(cfg.vision_max_tokens if cfg else 8000),
+            reasoning_effort=(cfg.vision_reasoning_effort if cfg else "low"),
+            cell=(cfg.torso_cell_px if cfg else 300),
+        )
+        if torso_img is None:
+            raise CoverError(
+                "定位不到人台帧 —— **不瞎猜**。"
+                "silhouette（廓形）只能来自人台帧，用错帧出图必然退化成直筒。"
+                "请人工指定人台帧后重跑"
+            )
+        # ② 双图识别
+        attrs = extract_visual_attrs(
+            product_img,
+            torso_img,
+            model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
+            max_tokens=(cfg.vision_max_tokens if cfg else 8000),
+            reasoning_effort=(cfg.vision_reasoning_effort if cfg else "low"),
+        )
+        if attrs.missing or attrs.vague:
+            print(
+                f"  ⚠️ 识别字段缺失={attrs.missing} 模糊={attrs.vague}（不脑补，照标注值出图）",
+                file=sys.stderr,
+            )
+        prompt = build_cover_prompt_from_attrs(attrs, lines[0], lines[1])
+        # usage 落盘（ADR-016）
+        _write_vision_usage(work_dir, key, attrs, torso_img)
+    else:
+        prompt = build_cover_prompt(
+            lines,
+            fabric_term=str(style.get("fabric_term", "")),
+            color_and_style=str(style.get("color_and_style", "")),
+            product_reference=product_img is not None,
+        )
 
     print(f"\n═══ {key} ═══")
     print(f"输入切片：{clip}")
     print(f"两行文案：{lines[0]} / {lines[1]}")
     print(f"参考图：{'商品图 ' + str(product_img) if product_img else '切片帧（兜底）'}")
+    if torso_img is not None:
+        print(f"人台帧：{torso_img}")
+    if attrs is not None:
+        for field, value in attrs.values.items():
+            print(f"  · {field}: {value}")
     print("提示词全文：")
     print("-" * 60)
     print(prompt)
@@ -213,7 +321,6 @@ def _handle_one(
     if dry_run:
         return
 
-    work_dir = ws.clips / "_cover" / key
     if product_img is not None:
         reference = product_img
     else:
@@ -230,6 +337,24 @@ def _handle_one(
         session_id=kaipai_session,
     )
     print(f"✅ 封面已落盘：{out}")
+
+
+def _write_vision_usage(
+    work_dir: Path,
+    key: str,
+    attrs: Any,
+    torso_img: Path,
+) -> Path:
+    """把视觉识别结果 + token 用量落盘（ADR-016）。
+
+    ⚠️ **不落款号** —— 识别结果里没有款号，禁传红线在本地文件层面也守得住。
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    payload = attrs.to_dict()
+    payload["torso_frame"] = str(torso_img)
+    out = work_dir / "vision_attrs.json"
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out
 
 
 def _resolve_clip(raw_path: str, root: Path) -> Path:
