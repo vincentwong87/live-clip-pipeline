@@ -26,6 +26,7 @@
 4. **回读回填**：发布后回读 `platform_video_id` → 调 `record_upload.py` 的既有回填逻辑；回读失败 → `SUBMITTED_UNVERIFIED`，零自动重试。
 5. **CLI 入口**（建议 `scripts/run_publish.py`）：读成片元数据（title/description/hashtags）→ 调 publish.py → 回读回填。
 6. **config**：`[steps.upload]` 加 `mode` 字段（默认 `"recheck"`）。
+7. **开关区处置**（照 STD-009 §4 新版）：`role=switch` 用真实鼠标点击 —— **「AI 生成的内容」固定开**（封面是开拍 AI 重绘、文案 LLM 写，必须披露）、**「披露作品内容」（商业）保持关**；其余（高清上传/评论/复用内容/观众控制/音乐版权检查/内容快速检查）保持默认不动。
 
 ## ⚠️ 一个待验证点：填 caption 正文的「清空 + 覆盖」
 
