@@ -378,11 +378,15 @@ def _raw_for(packaged_dir: Path, key: str, ledger: dict[str, Any]) -> Path | Non
     """
     recorded = str(ledger.get(key, {}).get("raw_clip_path", "") or "")
     if recorded:
+        # package.py 记的是「相对 cwd」的路径（如 data/sessions/...），
+        # 不是相对 data/sessions 的路径 —— 直接用 Path(recorded) 命中。
         path = Path(recorded)
-        if not path.is_absolute():
-            path = packaged_dir.parent.parent.parent / recorded
         if path.exists():
             return path
+        # 兼容历史格式：万一记的是相对 data/sessions 的旧格式，回退拼一层。
+        legacy = packaged_dir.parent.parent.parent / recorded
+        if legacy.exists():
+            return legacy
 
     raw_dir = packaged_dir / "_raw"
     if not raw_dir.exists():
