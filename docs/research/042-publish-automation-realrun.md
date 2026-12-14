@@ -217,7 +217,16 @@ status = pending（已停在点发布前）
 
 ---
 
-## 5. recheck 关 tab（防堆 tab）—— ✅ 跑通
+## 5. recheck 关 tab（防堆 tab）—— ⚠️ **本节口径已被推翻（2026-12-15）**
+
+> **⚠️ 本节结论已作废，勿据此改代码。**
+> **作废原因**：关 tab 的动机是「调试时反复跑，每跑一遍留一个 tab（现场堆到 10 个）」，
+> 但**这跟 recheck 的语义直接矛盾** —— recheck 存在的意义就是「表单填好、停在点发布前、
+> **等人点发布**」⇒ **tab 关了人根本点不了**。
+> **现行口径**（见 [STD-009 §2.5](../standards/009-tiktok-publish-sop.md) 与
+> [RES-043](043-real-publish-hashtag5-cover-basis.md) §5）：**recheck 成功后默认保留 tab**
+> （只断 WS 连接）；嫌堆积时显式 `--close-tab` / `--close-old-tabs`。
+> 下方原文保留仅作**来龙去脉**记录。
 
 **现象**：recheck 成功后不关 tab ⇒ **每跑一遍留一个 tab**（现场堆到 10 个）。
 ⇒ `recheck` 成功分支 `return` 前 `close_tab()`；**auto 分支不能关**（点发布 + 读 `video_id` 要在同一个 tab）。

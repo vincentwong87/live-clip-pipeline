@@ -329,20 +329,59 @@ class TikTokPublisher:
             time.sleep(0.5)
         raise PublishError(f"页面加载超时（{timeout:.0f}s）—— readyState 没到 complete")
 
+    @property
+    def tab_id(self) -> str:
+        """当前 tab 的 CDP target id（空 = 没连上）。"""
+        return self._tab_id
+
     def close_tab(self) -> None:
         """关掉当前 tab（**代替刷新**做状态重置）。"""
         self._close_ws()
         if self._tab_id:
-            try:
-                request = urllib.request.Request(
-                    f"http://localhost:{self.port}/json/close/{self._tab_id}",
-                    method="PUT",
-                )
-                with urllib.request.urlopen(request, timeout=5):
-                    pass
-            except (urllib.error.URLError, OSError):
+            self.close_tab_by_id(self._tab_id)
+
+    def close_tab_by_id(self, tab_id: str) -> None:
+        """按 CDP target id 关 tab（**不管它是不是当前 tab**）。
+
+        :param tab_id: ``/json/list`` 里的 target id
+        """
+        if not tab_id:
+            return
+        try:
+            request = urllib.request.Request(
+                f"http://localhost:{self.port}/json/close/{tab_id}",
+                method="PUT",
+            )
+            with urllib.request.urlopen(request, timeout=5):
                 pass
+        except (urllib.error.URLError, OSError):
+            pass
+        if self._tab_id == tab_id:
             self._tab_id = ""
+
+    def list_upload_tabs(self) -> list[tuple[str, str]]:
+        """列出浏览器里**所有** TikTok Studio 上传页 tab。
+
+        :return: ``[(tab_id, url), …]``；连不上浏览器返回空列表
+        """
+        try:
+            with urllib.request.urlopen(
+                f"http://localhost:{self.port}/json/list", timeout=5
+            ) as resp:
+                payload = json.load(resp)
+        except (urllib.error.URLError, OSError, json.JSONDecodeError):
+            return []
+        out: list[tuple[str, str]] = []
+        for entry in payload if isinstance(payload, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("url") or "")
+            if "tiktokstudio/upload" not in url:
+                continue
+            tab_id = str(entry.get("id") or "")
+            if tab_id:
+                out.append((tab_id, url))
+        return out
 
     def _ensure_browser(self) -> None:
         """确认 9222 活着（不负责起 Chrome）。"""

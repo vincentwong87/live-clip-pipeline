@@ -97,6 +97,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只打印将要做什么，**不开浏览器、不点发布**",
     )
+    parser.add_argument(
+        "--close-tab",
+        action="store_true",
+        help=(
+            "recheck 成功后**关掉上传页 tab**（默认**保留** —— "
+            "recheck 的意义就是「停在点发布前等人点」，关了人就点不了）。"
+            "调试时反复跑、嫌 tab 堆积才加这个"
+        ),
+    )
+    parser.add_argument(
+        "--close-old-tabs",
+        action="store_true",
+        help=(
+            "**开新 tab 之前**关掉浏览器里所有遗留的上传页 tab"
+            "（⚠️ 会连人正在编辑的那个一起关掉 —— 确认没人手在点发布再用）"
+        ),
+    )
     return parser
 
 
@@ -148,6 +165,19 @@ def main(argv: list[str] | None = None) -> int:
     publisher = TikTokPublisher()
     failed = 0
     deleted = _load_deleted_hashes(ledger_path.parent / "deleted.jsonl")
+
+    # ⚠️ **先清遗留 tab**（2026-12-15）—— 上次跑 recheck 会留下 tab（默认保留，
+    # 人在上面点发布）；反复跑会堆积。`--close-old-tabs` 显式清理。
+    # ⚠️ **会连人正在编辑/正要点的那个一起关掉** ⇒ 默认不做。
+    # ⚠️ **dry-run 不清**（2026-12-15）—— dry-run 的语义是「不开浏览器、不点发布」，
+    # 关别人正在用的 tab 属于副作用 ⇒ dry-run 必须是零副作用。
+    if args.close_old_tabs and not args.dry_run:
+        olds = publisher.list_upload_tabs()
+        for tab_id, _url in olds:
+            with contextlib.suppress(Exception):
+                publisher.close_tab_by_id(tab_id)
+        print(f"已清理遗留上传页 tab：{len(olds)} 个")
+
     for key, meta, video in items:
         print(f"\n═══ {key} ═══")
         print(f"款号：{meta.get('style_code', '')}")
@@ -169,6 +199,11 @@ def main(argv: list[str] | None = None) -> int:
                 "  ⚠️ 缺开拍原片 hash（``_packaged/_raw/`` 里找不到）—— "
                 "**本次无法判重**，重跑有重复发布风险"
             )
+        # ⚠️ **tab 归属要分清**（2026-12-15）—— 上一条 recheck 成功后
+        # **tab 是保留的**（人在上面点发布）⇒ 失败分支若无脑 `close_tab()`，
+        # 会把**别人正要点的那个 tab** 误关掉。
+        # ⇒ 只关「本条自己新开的那个」（tab id 变了才关）。
+        tab_before = publisher.tab_id
         try:
             result = _publish_one(
                 publisher=publisher,
@@ -179,15 +214,32 @@ def main(argv: list[str] | None = None) -> int:
                 confirm=args.confirm,
                 when=when,
                 work_dir=ws.clips / "_publish" / key,
+                close_tab=args.close_tab,
             )
         except PublishError as exc:
             failed += 1
             print(f"  ❌ {exc}", file=sys.stderr)
-            # ⚠️ **失败必须关 tab**（2026-12-15）—— 崩掉的 tab 会留着占内存，
-            # 而且下次重试再开新 tab ⇒ 崩溃 tab 越堆越多（现场已堆 3 个）。
-            # 刷新是不行的（会弹草稿模态框），只能**关页重开**。
-            with contextlib.suppress(Exception):
-                publisher.close_tab()
+            # ⚠️ **recheck 失败 = 人工兜底，脚本不做任何自动动作**
+            # （2026-12-15 用户口径：「recheck 情况下，失败就由人工兜底，
+            #   不用做什么的其实」）。
+            # ⇒ **不关 tab**：那个 tab 就是人要接手的那一个（可能已经填了
+            #   正文/部分 hashtag，人可以直接在页面上补完再点发布）。
+            # ⇒ **不重试**：重试是「按方法执行」，机器猜不出人想要什么。
+            # ⇒ **不自动清场**：tab 堆积由显式 `--close-old-tabs` 解决。
+            # auto 模式不同：它有 `--confirm` 授权（无人值守），失败必须收干净，
+            # 否则下次重试会在脏状态上叠加。
+            if mode == "auto":
+                with contextlib.suppress(Exception):
+                    if publisher.tab_id and publisher.tab_id != tab_before:
+                        publisher.close_tab()
+            else:
+                print(
+                    "  ⚠️ recheck 失败 ⇒ **交人工兜底**："
+                    "脚本不做任何自动动作（不关 tab、不重试）。"
+                    "tab 留在浏览器里，可直接在页面上补完再点发布；"
+                    "不需要了用 `--close-old-tabs` 清。",
+                    file=sys.stderr,
+                )
             continue
         ledger = _record(ledger, ledger_path, result, account)
         print(f"  → status = {result.status}  video_id = {result.platform_video_id or '(未读到)'}")
@@ -244,6 +296,7 @@ def _publish_one(
     confirm: bool,
     when: datetime | None,
     work_dir: Path,
+    close_tab: bool = False,
 ) -> PublishResult:
     """跑一条的完整发布流程。"""
     title = str(meta.get("title", "") or "")
@@ -290,12 +343,19 @@ def _publish_one(
         result.message = (
             result.message + " ｜ " if result.message else ""
         ) + "已停在点发布前（recheck 模式 / auto 未授权）—— 等人确认"
-        # ⚠️ **recheck 成功后必须关 tab**（2026-12-15）——
-        # recheck 的产物已经齐了（截图留档 + 回读打印 + 账本 pending），
-        # tab 留着没意义，**反复跑会越堆越多**（现场堆到 10 个）。
-        # auto 分支不能关 —— 点发布 + 读 video_id 都要在同一个 tab 上。
-        with contextlib.suppress(Exception):
+        # ⚠️ **recheck 成功后默认【保留 tab】**（2026-12-15 用户实测纠正）——
+        # 之前这里无条件 `close_tab()`，理由是「调试时反复跑会堆到 10 个 tab」。
+        # **但这跟 recheck 的语义直接矛盾**：recheck 存在的意义就是
+        # 「表单填好、停在点发布前、**等人点发布**」⇒ tab 关了人根本点不了。
+        # ⇒ 默认只**断 WS 连接**（`publisher.close()`），tab 留在浏览器里等人点。
+        #   嫌 tab 堆积 ⇒ 显式加 `--close-tab`（调试场景），
+        #   或下次跑之前加 `--close-old-tabs` 一次性清干净。
+        if close_tab:
             publisher.close_tab()
+            result.message += "（--close-tab：tab 已关）"
+        else:
+            publisher.close()
+            result.message += "（tab 已保留，可直接在浏览器点发布）"
         return result
 
     publisher.click_publish()
@@ -307,11 +367,18 @@ def _publish_one(
             "已点发布但**回读不到视频 ID** —— 可能已发布也可能没发，"
             "**先去后台确认，不要直接重发**（ADR-015 决策 6）"
         )
+        # auto 分支也要关 tab —— 发布动作已执行完，页面留着没意义
+        with contextlib.suppress(Exception):
+            publisher.close_tab()
         return result
 
     result.status = UploadStatus.SUCCEEDED.value
     result.platform_video_id = video_id
     result.message = "已发布并回读到视频 ID"
+    # auto 分支：发布已完成 ⇒ 关 tab（点发布 + 读 video_id 都在同一个 tab 上，
+    # 读完了就没必要留着）
+    with contextlib.suppress(Exception):
+        publisher.close_tab()
     return result
 
 
