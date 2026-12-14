@@ -22,7 +22,7 @@
 
 | 文件 | 改动 |
 |---|---|
-| `src/liveclip/cover.py` | 新增 `VisualAttrs` 类型、`COVER_VISION_ATTRS`（9 字段框架）、`COVER_VISION_PROMPT`（通用版识别 prompt）、`COVER_PROMPT_FROM_ATTRS_TEMPLATE`、`extract_visual_attrs`（双图 M4）、`detect_attr_issues`（缺失/模糊检测）、`build_cover_prompt_from_attrs`（逐项填模板）、`locate_torso_frame`（人台帧定位）、`TORSO_FRAME_PROMPT` |
+| `src/liveclip/cover.py` | 新增 `VisualAttrs` 类型、`COVER_VISION_ATTRS`（9 字段框架）、`COVER_VISION_PROMPT`（通用版识别 prompt）、`COVER_PROMPT_FROM_ATTRS_TEMPLATE`、`extract_visual_attrs`（双图 M4）、`detect_attr_issues`（缺失/模糊检测）、`build_cover_prompt_from_attrs`（逐项填模板）、`locate_torso_frame`（人台帧定位，**跟 mode 走**）、`TORSO_FRAME_PROMPT` |
 | `src/liveclip/core/config.py` | `CoverConfig` 加 5 个视觉参数（`vision_model` / `vision_max_tokens` / `vision_reasoning_effort` / `torso_frame_count` / `torso_cell_px`） |
 | `config.toml` | `[steps.cover]` 同步 5 个视觉参数 |
 | `scripts/run_cover.py` | 加 `--vision`（双图链路开关）/ `--recut-session`（切片路径来源）/ `--config` / `--torso-frames`；`_handle_one` 分两条链路；`_write_vision_usage` 落 usage |
@@ -114,7 +114,24 @@ usage 落盘位置：`clips/_cover/<key>/vision_attrs.json` 的 `usage` 字段
 但**模型对别的字段也开始套先验**。
 ⇒ 落地：`COVER_VISION_PROMPT` 对所有字段一视同仁，只写「警惕常见形态先验」这一条通用要求。
 
-### 4.4 `max_completion_tokens=2000` 撞上限（已知坑复用）
+### 4.4 T46 落实：「人台帧谁挑」跟 mode 走
+
+02 在验收时新增台账 **T46**：交接文档只给了两个实现方向，**没把「跟 mode 走」的映射写死**
+⇒ 03 交回时按 T46 补成两档：
+
+| mode | 谁挑人台帧 | 实现 | 成本 |
+|---|---|---|---|
+| `manual` | **人指认** | `locate_torso_frame(mode="manual")` ⇒ 直接抽 `--cover-sec` 那一帧 | **零 LLM** |
+| `llm` | **M4 挑** | `locate_torso_frame(mode="llm")` ⇒ 抽帧拼编号网格 → 单问 | 约 3k token |
+
+manual 档**缺 `--cover-sec` ⇒ 硬失败**（不静默回落去调 LLM）——
+理由：manual 档的立身之本是零 LLM，偷偷调 LLM 就等于把档位语义改掉了。
+
+**实测**：manual 档给 `--cover-sec 43.0` ⇒ 人台帧 = `torso_frames/manual_43.000.jpg`，
+识别同样得到「肩部较宽…腰部收紧…呈收腰伞摆」⇒ **43s 那帧确实是合格人台帧**。
+非法 `--mode` ⇒ argparse 直接拒（choices 限定）。
+
+### 4.5 `max_completion_tokens=2000` 撞上限（已知坑复用）
 
 人台帧定位用 `max_tokens=2000` **会撞上限返回空**（`finish_reason=length`）
 ⇒ ADR-007 的 **≥8000 是硬约束**，哪怕只是要一个编号。
@@ -147,9 +164,11 @@ usage 落盘位置：`clips/_cover/<key>/vision_attrs.json` 的 `usage` 字段
 
 ### 6.2 需 04/05 补测（不在本轮做）
 
+- `locate_torso_frame(mode="manual")`：缺 `cover_sec` ⇒ `CoverError`；越界 ⇒ `CoverError`；**不调 LLM**
+- `locate_torso_frame(mode="llm")`：模型回 `F3` / `第3帧` / `NONE` / `F99`（越界）⇒ 分别正确处理
+
 - `detect_attr_issues`：缺失 / 模糊 / 「看不清」/「无」/「N/A」/ 空串的判定
 - `build_cover_prompt_from_attrs`：`silhouette` 缺失 ⇒ `CoverError`；缺其它字段 ⇒ 填「（未识别）」不崩
-- `locate_torso_frame`：模型回 `F3` / `第3帧` / `NONE` / `F99`（越界）⇒ 分别正确处理
 - `VisualAttrs.to_dict` / `from_dict` 往返
 - 集成（05）：`run_cover.py --vision` 端到端 —— sku + 切片 ⇒ 封面 + `vision_attrs.json`
 

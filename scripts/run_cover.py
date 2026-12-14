@@ -123,6 +123,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="定位人台帧时抽几帧候选（默认 6）",
     )
     parser.add_argument(
+        "--mode",
+        default="manual",
+        choices=("manual", "llm"),
+        help=(
+            "**跟 match 档的 mode 走**（T46）—— 决定「人台帧谁挑」："
+            "``manual`` = 人指认（用 --cover-sec，**零 LLM**）/ "
+            "``llm`` = M4 挑（抽帧拼网格 → 单问，约 3k token）"
+        ),
+    )
+    parser.add_argument(
         "--recut-session",
         default=None,
         help=(
@@ -202,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
                 cfg=cfg,
                 vision=args.vision,
                 torso_frames=args.torso_frames,
+                mode=args.mode,
             )
         except CoverError as exc:
             failed += 1
@@ -230,6 +241,7 @@ def _handle_one(
     cfg: CoverConfig | None = None,
     vision: bool = False,
     torso_frames: int = 6,
+    mode: str = "manual",
 ) -> None:
     """处理一条：定位切片 → 生成两行文案 → 拼提示词 → 选参考图 → 出图。
 
@@ -268,6 +280,8 @@ def _handle_one(
         torso_img = locate_torso_frame(
             clip,
             work_dir,
+            mode=mode,
+            cover_sec=cover_sec,
             frame_count=torso_frames,
             model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
             max_tokens=(cfg.vision_max_tokens if cfg else 8000),

@@ -683,6 +683,8 @@ def locate_torso_frame(
     clip: Path,
     work_dir: Path,
     *,
+    mode: str = "llm",
+    cover_sec: float | None = None,
     frame_count: int = 6,
     model_id: str = "MiniMax-M4",
     max_tokens: int = 8000,
@@ -691,6 +693,17 @@ def locate_torso_frame(
     cell: int = 300,
 ) -> Path | None:
     """定位「衣服完整穿在人台、遮挡少」的帧（ADR-041 决策 2 的数据源）。
+
+    **「谁挑」跟 mode 走**（T46 / ADR-038 决策 6 的延续）：
+
+    | mode | 谁挑 | 成本 |
+    |---|---|---|
+    | ``manual`` | **人指认**（段2 填回的 ``cover_sec``） | **零 LLM** |
+    | ``llm`` | **M4 挑**（抽帧拼编号网格 → 单问） | 约 3k token |
+
+    ⚠️ **manual 档不是「没有帧」而是「帧由人给」** —— 与款号同源：
+    段1 出候选帧 → 人挑一张 → 段2 填回秒数 ⇒ 这里直接用那张。
+    **不许在 manual 档偷偷调 LLM**（manual 档的立身之本是零 LLM）。
 
     **为什么必须挑，不能随便取一帧**（02 实测）：切片里**不一定每帧都是人台**
     —— 实测 42 组候选帧里 f_001 是空人台、f_003/f_004 是主播讲话遮挡、
@@ -710,7 +723,10 @@ def locate_torso_frame(
 
     :param clip: 直播切片
     :param work_dir: 中间产物目录（帧 + 网格 + stdout 留痕）
-    :param frame_count: 抽几帧候选
+    :param mode: ``manual``（人指认）/ ``llm``（M4 挑）
+    :param cover_sec: **manual 档的人指认秒数**（``match_result.json`` 的
+        ``cover_sec``）；``llm`` 档忽略
+    :param frame_count: llm 档抽几帧候选
     :return: 人台帧路径；**挑不出时返回 ``None``**
     :raises CoverError: 视频探测失败 / 抽帧失败 / LLM 调用失败
     """
@@ -725,11 +741,49 @@ def locate_torso_frame(
     if info.duration_seconds <= 0:
         raise CoverError(f"切片时长非法：{clip}")
 
-    if frame_count <= 0:
-        return None
+    if mode not in ("manual", "llm"):
+        raise CoverError(f"人台帧定位 mode={mode!r} 非法（只支持 manual / llm）")
 
     frames_dir = work_dir / "torso_frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
+
+    # ── manual 档：人指认的那张（零 LLM）────────────────────────────────
+    if mode == "manual":
+        if cover_sec is None:
+            raise CoverError(
+                "manual 档的人台帧必须由人指认 —— 请给 --cover-sec"
+                "（match 段2 填回的秒数）。"
+                "**manual 档不调 LLM 挑帧**（manual 档的立身之本是零 LLM）"
+            )
+        if cover_sec < 0 or cover_sec >= info.duration_seconds:
+            raise CoverError(
+                f"人台帧位置越界：sec={cover_sec:.3f}，片长 {info.duration_seconds:.3f}s"
+            )
+        out = frames_dir / f"manual_{cover_sec:.3f}.jpg"
+        if not out.exists():
+            try:
+                run_ffmpeg(
+                    [
+                        "-ss",
+                        f"{cover_sec:.3f}",
+                        "-i",
+                        str(clip),
+                        "-frames:v",
+                        "1",
+                        "-q:v",
+                        "2",
+                        "-y",
+                        str(out),
+                    ],
+                    timeout=300.0,
+                )
+            except FfmpegError as exc:
+                raise CoverError(f"抽帧失败（{cover_sec:.3f}s）：{exc}") from exc
+        return out if out.exists() else None
+
+    # ── llm 档：M4 挑 ──────────────────────────────────────────────────
+    if frame_count <= 0:
+        return None
 
     # 等间隔采样点（铺满全片，避免最后一帧越界）
     step = info.duration_seconds / frame_count
