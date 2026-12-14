@@ -55,6 +55,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="款级清单（默认 data/sessions/<session>/segments/dense.json）—— 逐条试跑时用",
     )
     parser.add_argument(
+        "--recut-session",
+        default=None,
+        help=(
+            "**2.0 组级出片**（选片目录名，如 ``s25``）—— 条目来源改成"
+            "``<root>/recut/<recut-session>/group<NN>_素材.mp4`` + "
+            "``segments/copy.json`` 的文案 + ``match/match_result.json`` 的款号。"
+            "**给了这个开关，2.0 的组级链路才跑得通**（1.0 的 preselect/dense "
+            "在 2.0 场次里根本不存在）"
+        ),
+    )
+    parser.add_argument(
         "--submit",
         action="store_true",
         help="真提交（扣费）。**省略即 dry-run**，这是默认",
@@ -99,6 +110,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         type=Path,
         help="标题覆盖配置 JSON（覆盖 config.toml）",
+    )
+    parser.add_argument(
+        "--reuse-raw",
+        default=None,
+        type=Path,
+        help=(
+            "**复用已有的开拍原片**（本地 mp4）—— **不提交 smartedit、不扣豆**，"
+            "直接拿它当成片源补齐成片/meta/台账。"
+            "用途：提交已扣豆但没拿到成片时的**补救路径**（重发会重复扣费）"
+        ),
     )
     parser.add_argument(
         "--set-sku",
@@ -151,7 +172,10 @@ def main(argv: list[str] | None = None) -> int:
     wait_timeout = args.wait_timeout if args.wait_timeout is not None else cfg.wait_timeout
     dry_run = not args.submit
 
-    if args.items:
+    if args.recut_session:
+        items_path = args.root / "recut" / args.recut_session
+        items = _load_items_from_recut(items_path, args.session, ws.segments / "copy.json")
+    elif args.items:
         items_path = args.items
         items = _load_items_from_dense(items_path)
     else:
@@ -191,6 +215,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.sku:
         for item in items:
             item["style_code"] = args.sku
+
+    if args.reuse_raw:
+        if not args.reuse_raw.exists():
+            print(
+                f"参数错误：--reuse-raw 指向的文件不存在 {args.reuse_raw}",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        for item in items:
+            item["raw_clip"] = str(args.reuse_raw)
 
     out_dir = ws.clips / "_packaged"
 
@@ -350,6 +384,141 @@ def _set_sku(ledger_path: Path, assignment: str) -> int:
     )
     print(f"✅ {key}：sku {old or '(空)'} → {sku}")
     return EXIT_OK
+
+
+def _load_items_from_recut(
+    recut_dir: Path,
+    session: str,
+    copy_path: Path,
+) -> list[dict[str, object]] | None:
+    """**2.0 组级条目**（``--recut-session`` 模式）。
+
+    **条目 = ``copy.json`` 里的每条文案** —— 有文案才有平台标题，
+    没有文案的组打出来的成片在环节 5 必然停线（``title 为空``），
+    所以「要出的片」以文案清单为准。
+
+    每条目的来源：
+
+    | 字段 | 来源 |
+    |---|---|
+    | ``clip`` | ``<recut>/group<NN>_素材.mp4``（选片产物） |
+    | ``ledger_key`` | ``<session>@<start:.3f>`` —— **与 ``run_cover.py`` 同口径** |
+    | ``style_index`` | 组号（= ``quality_score.json`` 的 ``group_id``） |
+    | ``style_code`` | ``match/match_result.json`` 里 ``confirmed`` 的款号 —— **回绑** |
+    | ``title`` / ``subtitle`` | 空 —— **不动画面**（用户 2026-12-08 定） |
+
+    ⚠️ **款号回绑**（ADR-038 的 ``manual``/``llm`` 两档产出落在这里）：
+    ``copy.json`` 的 ``style_code`` 本来就是空的（款号是**禁传字段**，
+    模型不接触），款号必须由 match 环节落盘后**在打包环节回绑** ——
+    没有匹配结果就留空（**不编造**）。
+    """
+    if not copy_path.exists():
+        print(f"硬失败：缺少文案清单 {copy_path}", file=sys.stderr)
+        return None
+    try:
+        payload = json.loads(copy_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"硬失败：文案清单读取失败 —— {exc}", file=sys.stderr)
+        return None
+    if not isinstance(payload, list):
+        print(f"硬失败：文案清单根节点必须是数组（{copy_path}）", file=sys.stderr)
+        return None
+
+    ranges = _group_ranges(recut_dir)
+    skus = _matched_skus(recut_dir)
+
+    out: list[dict[str, object]] = []
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        try:
+            group_id = int(row.get("style_index", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if group_id <= 0:
+            continue
+        start = float(row.get("start", 0.0) or 0.0)
+        clip = recut_dir / f"group{group_id:02d}_素材.mp4"
+        if not clip.exists():
+            print(f"⚠️ 跳过 group{group_id:02d}：组素材不存在 {clip}")
+            continue
+        # ⚠️ **区间口径自检** —— copy.json 的 start 必须等于打分产物的
+        # ``group_range[0]``。不一致说明两份产物不是同一轮口径 ⇒ 不打包
+        # （**不猜**）。
+        expected = ranges.get(group_id)
+        if expected is not None and abs(expected - start) > 0.5:
+            print(
+                f"⚠️ 跳过 group{group_id:02d}：区间口径不一致 —— "
+                f"copy.json start={start:.3f} vs 打分产物 group_range[0]={expected:.3f}"
+            )
+            continue
+        sku = skus.get(group_id, "")
+        out.append(
+            {
+                "clip": str(clip),
+                "ledger_key": f"{session}@{start:.3f}",
+                "title": "",
+                "subtitle": "",
+                "style_index": group_id,
+                "style_code": sku,
+            }
+        )
+    return out
+
+
+def _group_ranges(recut_dir: Path) -> dict[int, float]:
+    """读打分产物 → ``{组号: group_range[0]}``（文件不在就返回空 dict）。"""
+    path = recut_dir / "scoring" / "quality_score.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[int, float] = {}
+    for row in payload.get("scores", []) or []:
+        if not isinstance(row, dict):
+            continue
+        span = row.get("group_range") or []
+        if len(span) < 2:
+            continue
+        try:
+            out[int(row["group_id"])] = float(span[0])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _matched_skus(recut_dir: Path) -> dict[int, str]:
+    """读匹配结果 → ``{组号: 款号}``。
+
+    ⚠️ **只认 ``confirmed``** —— ``manual_pending``（还没标）与
+    ``no_match``（库外）都不算归属（**宁可空着，不猜**）。
+    """
+    path = recut_dir / "match" / "match_result.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[int, str] = {}
+    for row in payload.get("groups", []) or []:
+        if not isinstance(row, dict):
+            continue
+        assignment = row.get("assignment") or {}
+        if not isinstance(assignment, dict):
+            continue
+        if assignment.get("status") != "confirmed":
+            continue
+        sku = str(assignment.get("sku", "") or "").strip()
+        if not sku:
+            continue
+        try:
+            out[int(row["group_id"])] = sku
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
 
 
 def _load_items_from_dense(dense_path: Path) -> list[dict[str, object]] | None:

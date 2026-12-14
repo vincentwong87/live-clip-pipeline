@@ -117,6 +117,26 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--cover-lines",
+        default=None,
+        help=(
+            "**直接给定封面两行文案**（格式 ``主标题|副标题``）—— "
+            "**跳过钩子 LLM 生成**。"
+            "用途：模型额度不可用时，由对话层按同一套 prompt 口径产出钩子，"
+            "脚本只做搬运（与 match manual 档同构）"
+        ),
+    )
+    parser.add_argument(
+        "--vision-attrs",
+        default=None,
+        type=Path,
+        help=(
+            "**直接给定视觉识别结果**（JSON：``values`` / ``missing`` / ``vague``）"
+            "—— **跳过视觉识别 LLM 调用**。用途同 ``--cover-lines``："
+            "模型额度不可用时由对话层出识别结果，脚本只做搬运"
+        ),
+    )
+    parser.add_argument(
         "--torso-frames",
         default=6,
         type=int,
@@ -163,8 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     # ⚠️ **品类必填**（T47）—— 字段框架按品类分派，不给就硬失败（不静默猜）。
     if not args.category:
         print(
-            "硬失败：必须给 --category（上装/连体/下装）—— "
-            "字段框架按品类分派，**不静默猜品类**",
+            "硬失败：必须给 --category（上装/连体/下装）—— 字段框架按品类分派，**不静默猜品类**",
             file=sys.stderr,
         )
         return EXIT_USAGE
@@ -234,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
                 torso_frames=args.torso_frames,
                 mode=args.mode,
                 category=args.category or "",
+                cover_lines_arg=args.cover_lines,
+                vision_attrs_path=args.vision_attrs,
             )
         except CoverError as exc:
             failed += 1
@@ -264,6 +285,8 @@ def _handle_one(
     torso_frames: int = 6,
     mode: str = "manual",
     category: str | None = None,
+    cover_lines_arg: str | None = None,
+    vision_attrs_path: Path | None = None,
 ) -> None:
     """处理一条：定位切片 → 生成两行文案 → 拼提示词 → 选参考图 → 出图。
 
@@ -283,10 +306,15 @@ def _handle_one(
     # ⚠️ **钩子输入是 basis（主播原话卖点），不是 hashtags** ——
     # hashtags 已回填成账号级固定格（ADR-040 决策 4 输入来源演进）。
     basis_rows = copy_item.get("basis", []) or []
-    lines = cover_lines(
-        str(copy_item.get("title", "")),
-        [b for b in basis_rows if isinstance(b, dict)],
-    )
+    if cover_lines_arg:
+        # ⚠️ **对话层产出的钩子**（模型额度不可用时的降级路径）——
+        # 口径与 ``cover_lines`` 里的 prompt 一致，脚本只做搬运 + 合规复查。
+        lines = _parse_cover_lines(cover_lines_arg)
+    else:
+        lines = cover_lines(
+            str(copy_item.get("title", "")),
+            [b for b in basis_rows if isinstance(b, dict)],
+        )
 
     # ── 参考图：商品图优先，切片帧兜底 ──────────────────────────────────
     product_img = resolve_cover_reference(sku, color) if sku else None
@@ -301,33 +329,44 @@ def _handle_one(
                 "--vision 需要商品图（sku 在图库有图）—— "
                 "双图识别的平面细节来源是商品图，没有它整条链路不成立"
             )
-        # ① 定位人台帧（廓形来源）
-        torso_img = locate_torso_frame(
-            clip,
-            work_dir,
-            mode=mode,
-            cover_sec=cover_sec,
-            frame_count=torso_frames,
-            model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
-            max_tokens=(cfg.vision_max_tokens if cfg else 8000),
-            reasoning_effort=(cfg.vision_reasoning_effort if cfg else "low"),
-            cell=(cfg.torso_cell_px if cfg else 300),
-        )
-        if torso_img is None:
-            raise CoverError(
-                "定位不到人台帧 —— **不瞎猜**。"
-                "silhouette（廓形）只能来自人台帧，用错帧出图必然退化成直筒。"
-                "请人工指定人台帧后重跑"
+        if vision_attrs_path is not None:
+            # ⚠️ **对话层产出的识别结果**（模型额度不可用时的降级路径）——
+            # 字段框架、品类分派、缺字段硬判都照常走，只是不再调视觉模型。
+            attrs = _load_vision_attrs(vision_attrs_path)
+            # 人台帧仍留痕（**manual 档 = 零 LLM**，直接取 match 给的秒数）
+            torso_img = (
+                locate_torso_frame(clip, work_dir, mode="manual", cover_sec=cover_sec)
+                if cover_sec is not None
+                else None
             )
-        # ② 双图识别
-        attrs = extract_visual_attrs(
-            product_img,
-            torso_img,
-            category=category or "上装",
-            model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
-            max_tokens=(cfg.vision_max_tokens if cfg else 8000),
-            reasoning_effort=(cfg.vision_reasoning_effort if cfg else "low"),
-        )
+        else:
+            # ① 定位人台帧（廓形来源）
+            torso_img = locate_torso_frame(
+                clip,
+                work_dir,
+                mode=mode,
+                cover_sec=cover_sec,
+                frame_count=torso_frames,
+                model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
+                max_tokens=(cfg.vision_max_tokens if cfg else 8000),
+                reasoning_effort=(cfg.vision_reasoning_effort if cfg else "low"),
+                cell=(cfg.torso_cell_px if cfg else 300),
+            )
+            if torso_img is None:
+                raise CoverError(
+                    "定位不到人台帧 —— **不瞎猜**。"
+                    "silhouette（廓形）只能来自人台帧，用错帧出图必然退化成直筒。"
+                    "请人工指定人台帧后重跑"
+                )
+            # ② 双图识别
+            attrs = extract_visual_attrs(
+                product_img,
+                torso_img,
+                category=category or "上装",
+                model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
+                max_tokens=(cfg.vision_max_tokens if cfg else 8000),
+                reasoning_effort=(cfg.vision_reasoning_effort if cfg else "low"),
+            )
         if attrs.missing or attrs.vague:
             print(
                 f"  ⚠️ 识别字段缺失={attrs.missing} 模糊={attrs.vague}（不脑补，照标注值出图）",
@@ -381,11 +420,47 @@ def _handle_one(
     print(f"✅ 封面已落盘：{out}")
 
 
+def _parse_cover_lines(raw: str) -> tuple[str, str]:
+    """解析 ``主标题|副标题`` ⇒ 两行文案（**对话层产出的钩子**）。
+
+    ⚠️ **仍要过合规红线** —— 与 LLM 生成路径同一把尺子
+    （:func:`liveclip.copy.scan_risk`），命中即停**不静默改写**。
+    """
+    from liveclip.copy import scan_risk
+
+    title, _, subtitle = raw.partition("|")
+    title = title.strip()
+    subtitle = subtitle.strip()
+    if not title or not subtitle:
+        raise CoverError("--cover-lines 格式为「主标题|副标题」，两行都不能空")
+    hits = scan_risk(f"{title} {subtitle}")
+    if hits:
+        raise CoverError("封面文案命中合规红线（**不静默改写**，需人决定）：" + "、".join(hits))
+    return title, subtitle
+
+
+def _load_vision_attrs(path: Path) -> Any:
+    """读对话层产出的视觉识别结果 ⇒ :class:`VisualAttrs`。
+
+    格式 = ``{"values": {...}, "missing": [...], "vague": [...]}``
+    （与 :meth:`VisualAttrs.to_dict` 同构）。
+    """
+    from liveclip.cover import VisualAttrs
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CoverError(f"视觉识别结果读取失败 —— {exc}") from exc
+    if not isinstance(payload, dict):
+        raise CoverError("视觉识别结果根节点必须是对象")
+    return VisualAttrs.from_dict(payload)
+
+
 def _write_vision_usage(
     work_dir: Path,
     key: str,
     attrs: Any,
-    torso_img: Path,
+    torso_img: Path | None,
 ) -> Path:
     """把视觉识别结果 + token 用量落盘（ADR-016）。
 
@@ -393,7 +468,7 @@ def _write_vision_usage(
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     payload = attrs.to_dict()
-    payload["torso_frame"] = str(torso_img)
+    payload["torso_frame"] = str(torso_img) if torso_img else ""
     out = work_dir / "vision_attrs.json"
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return out

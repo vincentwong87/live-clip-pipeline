@@ -1496,6 +1496,10 @@ def load_copy_index(path: Path) -> dict[str, CopyItem]:
             title=str(row.get("title", "") or ""),
             description=str(row.get("description", "") or ""),
             hashtags=tuple(str(t) for t in raw_hashtags),
+            # ⚠️ **特有词要单独带出来**（ADR-017）—— 固定 5 格里那 1 个
+            # LLM 产的词在 ``hashtags`` 末尾，但 package 落 meta 时要能
+            # **单独标出它**（``specific_tag`` 字段）⇒ 这里必须读。
+            specific_tag=str(row.get("specific_tag", "") or ""),
             basis=basis,
             risk_flags=tuple(str(f) for f in row.get("risk_flags", []) or []),
             style_code=str(row.get("style_code", "") or ""),

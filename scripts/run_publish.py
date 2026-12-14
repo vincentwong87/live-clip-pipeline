@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     packaged_dir = ws.clips / "_packaged"
-    items = _collect_items(packaged_dir, args.only)
+    items = _collect_items(packaged_dir, args.only, ws.ledger / "edited.json")
     if not items:
         print(f"硬失败：{packaged_dir} 里没有可发布的成片元数据", file=sys.stderr)
         return EXIT_FAILED
@@ -362,13 +362,24 @@ def _load_deleted_hashes(path: Path) -> frozenset[str]:
 def _collect_items(
     packaged_dir: Path,
     only: str | None,
+    edited_ledger: Path | None = None,
 ) -> list[tuple[str, dict[str, Any], Path]]:
     """读 ``_packaged/*.json`` + 找对应成片文件。
 
+    :param edited_ledger: 剪辑台账（``edited.json``）—— 用来找**开拍原片**
+        （幂等身份）。给了就用它（**唯一可靠**），没给才退回目录扫描
     :return: ``(key, 元数据, 视频路径)`` 列表
     """
     if not packaged_dir.exists():
         return []
+    ledger: dict[str, Any] = {}
+    if edited_ledger is not None and edited_ledger.exists():
+        try:
+            loaded = json.loads(edited_ledger.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                ledger = loaded
+        except (OSError, json.JSONDecodeError):
+            ledger = {}
     out: list[tuple[str, dict[str, Any], Path]] = []
     for meta_path in sorted(packaged_dir.glob("*.json")):
         key = meta_path.stem
@@ -385,24 +396,40 @@ def _collect_items(
             video = packaged_dir / f"{key}.mp4"
         if not video.exists():
             continue
-        meta["_source_sha256"] = _hash_of(packaged_dir / "_raw", key)
+        meta["_source_sha256"] = _hash_of(packaged_dir / "_raw", key, ledger)
         meta["_published_sha256"] = file_sha256(video)
         out.append((key, meta, video))
     return out
 
 
-def _hash_of(raw_dir: Path, key: str) -> str:
-    """从开拍原片目录找原片并算 hash（**幂等身份**，ADR-015 决策 5）。
+def _hash_of(raw_dir: Path, key: str, ledger: dict[str, Any] | None = None) -> str:
+    """取开拍原片 hash（**幂等身份**，ADR-015 决策 5）。
 
-    ⚠️ **多文件时不算** —— 按 mtime 取最新会把别人的原片配给这条，
-    导致算错的幂等身份（重复发布不可逆）⇒ 找不到就留空。
+    ⚠️ **优先用台账记的 ``raw_clip_path``** —— 包装时记下的映射，
+    是唯一可靠的对应关系（``_raw/`` 里的文件名是开拍 artifact ID，
+    与台账 key 无关）。
+
+    ⚠️ **回退必须无歧义**：``_raw/`` 里只有一个文件时可以安全回退；
+    有多个文件时**按 mtime 取最新是错的** —— 那会把**别人的原片**配给这条，
+    导致算错的幂等身份（**重复发布**不可逆）。
+    ⇒ 多文件且无映射 ⇒ 返回空串（**不猜**）。
     """
+    recorded = str((ledger or {}).get(key, {}).get("raw_clip_path", "") or "")
+    if recorded:
+        path = Path(recorded)
+        if path.exists():
+            return file_sha256(path)
+        # 兼容历史格式：相对 data/sessions 的旧格式，回退拼一层。
+        legacy = raw_dir.parent.parent.parent / recorded
+        if legacy.exists():
+            return file_sha256(legacy)
+
     if not raw_dir.exists():
         return ""
     files = sorted(raw_dir.glob("*.mp4"))
-    if len(files) != 1:
-        return ""
-    return file_sha256(files[0])
+    if len(files) == 1:
+        return file_sha256(files[0])
+    return ""
 
 
 def _parse_when(raw: str | None) -> datetime | None:

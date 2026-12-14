@@ -35,6 +35,9 @@ class MediaMeta:
     :param title: 标题文案，可为空（空 → 警告）
     :param description: 描述文案
     :param hashtags: 话题标签
+    :param specific_tag: **视频特有词**（ADR-017 固定 5 格里那 1 个 LLM 产的词）。
+        固定格（香云纱/丝绸/…）在 ``hashtags`` 里，本字段只记特有词 ——
+        **没有来源就留空，绝不编造**
     :param duration_seconds: **成片**时长（实测，不是切前时长）
     :param template_version: 模板/配置版本（幂等键的一部分）
     :param product_id: 挂车商品 ID。**V1 不挂车 → 恒空**
@@ -45,6 +48,7 @@ class MediaMeta:
     title: str = ""
     description: str = ""
     hashtags: tuple[str, ...] = ()
+    specific_tag: str = ""
     duration_seconds: float = 0.0
     template_version: str = ""
     product_id: str = ""
@@ -56,6 +60,7 @@ class MediaMeta:
             "title": self.title,
             "description": self.description,
             "hashtags": list(self.hashtags),
+            "specific_tag": self.specific_tag,
             "duration_seconds": round(self.duration_seconds, 3),
             "template_version": self.template_version,
             "product_id": self.product_id,
@@ -69,6 +74,7 @@ class MediaMeta:
             title=str(payload.get("title", "")),
             description=str(payload.get("description", "")),
             hashtags=tuple(str(t) for t in (payload.get("hashtags", []) or [])),
+            specific_tag=str(payload.get("specific_tag", "")),
             duration_seconds=float(payload.get("duration_seconds", 0.0) or 0.0),
             template_version=str(payload.get("template_version", "")),
             product_id=str(payload.get("product_id", "")),

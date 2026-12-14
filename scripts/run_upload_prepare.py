@@ -133,6 +133,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--only",
+        default=None,
+        help=(
+            "只处理某一条（台账 key，如 20261207@3721.500）—— "
+            "**批量重跑时用**：不指定就会把目录里所有成片都重烧一遍封面帧，"
+            "已经发布过的那条会被覆盖"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="只规划不烧帧",
@@ -168,6 +177,11 @@ def main(argv: list[str] | None = None) -> int:
     deleted_path = args.deleted or (ws.ledger / "deleted.jsonl")
 
     items = _collect_items(packaged_dir, cfg)
+    if args.only:
+        items = [i for i in items if i.key == args.only]
+        if not items:
+            print(f"硬失败：{packaged_dir} 里没有 {args.only}", file=sys.stderr)
+            return EXIT_FAILED
     if not items:
         print(f"硬失败：{packaged_dir} 里没有成片元数据", file=sys.stderr)
         return EXIT_FAILED
