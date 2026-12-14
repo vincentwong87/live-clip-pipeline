@@ -114,6 +114,109 @@ execCommand('selectAll') 后 selection len = 38                 ← 编辑器内
 
 ---
 
+## 4.3 「AI 生成的内容」开关的可见性机制 —— ✅ 跑通（含一处**对 STD-009 §4.2 的实测更正**）
+
+**背景**：02 派单要求把「AI 声明在折叠区、要先展开更多」的方向推翻（prompt-03-publish-ai-disclosure.md），改为「开关在默认可见区，只是 `<input>` 带 `height:0`」。
+
+**03 按 prompt 改完（几何判据 input → 父容器）后真跑 ⇒ prompt 的机制描述与页面实际不符，如实记录**：
+
+### 4.3.1 三轮真跑取证
+
+**第一轮（按 prompt 改：几何取父容器、删掉展开逻辑）** ⇒ ❌ 全军覆没：
+
+```
+_switch_visible('AI 生成的内容')  = False
+_switch_position('AI 生成的内容') = None
+→ PublishError: 开关「AI 生成的内容」不可见（父容器尺寸为 0）
+```
+
+**第二轮（逐层 dump DOM 链）⇒ 找到真因**：
+
+```
+折叠态（AI 生成的内容）：
+  [0] INPUT  0x0 @(0,0)  cls='Switch__input'          inline='appearance: none;'
+  [1] DIV    0x0 @(0,0)  cls='Switch__content Switch__content--checked-false'
+  [2] DIV    0x0 @(0,0)  cls='Switch__root'
+  [3] DIV    0x0 @(0,0)  cls='jsx-1157814305 switch'
+  [4] DIV    0x0 @(0,0)  cls='Tooltip__root'
+  [5] DIV    0x0 @(0,0)  cls='jsx-1157814305 container'
+  [6] DIV    0x0 @(0,0)  cls='jsx-1566941760 options-form'   ← disp=none ★
+
+展开后：
+  [0] INPUT  28x16 @(402,580)  cls='Switch__input'        inline='appearance: none;'
+  [1] DIV    28x16 @(402,580)  cls='Switch__content …'
+  …
+  [6] DIV    846x249 @(301,432) cls='jsx-1566941760 options-form'  ← disp=block
+```
+
+**⇒ 真因是祖先 `options-form` 的 `display:none`**，**不是** input 的 `height:0`。
+input 的内联样式**只有** `appearance: none;`（**没有** `height:0`）。
+折叠态下 input 到 `options-form` **整条链全是 0×0**。
+
+**第三轮（全部 6 个开关的折叠态可见性）⇒ 定论**：
+
+| 开关 | 折叠态 | 隐藏祖先 |
+|---|---|---|
+| 高清上传 | ✅ 可见 | — |
+| 音乐版权检查 | ✅ 可见 | — |
+| 内容快速检查 | ✅ 可见 | — |
+| **披露作品内容** | ❌ 0×0 | `options-form`（display:none） |
+| **AI 生成的内容** | ❌ 0×0 | `options-form`（display:none） |
+| 观众控制 | ❌ 0×0 | `options-form`（display:none） |
+
+点「显示更多」（class `more-btn`，展开后变「收起」）⇒ 三项隐藏祖先全部变 `None`，全部可见。
+**`[role=switch]` 数量恒为 6，折叠前后不变** ⇒ 「switch 数增加」不能当判据。
+
+### 4.3.2 与 STD-009 §4.2 / prompt 的对照
+
+| 项 | STD-009 §4.2 / prompt 描述 | 03 实测 | 处置 |
+|---|---|---|---|
+| input 内联 `height:0; overflow:hidden` | 有 | ❌ **没有**（只有 `appearance:none`） | **已回写 §4.2.1 更正** |
+| 「不是折叠，开关就在可见区」 | 是 | ❌ **是折叠**（祖先 `display:none`） | 同上 |
+| 几何判据取父容器 `Switch__content` | 要 | ✅ **采纳**（展开后 input 与父容器同为 28×16，取父容器更稳） | 代码已改 |
+| 仍需先展开「显示更多」 | 不需要 | ✅ **需要**（折叠态父容器 rect=0，点不到） | **保留展开逻辑**（prompt 的方案 B） |
+| 判据 = 可见性，不是 switch 数 | 隐含 | ✅ 实测 switch 数恒 6 | 代码已改 |
+| AI 声明开不了必须报错停 | 要 | ✅ 保留 | 代码已改 |
+
+### 4.3.3 最终实现（03 落地的方案）
+
+- `_switch_position` / `_switch_visible`：几何与可见性判据 `s` → **`s.parentElement`**（`Switch__content`）；可见性 = 父容器 rect 的 `w>0 && h>0`。
+- `expand_more_section`：**保留**（方案 B）—— 第一步 `_switch_visible("AI 生成的内容")` 直接返回 True（已展开）就跳过展开；折叠态才去找「显示更多」。
+- `apply_switch_policy`：先展开 → 逐个 `_switch_visible` → `set_switch` → **终检 AI 声明必须为 True**（不达标 `PublishError`）。
+- 顺带修：`read_form` 的文案查找只上溯 **6 层**（AI 声明标签层级更深 ⇒ 回读 `switches` 拿到空 dict ⇒ recheck 回显「开关：」空白）⇒ 改 **8 层**，与 `_switch_position`/`_switch_state` 对齐。
+
+### 4.3.4 真跑验收
+
+**recheck 端到端（3 轮全绿）**：
+
+```
+话题：4 个 mention —— #四经绞罗, #版型, #省, #女装
+开关：
+  高清上传 = 开          ← 默认态，未误动
+  披露作品内容 = 关       ← 目标态
+  AI 生成的内容 = 开      ← 目标态 ★（披露红线）
+  观众控制 = 关
+  音乐版权检查 = 关
+  内容快速检查 = 关
+status = pending（已停在点发布前）
+```
+
+**负向用例 3/3 全部报错停**（不静默跳过）：
+
+| 负向 | 结果 |
+|---|---|
+| 找不到开关（改 label） | ✅ `PublishError: 找不到开关「不存在的开关」—— 页面结构变了` |
+| 「显示更多」入口被藏 | ✅ `PublishError: 找不到「显示更多」折叠入口 —— AI 声明开关在里面，展开不了就等于不披露就发（红线）` |
+| 展开后 AI 开关仍不可见（模拟祖先 `display:none`） | ✅ `PublishError: 点了「显示更多」但「AI 生成的内容」仍不可见 —— 不披露 AI 就发是红线，报错停` |
+
+**tab 不堆积**：recheck 成功后 upload tab 恒为 0（调试脚本残留的 tab 已手工清）。
+
+⚠️ **一处既有的间歇问题（非本轮引入）**：hashtag「省」偶发「候选 0 个」（本轮 3 轮里中 1 轮）。现场诊断显示焦点正常、页面未崩、纯文本「#省」已插入 ⇒ 联想未触发。已知的缓解是**光标归位**（`selectAll` + `ArrowRight`），但仍非 100%。⇒ 记入 §6 待办第 6 条。
+
+---
+
+---
+
 ## 5. recheck 关 tab（防堆 tab）—— ✅ 跑通
 
 **现象**：recheck 成功后不关 tab ⇒ **每跑一遍留一个 tab**（现场堆到 10 个）。
@@ -132,6 +235,7 @@ execCommand('selectAll') 后 selection len = 38                 ← 编辑器内
 | 3 | 「回读失败 → `SUBMITTED_UNVERIFIED`」负向验收 | ⏸ 未跑 | 依赖 #2 |
 | 4 | 幂等判重的 `source_sha256` | ⚠️ 本条数据为空 | `_packaged/_raw/` 里没有开拍原片 ⇒ 判重退化，CLI 已显式提示 |
 | 5 | hashtag 词源「固定 5 格」 | ➖ 不在此范围 | 属 copy 环节（`prompt-03-hashtag-fixed5.md`） |
+| 6 | hashtag 联想偶发不触发（「省」等） | ⚠️ 间歇 | §4.3.4；3 轮里中 1 轮，焦点正常但候选 0 个；缓解=光标归位，仍非 100% |
 
 ## 7. 补测清单（交 04/05，本轮不写测试）
 

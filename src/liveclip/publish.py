@@ -1015,20 +1015,42 @@ class TikTokPublisher:
             raise PublishError(f"找不到开关「{label}」—— 页面结构变了")
         if current == on:
             return True
+        if not self._switch_visible(label):
+            raise PublishError(
+                f"开关「{label}」当前**不可见**（父容器尺寸为 0）—— "
+                "**不披露 AI 就发是红线**，报错停"
+            )
 
-        pos = self.evaluate(
+        pos = self._switch_position(label)
+        if pos is None:
+            raise PublishError(f"开关「{label}」不可见（尺寸 0）—— 可能被模态框挡住")
+        self.click(pos["x"], pos["y"])
+        time.sleep(0.6)
+        return self._switch_state(label) == on
+
+    def _switch_position(self, label: str) -> dict[str, float] | None:
+        """找开关的**可见中心坐标**（找不到/尺寸 0 返回 None）。
+
+        ⚠️ 文案查找要上溯 **8 层**、文本上限 **120 字** —— 「AI 生成的内容」
+        的标签层级比「高清上传」深（实测 5 层找不到 ⇒ 误报「页面结构变了」）。
+
+        :param label: 开关文字
+        :return: ``{"x":…, "y":…, "w":…, "h":…}``；不可见返回 None
+        """
+        raw = self.evaluate(
             "(() => {"
             " const sw = [...document.querySelectorAll('[role=switch]')];"
             " for (const s of sw) {"
             "   let el = s, txt = '';"
-            "   for (let k = 0; k < 5 && el; k++) {"
+            "   for (let k = 0; k < 8 && el; k++) {"
             "     const t = (el.innerText || '').trim();"
-            "     if (t && t.length < 100) { txt = t; break; }"
+            "     if (t && t.length < 120) { txt = t; break; }"
             "     el = el.parentElement;"
             "   }"
             "   if (txt === __ARG__) {"
-            "     s.scrollIntoView({block: 'center'});"
-            "     const r = s.getBoundingClientRect();"
+            "     const box = s.parentElement || s;"
+            "     box.scrollIntoView({block: 'center'});"
+            "     const r = box.getBoundingClientRect();"
             "     return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2,"
             "       w: r.width, h: r.height});"
             "   }"
@@ -1036,17 +1058,12 @@ class TikTokPublisher:
             " return '';"
             "})()".replace("__ARG__", json.dumps(label, ensure_ascii=False))
         )
-        if not pos:
-            raise PublishError(f"开关「{label}」不可见（尺寸 0）—— 可能被模态框挡住")
-        p = json.loads(pos)
-        if float(p.get("w", 0)) <= 0:
-            raise PublishError(
-                f"开关「{label}」尺寸为 0 —— **可能还有模态框挡着**"
-                "（首次使用的「用户级模态框」需人工点掉，STD-009 §4.1）"
-            )
-        self.click(p["x"], p["y"])
-        time.sleep(0.6)
-        return self._switch_state(label) == on
+        if not isinstance(raw, str) or not raw:
+            return None
+        data = json.loads(raw)
+        if float(data.get("w", 0)) <= 0:
+            return None
+        return {"x": float(data["x"]), "y": float(data["y"])}
 
     def _switch_state(self, label: str) -> bool | None:
         """读开关当前状态（**None = 找不到**）。"""
@@ -1055,9 +1072,9 @@ class TikTokPublisher:
             " const sw = [...document.querySelectorAll('[role=switch]')];"
             " for (const s of sw) {"
             "   let el = s, txt = '';"
-            "   for (let k = 0; k < 5 && el; k++) {"
+            "   for (let k = 0; k < 8 && el; k++) {"
             "     const t = (el.innerText || '').trim();"
-            "     if (t && t.length < 100) { txt = t; break; }"
+            "     if (t && t.length < 120) { txt = t; break; }"
             "     el = el.parentElement;"
             "   }"
             "   if (txt === __ARG__) {"
@@ -1072,6 +1089,98 @@ class TikTokPublisher:
             return None
         return bool(json.loads(result)["checked"])
 
+    def _switch_visible(self, label: str) -> bool:
+        """这个开关**当前是否可见**（判据 = **父容器**的 rect）。
+
+        ⚠️ **几何必须取父容器，不能取 ``[role=switch]`` 的 input**（2026-12-15
+        实测）：TikTok 把 aria 绑定和视觉渲染**分离** ——「AI 生成的内容」的
+        ``<input>`` 带内联 ``style="height:0; overflow:hidden"``（纯无障碍
+        实现），**真实可点的开关是父容器 ``Switch__content``**（实测 28×16）。
+
+        ⇒ 用 input 的 rect 判可见性 ⇒ 恒得 height=0 ⇒ 误判「不可见」⇒
+        走「展开折叠区」分支 ⇒ 找不到入口 ⇒ **绕圈**。
+
+        :param label: 开关文字
+        :return: True = 可见
+        """
+        result = self.evaluate(
+            "(() => {"
+            " const sw = [...document.querySelectorAll('[role=switch]')];"
+            " for (const s of sw) {"
+            "   let el = s, txt = '';"
+            "   for (let k = 0; k < 8 && el; k++) {"
+            "     const t = (el.innerText || '').trim();"
+            "     if (t && t.length < 120) { txt = t; break; }"
+            "     el = el.parentElement;"
+            "   }"
+            "   if (txt === __ARG__) {"
+            "     const box = s.parentElement || s;"
+            "     const r = box.getBoundingClientRect();"
+            "     return JSON.stringify({vis: r.height > 0 && r.width > 0});"
+            "   }"
+            " }"
+            " return '';"
+            "})()".replace("__ARG__", json.dumps(label, ensure_ascii=False))
+        )
+        if not result:
+            return False
+        return bool(json.loads(result)["vis"])
+
+    def expand_more_section(self) -> bool:
+        """展开「显示更多」折叠区（**AI 声明 / 披露作品内容 在里面**）。
+
+        ⚠️ **实测结论**（2026-12-15，两轮真跑对照）：
+
+        - 折叠态：``AI 生成的内容`` / ``披露作品内容`` / ``观众控制`` 三项的
+          **祖先 ``options-form`` 是 ``display:none``** ⇒ 整棵子树 rect 全是
+          ``0×0``（**不只是 input**，父容器 ``Switch__content`` 也是 0）
+          ⇒ 不展开点不到；
+        - 展开后：input 与父容器同为 ``28×16``（input 的内联样式只有
+          ``appearance:none``，**没有** ``height:0``）；
+        - **DOM 里的 ``[role=switch]`` 数量不变（一直 6）** ⇒ **不能用「switch
+          数增加」当判据**，要看**可见性**（父容器 rect 的 w/h > 0）；
+        - 折叠入口文案是「**显示更多**」（class ``more-btn``），展开后变「**收起**」。
+
+        :return: True = 已展开（AI 声明开关可见）
+        :raises PublishError: 找不到「显示更多」/ 点了仍不可见
+        """
+        if self._switch_visible("AI 生成的内容"):
+            return True  # 已展开
+
+        pos = self.evaluate(
+            "(() => {"
+            " const cands = [...document.querySelectorAll('div,button,span')];"
+            " const b = cands.find(x => {"
+            "   const t = (x.innerText || '').trim();"
+            "   if (t !== '显示更多' && t !== 'Show more') return false;"
+            "   const r = x.getBoundingClientRect();"
+            "   return r.width > 0 && r.height > 0;"
+            " });"
+            " if (!b) return '';"
+            " b.scrollIntoView({block: 'center'});"
+            " const r = b.getBoundingClientRect();"
+            " return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2,"
+            "   w: r.width, h: r.height});"
+            "})()"
+        )
+        if not pos:
+            raise PublishError(
+                "找不到「显示更多」折叠入口 —— **AI 声明开关在里面**，"
+                "展开不了就等于不披露就发（红线）"
+            )
+        p = json.loads(pos)
+        if float(p.get("w", 0)) <= 0:
+            raise PublishError("「显示更多」入口尺寸为 0 —— 不可点")
+        self.click(float(p["x"]), float(p["y"]), settle=1.0)
+        time.sleep(1.0)
+
+        if not self._switch_visible("AI 生成的内容"):
+            raise PublishError(
+                "点了「显示更多」但「AI 生成的内容」仍不可见 —— "
+                "**不披露 AI 就发是红线**，报错停"
+            )
+        return True
+
     def apply_switch_policy(self) -> dict[str, bool]:
         """按 STD-009 §4 的处置表设置开关。
 
@@ -1083,14 +1192,38 @@ class TikTokPublisher:
         其余开关（高清上传 / 评论 / 复用内容 / 观众控制 / 音乐版权检查 /
         内容快速检查）**保持默认不动**。
 
+        ⚠️ **AI 声明开不了就报错停**（不静默跳过）—— 静默跳过 = 不披露 AI
+        就停在点发布前，违反「必须披露」的拍板（STD-009 §4.2 红线）。
+
+        ⚠️ **几何判据一律取父容器 ``Switch__content``**（2026-12-15 实测）——
+        input 的 rect 不可靠（视觉渲染与 aria 绑定分离），父容器才是真实可点
+        的开关本体（展开后 28×16）。
+
+        ⚠️ **AI 声明 / 披露作品内容 / 观众控制在「显示更多」折叠区里**
+        （折叠态祖先 ``options-form`` 是 ``display:none``）⇒ 需先展开。
+
         :return: 开关名 → 最终状态
+        :raises PublishError: 找不到「显示更多」/ 找不到开关 / 开关不可见 / 状态没到位
         """
+        # 前置：AI 声明在「显示更多」折叠区里，不展开点不到
+        self.expand_more_section()
+
         states: dict[str, bool] = {}
         for label, target in (("AI 生成的内容", True), ("披露作品内容", False)):
-            try:
-                states[label] = self.set_switch(label, on=target)
-            except PublishError:
-                states[label] = False
+            if not self._switch_visible(label):
+                raise PublishError(
+                    f"开关「{label}」不可见（父容器尺寸为 0）—— 报错停，不静默跳过"
+                    "（AI 声明没开 = 不披露就发，违反红线）"
+                )
+            states[label] = self.set_switch(label, on=target)
+
+        # 终检：AI 声明必须是「开」
+        ai_state = self._switch_state("AI 生成的内容")
+        if ai_state is not True:
+            raise PublishError(
+                f"「AI 生成的内容」最终状态 = {ai_state}（应为 True）—— "
+                "**披露红线**，报错停，不点发布"
+            )
         return states
 
     # ── 动作 5：点发布 ────────────────────────────────────────────────
@@ -1125,23 +1258,30 @@ class TikTokPublisher:
     def read_form(self) -> dict[str, Any]:
         """回读表单内容（**回读验证的判据来源**，ADR-015 决策 4）。
 
-        :return: ``{caption, mentions, hashtags, schedule, switches, submit_label}``
+        :return: ``{caption, mentions, hashtags, schedule, switches, switch_visible, submit_label}``
+
+        ⚠️ ``switches`` 是**开关名 → 是否开启**；
+        ``switch_visible`` 是**开关名 → 当前是否可见**（折叠区里的开关在 DOM 里
+        但 ``height=0`` ⇒ 回读得到状态却点不到 ⇒ 必须一起看，2026-12-15 实测）。
         """
         result = self.evaluate(
             "(() => {"
             " const ce = document.querySelector('[contenteditable=true]');"
             " const sw = [...document.querySelectorAll('[role=switch]')];"
             " const switches = {};"
+            " const visible = {};"
             " for (const s of sw) {"
             "   let el = s, txt = '';"
-            "   for (let k = 0; k < 5 && el; k++) {"
+            "   for (let k = 0; k < 8 && el; k++) {"
             "     const t = (el.innerText || '').trim();"
-            "     if (t && t.length < 100) { txt = t; break; }"
+            "     if (t && t.length < 120) { txt = t; break; }"
             "     el = el.parentElement;"
             "   }"
             "   if (!txt) continue;"
             "   const pc = s.parentElement ? (s.parentElement.className || '') : '';"
             "   switches[txt] = /checked-true/.test(pc);"
+            "   const r = s.getBoundingClientRect();"
+            "   visible[txt] = r.height > 0 && r.width > 0;"
             " }"
             " const ps = [...document.querySelectorAll('.Picker__root.schedule-picker')];"
             " const bs = [...document.querySelectorAll('button')]"
@@ -1153,6 +1293,7 @@ class TikTokPublisher:
             "     .map(m => (m.innerText || '').trim()) : [],"
             "   schedule: ps.map(p => (p.innerText || '').trim()),"
             "   switches: switches,"
+            "   switch_visible: visible,"
             "   submit_label: bs.find(t => t === '预约发布' || t === '发布') || ''"
             " });"
             "})()"
