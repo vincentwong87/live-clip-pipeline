@@ -102,9 +102,18 @@ def concat_videos(
     if reencode:
         # ⚠️ **最小必要的 scale + pad** —— concat 要求各段分辨率/宽高比一致。
         # 这里只做「归一化到最大分辨率 + 补边」，**不加任何视觉效果**。
+        #
+        # ⚠️ **`fps=30` 必须在前**（端到端首跑实锤，2026-12-14）：直播流是 VFR
+        # （可变帧率），续切片段被原样保留成 29.09fps 非标准帧率 ⇒ 开拍
+        # smartedit 只认标准帧率（30fps 素材一次成功），提交 VFR 素材直接报
+        # ``TASK_STATE_FAILED`` /「处理失败 / indeterminate」。
+        # **本地 `fps=30` 转码后 probe=30.0fps，重新提交 smartedit 一次通过**
+        # ⇒ 帧率假设成立。``fps=30`` 对已是 30fps CFR 的素材是 no-op，
+        # 对 VFR 素材轻微补帧（29→30），无副作用。
+        # ⚠️ **``reencode=False``（``-c copy``）分支不改** —— 流复制不该动帧率。
         args += [
             "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1",
+            "fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1",
             "-c:v",
             "libx264",
             "-preset",

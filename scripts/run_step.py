@@ -89,9 +89,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "**match 步骤专用**：交互标注的款号映射（JSON），"
             '如 \'{"group42": "101-25B31"}\'。'
+            "值可以是款号字符串，也可以是对象 "
+            '\'{"sku": "...", "cover_sec": 25.0}\'（含人工挑定的封面帧秒数）。'
             "带此参数 = 段2（补标回填）；不带 = 段1（出待标注清单）。"
             '键兼容 "42" 与 "group42"'
         ),
+    )
+    parser.add_argument(
+        "--candidate-frames",
+        type=int,
+        default=6,
+        help=("**match 段1 专用**：每组抽多少张候选帧（等间隔覆盖全片，不做质量判断）。默认 6"),
     )
     return parser
 
@@ -206,6 +214,7 @@ def _dispatch(
             report,
             only_styles=only_styles,
             labels=labels,
+            frame_count=args.candidate_frames,
         )
     return fn(ws, cfg, report)
 

@@ -399,6 +399,20 @@ retry_on_no_match = false
 reasoning_effort = "low"
 model = "MiniMax-M4"
 
+[steps.cover]
+# 封面生成（ADR-040 封面整体方案）
+#
+# ⚠️ **钩子文案生成走 Flash，不碰视觉 M4** —— 钩子是结构化输出（JSON），
+#    不需要旗舰推理；且封面是高频环节，用 Flash 边际成本≈0
+#    （RES-021 已实证 Flash+low 质量够用）。M4 仍只用于视觉匹配（match 档）。
+model = "MiniMax-M3.1-Flash"
+# 单次调用的输出上限。钩子只有两行短句，4000 足够
+max_tokens = 4000
+# 思考档位。low = 降耗主杠杆
+reasoning_effort = "low"
+# 款图库目录 —— **商品图参考**的查找位置（ADR-040 决策 2）
+gallery_dir = "data/cache/feishu_img"
+
 [steps.ledger]
 # 累计出片数提醒阈值。同款 ≥ 此值 → 提醒「已剪过 N 次」（spec §3.7）
 min_clip_count = 3

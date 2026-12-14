@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,7 @@ from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
 from liveclip.match import Confirmed
 
-__all__ = ["parse_labels", "run"]
+__all__ = ["LabelInput", "parse_labels", "run"]
 
 #: 打分产物在选片目录里的相对路径（组号口径 = ``quality_score.json`` 的 ``group_id``）
 SCORING_REL = "scoring/quality_score.json"
@@ -61,6 +62,22 @@ MANUAL_PENDING_REL = "match/manual_pending.json"
 #: 合法 mode 取值（``off`` 已取消 —— ADR-038 决策 6）
 VALID_MODES = ("manual", "llm", "embedding")
 
+#: 段1 每组抽多少张候选帧（等间隔覆盖全片，不做质量判断）
+DEFAULT_CANDIDATE_FRAMES = 6
+
+
+@dataclass(frozen=True, slots=True)
+class LabelInput:
+    """一条人工标注（段2 补标入口的解析结果）。
+
+    :param sku: 款号（禁传字段，只本地读写）
+    :param cover_sec: **人工挑定的封面帧秒数**。``None`` = 未指定封面帧
+        （cover 侧据此报错交人工，**不自动挑帧**）。
+    """
+
+    sku: str
+    cover_sec: float | None = None
+
 
 def run(
     ws: Workspace,
@@ -68,7 +85,8 @@ def run(
     report: ReportWriter,
     *,
     only_styles: list[int] | None = None,
-    labels: dict[int, str] | None = None,
+    labels: dict[int, LabelInput] | None = None,
+    frame_count: int = DEFAULT_CANDIDATE_FRAMES,
 ) -> StepOutcome:
     """给选片后的 Top N 组补款号归属 + 封面帧 + 画面语义。
 
@@ -85,7 +103,8 @@ def run(
     :param report: 报告写入器
     :param only_styles: **只跑这几组**（``None`` = 按打分取 Top N）。
         组号口径 = ``quality_score.json`` 的 ``group_id``
-    :param labels: **段2 补标入口** —— ``{组号: 款号}``。``None`` = 段1（出清单）
+    :param labels: **段2 补标入口** —— ``{组号: LabelInput}``。``None`` = 段1（出清单）
+    :param frame_count: 段1 每组抽多少张候选帧（等间隔覆盖全片）
     """
     if cfg.mode not in VALID_MODES:
         raise HardFailure(
@@ -129,6 +148,7 @@ def run(
             groups=groups,
             recut_dir=recut_dir,
             labels=labels,
+            frame_count=frame_count,
         )
 
     return _run_llm(
@@ -147,14 +167,16 @@ def _run_manual(
     *,
     groups: list[dict[str, Any]],
     recut_dir: Path,
-    labels: dict[int, str] | None = None,
+    labels: dict[int, LabelInput] | None = None,
+    frame_count: int = DEFAULT_CANDIDATE_FRAMES,
 ) -> StepOutcome:
     """**manual 档**：款号由**对话层交互标注**取得 —— **零 LLM**（ADR-038 决策 6 二次修订）。
 
     **两段式**：
 
-    - **段1**（无 ``labels``）：选组 → 每组抽 1 张**代表画面** → 全落 ``manual_pending``
-      → 落 ``match_result.json`` + **待标注清单** ``match/manual_pending.json`` → 结束。
+    - **段1**（无 ``labels``）：选组 → 每组抽 **N 张候选帧**（等间隔、不判质量）
+      → 全落 ``manual_pending`` → 落 ``match_result.json`` + **待标注清单**
+      ``match/manual_pending.json`` → 结束。
     - **段2**（有 ``labels``）：把指定组的 assignment 改成 ``confirmed``（其余保持
       ``manual_pending``）→ 复用 ``_dedup_by_sku`` → ``_write_result`` 落盘。
 
@@ -175,8 +197,10 @@ def _run_manual(
     for group in groups:
         group_id = int(group["group_id"])
         label = f"group{group_id:02d}"
-        sku = (labels or {}).get(group_id, "")
-        record = _to_manual_record(group, sku)
+        given = (labels or {}).get(group_id)
+        sku = given.sku if given is not None else ""
+        cover_sec = given.cover_sec if given is not None else None
+        record = _to_manual_record(group, sku, cover_sec=cover_sec)
         results.append(record)
         if sku:
             confirmed += 1
@@ -188,12 +212,14 @@ def _run_manual(
                     group_id=group_id,
                     sku=sku,
                 )
+            extra = f"，封面帧 {cover_sec}s" if cover_sec is not None else ""
             report.success(
                 "match",
                 label,
-                f"人工标注款号 {sku}",
+                f"人工标注款号 {sku}{extra}",
                 group_id=group_id,
                 sku=sku,
+                cover_sec=cover_sec,
             )
         else:
             pending += 1
@@ -209,7 +235,7 @@ def _run_manual(
     # 段1 才出「待标注清单」—— 段2 是补标，清单已被消化，不必重写。
     pending_path: Path | None = None
     if labels is None:
-        pending_path = _write_pending_list(ws, groups, recut_dir, report)
+        pending_path = _write_pending_list(ws, groups, recut_dir, report, frame_count=frame_count)
 
     out_path = _write_result(
         recut_dir,
@@ -231,18 +257,24 @@ def _run_manual(
     )
 
 
-def parse_labels(raw: str) -> dict[int, str]:
-    """解析 ``--apply-labels`` 的 JSON 款号映射 ⇒ ``{组号: 款号}``。
+def parse_labels(raw: str) -> dict[int, LabelInput]:
+    """解析 ``--apply-labels`` 的 JSON 标注 ⇒ ``{组号: LabelInput}``。
 
-    **格式**：``{"group42": "101-25B31", "18": "101-25C10"}``
-    —— 键兼容 ``"group42"`` 与 ``"42"`` 两种写法（沿用上轮的键解析逻辑，
+    **两种值形态都认**：
+
+    | 形态 | 例子 | 含义 |
+    |---|---|---|
+    | **字符串** | ``"101-25B31"`` | 只给款号，封面帧不管（走切片帧兜底报错交人工） |
+    | **对象** | ``{"sku": "101-25B31", "cover_sec": 25.0}`` | 款号 + **人工挑定的封面帧秒数** |
+
+    键兼容 ``"group42"`` 与 ``"42"`` 两种写法（沿用上轮的键解析逻辑，
     只是**读参数不读文件**）。
 
     ⚠️ **款号是禁传字段** —— 这里解析出来的款号只进本地 JSON，
     绝不进入任何发给模型的文本。
 
     :param raw: JSON 字符串（命令行原样传入）
-    :raises HardFailure: JSON 格式非法
+    :raises HardFailure: JSON 格式非法 / 值形态非法 / 组号非法
     """
     try:
         payload = json.loads(raw)
@@ -255,15 +287,8 @@ def parse_labels(raw: str) -> dict[int, str]:
             f"--apply-labels 必须是 JSON 对象（组号 → 款号），实际是 {type(payload).__name__}"
         )
 
-    out: dict[int, str] = {}
+    out: dict[int, LabelInput] = {}
     for key, value in payload.items():
-        if not isinstance(value, str):
-            raise HardFailure(
-                f"--apply-labels 的 {key!r} 的值必须是款号字符串，实际是 {type(value).__name__}"
-            )
-        sku = value.strip()
-        if not sku:
-            continue
         raw_key = str(key).strip()
         if raw_key.lower().startswith("group"):
             raw_key = raw_key[5:]
@@ -273,61 +298,115 @@ def parse_labels(raw: str) -> dict[int, str]:
             raise HardFailure(
                 f'--apply-labels 的键 {key!r} 不是合法组号（应为 42 或 "group42"）'
             ) from exc
-        out[group_id] = sku
+
+        out[group_id] = _parse_label_value(key, value)
     return out
 
 
-def _pick_representative_frame(
+def _parse_label_value(key: str, value: object) -> LabelInput:
+    """解析单个标注值 ⇒ :class:`LabelInput`（字符串或对象两种形态）。"""
+    if isinstance(value, str):
+        sku = value.strip()
+        if not sku:
+            raise HardFailure(f"--apply-labels 的 {key!r} 的款号为空字符串")
+        return LabelInput(sku=sku, cover_sec=None)
+
+    if isinstance(value, dict):
+        raw_sku = value.get("sku")
+        if not isinstance(raw_sku, str) or not raw_sku.strip():
+            raise HardFailure(
+                f"--apply-labels 的 {key!r} 是对象形态，但缺 sku 字段或 sku 不是非空字符串"
+            )
+        raw_sec = value.get("cover_sec")
+        cover_sec: float | None = None
+        if raw_sec is not None:
+            if isinstance(raw_sec, bool) or not isinstance(raw_sec, (int, float)):
+                raise HardFailure(
+                    f"--apply-labels 的 {key!r} 的 cover_sec 必须是数字秒数，"
+                    f"实际是 {type(raw_sec).__name__}"
+                )
+            cover_sec = float(raw_sec)
+            if cover_sec < 0:
+                raise HardFailure(f"--apply-labels 的 {key!r} 的 cover_sec 不能为负")
+        return LabelInput(sku=raw_sku.strip(), cover_sec=cover_sec)
+
+    raise HardFailure(
+        f"--apply-labels 的 {key!r} 的值必须是款号字符串或对象"
+        '（{"sku": "...", "cover_sec": 25.0}），实际是 '
+        f"{type(value).__name__}"
+    )
+
+
+def _sample_candidate_frames(
     ws: Workspace,
     video: Path,
     group_id: int,
-) -> Path | None:
-    """抽**一张代表画面**（**等间隔取中点帧**，零 LLM、零 M4）。
+    *,
+    count: int,
+) -> list[Path]:
+    """**等间隔抽 N 张候选帧**（覆盖全片，**不做质量判断**，零 LLM、零 M4）。
 
     ⚠️ **不做任何自动挑帧算法**（用户 2026-12-14 明确指示：「我看视频就行，
-    你不用帮我挑选帧，你也选不好」）—— 款号由人看视频判断，
-    脚本只负责给出「一条组 → 一张画面」的索引。
+    你不用帮我挑选帧，你也选不好」）—— 款号与封面帧由人看候选帧判断，
+    脚本只负责给出「一条组 → N 张候选画面」的索引。
 
-    **为什么不做「物理量挑清晰帧」**（实测反证）：边缘密度（清晰度代理）会被
-    **高纹理画面**带偏 —— 42 组前 40s 是干花装饰（边缘密度 13.7~14.5）比衣服
-    本身（11.7~12.3）还锐 ⇒ 清晰度峰值落在装饰段而非商品段，用户拿到的画面
-    **认不出是哪款**，反而干扰标注。色彩离群度、中心边缘密度比也都验过，
-    同样不可靠 ⇒ 交给人眼。
+    **为什么不做「物理量挑清晰帧」**（实测反证，RES-038 §3）：边缘密度
+    （清晰度代理）会被**高纹理画面**带偏 —— 42 组前 40s 是干花装饰
+    （边缘密度 13.7~14.5）比衣服本身（11.7~12.3）还锐 ⇒ 清晰度峰值落在
+    装饰段而非商品段，用户拿到的画面**认不出是哪款**，反而干扰标注。
+    色彩离群度、中心边缘密度比、场景切换也都验过，同样不可靠 ⇒ 交给人眼。
 
-    :return: 代表画面路径；抽不出时返回 ``None``
+    **等间隔而不是固定 1s**：候选帧是给人挑的，要**覆盖全片**（商品可能在
+    任意时段出现），不是密集采样。
+
+    :param count: 抽几张（<=0 ⇒ 不抽）
+    :return: 候选帧路径列表（按时间顺序）；抽不出时返回空列表
     """
     from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
     from liveclip.core.probe import ProbeError, probe
 
+    if count <= 0:
+        return []
+
     try:
         info = probe(video)
     except ProbeError:
-        return None
+        return []
 
-    sec = max(0.0, info.duration_seconds / 2.0)
+    duration = info.duration_seconds
+    if duration <= 0:
+        return []
+
+    # 采样点：均匀铺满 [0, duration)，避免最后一帧越界
+    step = duration / count
+    secs = [min(duration - 0.001, i * step + step / 2.0) for i in range(count)]
 
     out_dir = ws.recut / "match" / "frames"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"group{group_id:02d}.jpg"
-    try:
-        run_ffmpeg(
-            [
-                "-ss",
-                f"{sec:.3f}",
-                "-i",
-                str(video),
-                "-frames:v",
-                "1",
-                "-q:v",
-                "2",
-                "-y",
-                str(out),
-            ],
-            timeout=300.0,
-        )
-    except FfmpegError:
-        return None
-    return out if out.exists() else None
+    frames: list[Path] = []
+    for index, sec in enumerate(secs):
+        out = out_dir / f"group{group_id:02d}_c{index:02d}.jpg"
+        try:
+            run_ffmpeg(
+                [
+                    "-ss",
+                    f"{sec:.3f}",
+                    "-i",
+                    str(video),
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "2",
+                    "-y",
+                    str(out),
+                ],
+                timeout=300.0,
+            )
+        except FfmpegError:
+            continue
+        if out.exists():
+            frames.append(out)
+    return frames
 
 
 def _write_pending_list(
@@ -335,11 +414,13 @@ def _write_pending_list(
     groups: list[dict[str, Any]],
     recut_dir: Path,
     report: ReportWriter,
+    *,
+    frame_count: int,
 ) -> Path:
     """落**待标注清单** ``match/manual_pending.json``（段1 产物）。
 
-    内容 = ``[{group_id, final_score, frame}]`` —— 供对话层 AI 读出来
-    逐条展示代表画面、问用户「这条是哪款」。
+    内容 = ``[{group_id, final_score, frames: [候选帧路径...]}]`` —— 供对话层 AI
+    读出来逐条展示候选帧、问用户「这条是哪款 + 封面用哪张」。
 
     ⚠️ **只落一份清单，不落款号** —— 款号由段2 通过 ``--apply-labels`` 回填，
     用户与 AI 之间不需要任何中间标注文件。
@@ -350,15 +431,16 @@ def _write_pending_list(
         video = recut_dir / f"group{group_id:02d}_素材.mp4"
         if not video.exists():
             video = recut_dir / f"group{group_id}_素材.mp4"
-        frame = ""
+        frames: list[str] = []
         if video.exists():
-            picked = _pick_representative_frame(ws, video, group_id)
-            frame = str(picked) if picked else ""
+            frames = [
+                str(p) for p in _sample_candidate_frames(ws, video, group_id, count=frame_count)
+            ]
         items.append(
             {
                 "group_id": group_id,
                 "final_score": group.get("final_score"),
-                "frame": frame,
+                "frames": frames,
             }
         )
 
@@ -368,18 +450,27 @@ def _write_pending_list(
     report.success(
         "match",
         "pending_list",
-        f"待标注清单已落 {out}（{len(items)} 组，供对话层问用户取款号）",
+        f"待标注清单已落 {out}（{len(items)} 组 × {frame_count} 候选帧，供对话层问用户取款号）",
         path=str(out),
     )
     return out
 
 
-def _to_manual_record(group: dict[str, Any], sku: str) -> dict[str, Any]:
+def _to_manual_record(
+    group: dict[str, Any],
+    sku: str,
+    *,
+    cover_sec: float | None = None,
+) -> dict[str, Any]:
     """manual 档的一条记录（与 llm 档**同结构**，下游代码不用分叉）。
 
     标注到款号 ⇒ ``status="confirmed"``；没标 ⇒ ``status="manual_pending"``。
     ⚠️ ``manual_pending`` **不参与同款去重**（款号还没定，去重会把不同款误并）——
     ``_dedup_by_sku`` 只认 ``confirmed``，逻辑天然复用。
+
+    :param cover_sec: **人工挑定的封面帧秒数**（段2 填回）——
+        对话层 AI 把「第几张候选帧」反查成秒数后传进来。
+        ``None`` ⇒ 未指定（cover 侧据此报错交人工，**不自动挑帧**）。
     """
     if sku:
         assignment: dict[str, Any] = {"status": "confirmed", "sku": sku}
@@ -398,10 +489,10 @@ def _to_manual_record(group: dict[str, Any], sku: str) -> dict[str, Any]:
         "reason": reason,
         "video_description": "",
         "selected_frames": [],
-        # ⚠️ cover_frame=None ⇒ 下游 cover.py:pick_frame 自动走物理量兜底
-        # （清晰度 + 稳定性），**无需改 cover.py**
+        # ⚠️ manual 档 **cover_frame 恒为 None** —— 帧号是 llm 档的契约。
+        #    manual 档的封面帧是「人挑候选帧 → 秒数」⇒ 走 cover_sec。
         "cover_frame": None,
-        "cover_sec": None,
+        "cover_sec": cover_sec,
         "cover_desc": "",
         "no_match": False,
         "retried": False,

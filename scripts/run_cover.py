@@ -39,6 +39,7 @@ from liveclip.cover import (
     cover_lines,
     generate_cover,
     pick_frame,
+    resolve_cover_reference,
 )
 
 
@@ -56,6 +57,32 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         type=Path,
         help="封面图输出路径（覆盖按 key 约定的自动查找）",
+    )
+    parser.add_argument(
+        "--sku",
+        default="",
+        help=(
+            "款号 —— **封面参考图优先用它的商品图**（ADR-040 决策 2）。"
+            "给了就查商品图，没有商品图才回落到切片帧"
+        ),
+    )
+    parser.add_argument(
+        "--color",
+        default=None,
+        help=(
+            "成片颜色（商品图变体后缀，如 ``black``）—— "
+            "多色款选对变体图，**选错颜色就错**（ADR-040 最可能错的地方 #1）"
+        ),
+    )
+    parser.add_argument(
+        "--cover-sec",
+        default=None,
+        type=float,
+        help=(
+            "封面帧秒数（**切片帧兜底场景必填**）—— "
+            "match 段2 人挑候选帧后反查的秒数（``match_result.json`` 的 ``cover_sec``）。"
+            "**物理量兜底已退役**（ADR-040 决策 2），不给会报错"
+        ),
     )
     parser.add_argument(
         "--kaipai-session",
@@ -77,38 +104,31 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     ws = Workspace(root=args.root, session_id=args.session)
 
-    dense_path = ws.segments / "dense.json"
     copy_path = ws.segments / "copy.json"
-    if not dense_path.exists():
-        print(f"硬失败：缺少款级清单 {dense_path}", file=sys.stderr)
-        return EXIT_FAILED
     if not copy_path.exists():
         print(f"硬失败：缺少文案索引 {copy_path}", file=sys.stderr)
         return EXIT_FAILED
 
     try:
-        dense = _load_json(dense_path)
         copies = _load_copy(copy_path)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"硬失败：读取输入失败 —— {exc}", file=sys.stderr)
         return EXIT_FAILED
 
-    # copy.json 用 style_index 索引；dense.json 的款按 index 编号
-    by_style: dict[int, dict[str, Any]] = {}
-    for style in dense.get("styles", []) or []:
-        index = style.get("index")
-        if index is None:
-            continue
-        by_style[int(index)] = style
-
+    # ⚠️ **2.0 已无 ``dense.json``**（`backfill_session_segments.py` 明说不读旧版文件）
+    # ⇒ 款级清单直接用 ``copy.json``（每条自带 start/end/title/hashtags）。
     targets: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-    for style_index, copy_item in sorted(copies.items()):
-        style = by_style.get(style_index)
-        if style is None:
-            continue
-        key = f"{args.session}@{float(style.get('start', 0.0)):.3f}"
+    for _style_index, copy_item in sorted(copies.items()):
+        key = f"{args.session}@{float(copy_item.get('start', 0.0)):.3f}"
         if args.only and key != args.only:
             continue
+        # 切片路径：优先选片产物 ``group<NN>_素材.mp4``，否则回落到全片
+        style: dict[str, Any] = {
+            "path": str(copy_item.get("path", "")),
+            "fabric_term": str(copy_item.get("fabric_term", "")),
+            "color_and_style": str(copy_item.get("color_and_style", "")),
+            "group_id": copy_item.get("group_id"),
+        }
         targets.append((key, style, copy_item))
 
     if not targets:
@@ -130,6 +150,9 @@ def main(argv: list[str] | None = None) -> int:
                 cover_override=args.cover,
                 kaipai_session=args.kaipai_session,
                 dry_run=args.dry_run,
+                sku=args.sku,
+                color=args.color,
+                cover_sec=args.cover_sec,
             )
         except CoverError as exc:
             failed += 1
@@ -152,26 +175,36 @@ def _handle_one(
     cover_override: Path | None,
     kaipai_session: str,
     dry_run: bool,
+    sku: str = "",
+    color: str | None = None,
+    cover_sec: float | None = None,
 ) -> None:
-    """处理一条：定位切片 → 提炼三行 → 拼提示词 → 选帧 → 出图。"""
+    """处理一条：定位切片 → 生成两行文案 → 拼提示词 → 选参考图 → 出图。
+
+    **参考图优先级（ADR-040 决策 2）**：sku 商品图（首选）→ 切片帧（兜底）。
+    """
     clip = _resolve_clip(str(style.get("path", "")), root)
     if not clip.exists():
         raise CoverError(f"切片不存在 {clip}")
 
     lines = cover_lines(
         str(copy_item.get("title", "")),
-        str(copy_item.get("description", "")),
         [str(t) for t in copy_item.get("hashtags", [])],
     )
+
+    # ── 参考图：商品图优先，切片帧兜底 ──────────────────────────────────
+    product_img = resolve_cover_reference(sku, color) if sku else None
     prompt = build_cover_prompt(
         lines,
         fabric_term=str(style.get("fabric_term", "")),
         color_and_style=str(style.get("color_and_style", "")),
+        product_reference=product_img is not None,
     )
 
     print(f"\n═══ {key} ═══")
     print(f"输入切片：{clip}")
-    print(f"三行文案：{' / '.join(lines)}")
+    print(f"两行文案：{lines[0]} / {lines[1]}")
+    print(f"参考图：{'商品图 ' + str(product_img) if product_img else '切片帧（兜底）'}")
     print("提示词全文：")
     print("-" * 60)
     print(prompt)
@@ -181,12 +214,16 @@ def _handle_one(
         return
 
     work_dir = ws.clips / "_cover" / key
-    frame = pick_frame(clip, work_dir / "source.jpg")
-    print(f"选中帧：{frame}")
+    if product_img is not None:
+        reference = product_img
+    else:
+        # ⚠️ **物理量兜底已退役**（ADR-040 决策 2）—— 切片帧场景必须显式给秒数
+        reference = pick_frame(clip, work_dir / "source.jpg", cover_sec=cover_sec)
+    print(f"参考图落盘：{reference}")
 
     dest = cover_override or (ws.clips / "_packaged" / f"{key}.cover.jpg")
     out = generate_cover(
-        frame,
+        reference,
         prompt,
         dest,
         work_dir=work_dir,
@@ -217,13 +254,6 @@ def _resolve_clip(raw_path: str, root: Path) -> Path:
         if option.exists():
             return option
     return options[0]
-
-
-def _load_json(path: Path) -> dict[str, Any]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"{path} 根节点必须是对象")
-    return payload
 
 
 def _load_copy(path: Path) -> dict[int, dict[str, Any]]:

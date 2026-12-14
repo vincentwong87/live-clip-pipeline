@@ -746,6 +746,25 @@ class GalleryConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class CoverConfig:
+    """封面生成的参数（ADR-040 封面整体方案）。
+
+    :param model: **钩子文案生成**的模型 ID。默认 **Flash**
+        （``MiniMax-M3.1-Flash``）—— 钩子是结构化输出（JSON），不需要旗舰推理；
+        且封面是高频环节，用 Flash 边际成本≈0（RES-021 已实证 Flash+low 质量够用）。
+        ⚠️ **不碰视觉 M4** —— M4 仍只用于视觉匹配（match 档）。
+    :param max_tokens: 钩子生成的输出上限
+    :param reasoning_effort: 思考档位。默认 ``low``
+    :param gallery_dir: 款图库目录（**商品图参考**的查找位置，ADR-040 决策 2）
+    """
+
+    model: str = "MiniMax-M3.1-Flash"
+    max_tokens: int = 4000
+    reasoning_effort: str = "low"
+    gallery_dir: str = "data/cache/feishu_img"
+
+
+@dataclass(frozen=True, slots=True)
 class MatchConfig:
     """环节 2 后处理：LLM 款匹配（ADR-007）+ 视觉一次调用（ADR-038）。
 
