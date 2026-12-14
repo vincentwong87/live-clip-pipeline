@@ -666,6 +666,11 @@ duration_tolerance = 0.01
 schedule_slots = ["12:00", "20:00"]
 # 每天最多排几条（ADR-018 决策 4：「一天一个」）
 max_per_day = 1
+# **发布 mode**（ADR-042 决策 2）
+#   recheck（默认）= 选文件→填表→定时后**停在点发布前**，回显表单给人看
+#   auto             = AI 点发布（**必须人显式授权**：CLI 还要加 --confirm）
+# ⚠️ **auto 不是默认** —— 批量自动发布只在人明确要时才开（ADR-042「最可能错的地方」）
+mode = "recheck"
 
 [steps.package]
 # 环节 3 包装（ADR-012）。**8 豆/条，提交即扣、不可退**

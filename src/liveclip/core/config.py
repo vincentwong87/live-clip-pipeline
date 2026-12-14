@@ -689,6 +689,9 @@ class UploadConfig:
     :param schedule_slots: **错峰定时的时间槽**（``HH:MM``），依次交替使用
         （ADR-018 决策 4）
     :param max_per_day: 每天最多排几条（ADR-018 决策 4：「一天一个」）
+    :param mode: **发布 mode**（ADR-042 决策 2）—— ``recheck``（默认，停点发布前）
+        / ``auto``（AI 点发布，**必须人显式授权**）。⚠️ **auto 不是默认** ——
+        批量自动发布只在人明确要时才开。
     """
 
     account: str = ""
@@ -698,6 +701,7 @@ class UploadConfig:
     duration_tolerance: float = 0.01
     schedule_slots: tuple[str, ...] = ("12:00", "20:00")
     max_per_day: int = 1
+    mode: str = "recheck"
 
 
 @dataclass(frozen=True, slots=True)

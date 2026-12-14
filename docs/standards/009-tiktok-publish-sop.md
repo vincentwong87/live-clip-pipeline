@@ -1,15 +1,27 @@
-# STD-009 发布操作手册（TikTok Studio 半自动上传）
+# STD-009 发布操作手册（TikTok Studio 上传自动化）
 
 > **权威位置**：环节 5「选文件 → 填表 → 定时 → 点发布」的全部机制细节。
 > 调研证据：[RES-009](../research/009-file-input-cdp-injection.md)（选文件注入）、[RES-005](../research/005-tiktok-upload-probe.md)（上传可行性）。
-> 半自动交接与 HITL 决策：[ADR-015](../adr/015-uploader-semi-auto.md)。
+> 上传自动化交接与 mode 决策：[ADR-015](../adr/015-uploader-semi-auto.md)（决策 1/3 已 supersede）、[ADR-042](../adr/042-upload-mode-auto-recheck.md)。
 
 ## 1. 前置
 
 - Chrome 以 `--remote-debugging-port=9222` 启动且已登录 Seller Center（启动命令见 [docs/README.md](../README.md)「运行前置」）。
 - 脚本只连 `localhost:9222`，**不负责起 Chrome / 登录**。连不上即报错提示人工。
 
-## 2. 五个动作的正确姿势
+## 2. 动作的正确姿势
+
+### 2.0 开页清草稿（二次确认中间态）
+⚠️ **只要账号里有草稿，每次新开上传页都弹「过往编辑的视频未保存」模态框**。点「放弃」后，TikTok 会**再弹第二个「放弃此次发布？」确认框**——这就是「放弃」动作的**二次确认中间态**（不是新东西，是同一件事的两步）。必须**再点一次「放弃」**，两个框才一起消失、页面才干净。
+
+**正确序列**：
+1. 点「过往编辑的视频未保存」框内的「放弃」；
+2. 等第二个「放弃此次发布？」框弹出（约 1s），点它框内的「放弃」；
+3. 回读 body 里既无「过往编辑的视频未保存」也无「放弃此次发布」⇒ 干净。
+
+⚠️ **两个框都有「放弃」按钮，全局 `querySelectorAll('button')` + `find('放弃')` 会选错框** —— 必须**在对应模态框内**找「放弃」按钮（先按框文案定位模态框，再在框内找按钮）。
+
+⚠️ **不点掉这个框的后果（2026-12-14 03 现场实锤）**：它挡住整个页面，编辑器焦点永远给不进去 —— `execCommand('selectAll')` 会全选 body（几百字符）而非编辑器内容，`insertText` 全落空，`set_caption` 回读失败 ⇒ 崩 + 重试死循环（现场 5 个 tab 全卡在「文件已上传、caption 还是文件名」）。
 
 ### 2.1 选文件（全自动，无需真人）
 CDP `DOM.setFileInputFiles` 直接把文件路径注入隐藏 `<input type="file" accept="video/*">`，绕过 user activation 校验。三个坑（详见 RES-009）：
@@ -19,15 +31,38 @@ CDP `DOM.setFileInputFiles` 直接把文件路径注入隐藏 `<input type="file
 
 ### 2.2 填描述（Draft.js 富文本）
 描述框是 `div[contenteditable="true"]`（Draft.js），**不是 textarea**，不可 `input.value=xxx`。
-- 清空 + 覆盖：Selection API 手动全选（`range.selectNodeContents(ed)` + `sel.addRange(range)`）→ CDP `Input.insertText` 覆盖。
-- `execCommand('selectAll')` 和 CDP `Meta+A` **都无效**（选区长度 = 0，导致内容累加错乱）。
+**正确序列**（2026-12-14 完整验证）：
+1. 点编辑器聚焦（CDP 真实鼠标点击）；
+2. `document.execCommand('selectAll')` 全选（✅ 唯一有效全选）；
+3. CDP `Input.insertText(caption)` 覆盖写入（✅ 中文、`\n` 都 OK）。
 
-### 2.3 hashtag 点选（必须真实鼠标点击候选）
-⚠️ **不是「输入 `#文字` 即识别」**（2026-12-10 实测推翻旧结论）。
-- 正确机制：输入 `#词` → 等 **约 2.5s** 候选异步加载 → **真实鼠标点击**候选 `div.hashtag-suggestion-item`（role=option，第一个 focused 即精确匹配）。
-- JS `.click()` 和键盘 Enter **都无效**（Enter 无候选时变换行）。
-- 词无现成话题时第一个候选显示「添加」（点它 = 创建新话题，同样生效）。
-- 验证：点选后 `#词` 变 `<span class="mention">`，`innerHTML` 里 `mention` 数 = 有效话题数。
+⚠️ caption 正文里**不要带 `#词`** —— hashtag 必须走 §2.3 的「输 # → 点选」流程，纯文本 `#` 只会插入普通文本、不会被识别成话题。
+
+⚠️ **写入后必须回读逐字校验**（2026-12-14 真跑补丁）：实测有一次写入后回读**少一个字**而页面**不报错**。⇒ 回读 `innerText`，不等就**整体重写一次**；两遍仍不等 ⇒ **报错停**（宁可不发布，也不发缺字文案）。换行差异不算差异（Draft.js 段落渲染会多出空行，比较前把 `\n{2,}` 折成 `\n\n`）。
+
+⚠️ **`execCommand('insertText')` 不能做覆盖**（2026-12-14 真跑）：用它覆盖已有正文的结果是**标题消失 + 正文重复**（选区被清掉，新文本插在**光标处**）。⇒ 覆盖只走 `Input.insertText`；`execCommand('insertText')` 只用于 §2.3 hashtag **追加**中文词。
+
+**已证伪的通道**：
+- ❌ `document.execCommand('insertText')`：**纯文本 OK，但含 `#` 崩**（hashtag 联想组件收到非键盘路径的 `#` ⇒ React 崩「出错了请重试」）；且**不能用于覆盖**。
+- ❌ CDP `Meta+A`（Cmd+A）：全选无效（选区长度 0，实测）。
+- ❌ 裸 DOM Selection API（`selectNodeContents`）：EditorState 与 DOM selection 不同步 ⇒ 崩。
+
+### 2.3 hashtag = 必须点选（生成 mention 话题结构）
+⚠️ **TikTok 上纯文本 `#词` 不是有效话题**（2026-12-14 连 9222 实测：`Input.insertText` 填入的纯文本 `#词` 在编辑器里是普通文本 span，不生成 `<span class="mention">` 话题链接）。必须逐个「输 # → 等候选 → 点选」。
+
+**正确序列**（每个 hashtag）：
+0. **光标归位**（2026-12-14 真跑补丁）：真实鼠标聚焦 → `execCommand('selectAll')` → `ArrowRight` 折叠选区到末尾（**不改内容**）。⚠️ 点选 mention 后光标可能落在 mention **内部**，此时输 `#` **联想不弹**（实测：候选 0 个）。
+1. 输入 `#`：CDP `Input.dispatchKeyEvent {type:"char", text:"#"}`（**真实键盘路径**，触发 hashtag 联想弹候选）。⚠️ 不能用 `execCommand('insertText')`（遇 # 崩）、不能用 `Input.insertText`（只插纯文本、不触发联想）。
+2. 输入中文词：`document.execCommand('insertText', false, "词")`（更新 Draft.js editorState 触发候选过滤）。⚠️ 中文**不能**用 dispatchKeyEvent 逐字输（char 事件对中文无效，候选会变 0）。
+3. 等约 2s 候选异步加载 → 真实鼠标点精确匹配的 `div.hashtag-suggestion-item`（name 去掉 `#` 前缀后与目标词全等）。
+4. 点选后 `#词` 变 `<span class="mention" data-testid="mentionText">`，且 TikTok **自动在话题后补一个空格**。
+
+**空格规则（实测关键坑）**：第一个 hashtag 前手动输一个空格（caption 正文末尾无空格）；**后续 hashtag 直接输 `#`，不要再手动补空格** —— 点选后 TikTok 已自动补空格，再补一个成双空格会导致下一个 hashtag 联想失效（候选不弹）。
+
+⚠️ **不要用退格去清「没点中的纯文本 #词」再重试**（2026-12-14 真跑）：退格会**误删前一个 mention**（实测 mention 数 4→3）。⇒ 找不到候选就**报错停**。
+
+**验证**：回读 `[contenteditable=true]` 里 `span.mention` 数量 = hashtag 数量；词无现成话题时第一个候选显示「添加」（点它 = 新建话题，同样生效）。
+⚠️ **判据只看 `mention` 数，不看截图颜色** —— TikTok **草稿态的 mention 就是黑色普通文本**，蓝色是发布后作品页的样式。
 
 ### 2.4 定时发布
 - 点 `label`（innerText 精确「预约发布」）radio → 展开日期/时间选择器。
@@ -35,17 +70,28 @@ CDP `DOM.setFileInputFiles` 直接把文件路径注入隐藏 `<input type="file
 - 弹层内两个 `[role=listbox]`：小时 + 分钟（步长 5），点对应 `[role=option]` 选值，设完 Escape 关。
 - 时区默认 `(GMT+8) 本地时间`，无需改。
 
-### 2.5 点发布（HITL，必须人工确认）
+⚠️ **时间选择器是「滚轮」不是普通下拉**（2026-12-14 真跑发现，**本条未跑通**）：结构是 `.TimePicker__panel--columns-two` + 两个 `.TimePicker__column[role=listbox]`（小时 24 项 / 分钟 12 项步长 5）+ `.TimePicker__selectionBand`（选中带）。
+⇒ **不能直接按 `[role=option]` 的 `getBoundingClientRect()` 点击**：不在选中带附近的项坐标会落在**视口外/被遮挡区**（实测 '12' 的 y=44.5 ⇒ 点空 ⇒ 弹层关闭、值没变）。
+待定机制：滚轮滚动（`Input.dispatchMouseEvent{type:"mouseWheel"}`）把目标值滚进选中带，或只改分钟避开日期 picker。**跨天预约还需改日期 picker**（机制未探）。
+（真跑记录见 [RES-042](../research/042-publish-automation-realrun.md) §4。）
+
+### 2.5 点发布（mode 区分：recheck / auto）
 - 定时模式下提交按钮文字是「**预约发布**」（`button.Button__root`，innerText 精确「预约发布」），与同名 `label`（radio）区分。
-- 点发布是写操作，**放行权在人**（spec §4.1），脚本默认停在点发布前，带 `--confirm` 才点。
+- 点发布是写操作，**放行权在人**。mode 区分（ADR-042）：`recheck`（默认）停在点发布前回显表单；`auto` 带 `--confirm` 才由脚本点发布，且须三道兜底（回读验证 / title 非空硬校验 / 发布前截图留档）。
+
+⚠️ **recheck 成功后必须关 tab**（2026-12-14 真跑）：recheck 的产物已齐（截图留档 + 回显 + 账本 `pending`），tab 留着只会**越堆越多**（现场堆到 10 个）。**auto 分支不能关** —— 点发布 + 读 `video_id` 要在同一个 tab 上。失败分支同样要 `close_tab()`。
+
+⚠️ **上传页不刷新**（§3.1）：需要重置状态就**关页重开**。
 
 ## 3. 三个坑
 
 ### 3.1 Draft.js state/DOM 不同步
-运行时反复操作后编辑器会「state 与 DOM 不同步」——JS 设 selection 后 Draft.js 不认，insertText 变成光标插入而非替换选区，Backspace 删到软换行段边界卡死。**唯一可靠解法 = 刷新页面**（React 重新挂载，草稿自动保存，刷新后 state/DOM 恢复同步）。
+根因 = 用裸 DOM Selection API 操作 Draft.js，或 `execCommand('insertText')` 含 `#` 时崩 ⇒ state 与 DOM 脱节 / 崩 React「出错了请重试」。
+**解法 = 按通道分工**（§2.2 / §2.3）：全选走 `execCommand('selectAll')`、正文写入走 CDP `Input.insertText`、hashtag 的 `#` 走 `dispatchKeyEvent`、中文词走 `execCommand('insertText')`。
+⚠️ **不要「刷新页面」恢复**——12-14 用户指示上传页**不刷新**（刷新弹「过往编辑的视频未保存」模态框挡住一切交互）；需要重置状态就**关页重开**。
 
 ### 3.2 光标定位
-全选 insertText 后光标自然停在末尾，**后续 hashtag 逐个 insertText 不要重新定位光标**（重新 collapse / 鼠标点击经 Draft.js 映射会错位，内容插到标题行）。顺序 = 全选覆盖 caption → 连续 insertText `" #词"` → 等候选 → 点选。
+`execCommand('selectAll')` + `Input.insertText` 覆盖正文后光标自然停在末尾。hashtag 逐个点选时**不要重新点击编辑器定位光标**（重新点击会把光标带到点击处、插到正文中间）；点选后光标停在话题末尾的空格后，直接继续输下一个 `#`（§2.3 空格规则）。
 
 ### 3.3 位置字段
 `input[placeholder="搜索位置"]`，输入地点名后候选 `div.Select__item`，真实鼠标点击选值。
