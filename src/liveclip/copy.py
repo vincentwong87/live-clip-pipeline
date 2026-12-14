@@ -233,7 +233,10 @@ class CopyItem:
     :param style_index: 款序号（本地索引）
     :param title: 标题。**非空是硬要求**（spec §3.3 环节 5）
     :param description: 描述
-    :param hashtags: 话题标签（2–5 个，不带 ``#``）
+    :param hashtags: **最终**话题标签（固定格 + 特有词，不带 ``#``）——
+        对外接口**不变**（下游 package/cover/subcopy 零改动）
+    :param specific_tag: LLM 产出的「视频特有词」（**只 1 个或空**）。
+        ⚠️ **固定格不在这里** —— 固定格本地拼（ADR-017 回填）
     :param basis: 依据列表。**非空是硬要求**
     :param risk_flags: 合规命中标注（**只标注，不改写**）
     :param style_code: 款号 —— **本地回绑**，模型不接触
@@ -243,6 +246,7 @@ class CopyItem:
     title: str = ""
     description: str = ""
     hashtags: tuple[str, ...] = ()
+    specific_tag: str = ""
     basis: tuple[BasisRef, ...] = ()
     risk_flags: tuple[str, ...] = ()
     style_code: str = ""
@@ -254,6 +258,7 @@ class CopyItem:
             "title": self.title,
             "description": self.description,
             "hashtags": list(self.hashtags),
+            "specific_tag": self.specific_tag,
             "basis": [b.to_dict() for b in self.basis],
             "risk_flags": list(self.risk_flags),
         }
@@ -572,14 +577,16 @@ COPY_PROMPT_TEMPLATE = """你是跨境女装短视频的文案写手（东南亚
 【标题长度】
 不超过 {title_max_chars} 个字符。
 
-【话题标签】
-{hashtag_min} 到 {hashtag_max} 个；每个都**不带 # 前缀**、**不含空格**。
+【视频特有词】
+输出 1 个话题特有词：这条视频的差异化卖点（面料差异 / 工艺 / 版型特点），
+**不带 # 前缀**、**不含空格**、**不超过 5 个汉字**。提不出就输出空字符串 ""。
+前几格（{hashtag_base_hint}）由本地拼（**账号级配置，不硬编码**），你**不要输出**它们。
 {extra_languages_hint}
 
 【输出】
 **严格输出 JSON 数组**，不要任何解释文字、不要 Markdown 代码块：
 [{{"style_index": {style_index}, "title": "...", "description": "...",
-  "hashtags": ["...", "..."],
+  "specific_tag": "...",
   "basis": [{{"start": 0, "end": 0, "claim": "这条主张对应的素材原话要点"}}],
   "risk_flags": []}}]
 """
@@ -608,19 +615,93 @@ def language_label(language: str) -> str:
     return _LANGUAGE_LABELS.get(language.strip().lower(), language.strip() or "英语")
 
 
+#: 「视频特有词」的最大字数（ADR-017 回填：特有词 = 差异化卖点，短）
+SPECIFIC_TAG_MAX_CHARS = 5
+
+
+def hashtag_base_hint(hashtag_base: Sequence[str]) -> str:
+    """固定格给 prompt 看的说明（**只作提示，不让模型输出**）。
+
+    ⚠️ **固定格必须本地拼**（ADR-017「LLM 只填最后一格」）—— 让模型抄
+    必漏地域词（实测产出「四经绞罗/版型/省/女装」，缺地域词与宽泛词）。
+
+    :param hashtag_base: 账号级固定格
+    :return: 提示文本
+    """
+    if not hashtag_base:
+        return "（本账号没有固定格，请输出 1 个视频特有词）"
+    return "、".join(hashtag_base)
+
+
+def check_specific_tag(
+    specific_tag: str,
+    hashtag_base: Sequence[str] = (),
+) -> tuple[bool, str]:
+    """校验 LLM 产出的「视频特有词」（ADR-017 回填）。
+
+    | 校验 | 不通过 |
+    |---|---|
+    | 要么空字符串、要么 1 个词 | 判失败 |
+    | 不含 ``#`` 前缀 | 判失败 |
+    | 不含空格 | 判失败 |
+    | 不与固定格重复 | 判失败 |
+    | 不超过 :data:`SPECIFIC_TAG_MAX_CHARS` 字 | 判失败 |
+
+    :param specific_tag: 模型产出的特有词
+    :param hashtag_base: 账号级固定格
+    :return: ``(是否通过, 失败原因)``；通过时原因为空串
+    """
+    tag = specific_tag.strip()
+    if not tag:
+        return True, ""  # 提不出就空着 —— **不编造**
+    if tag.startswith("#"):
+        return False, f"特有词不能带 # 前缀：{tag}"
+    if any(ch.isspace() for ch in tag):
+        return False, f"特有词不能含空格：{tag}"
+    if len(tag) > SPECIFIC_TAG_MAX_CHARS:
+        return False, f"特有词超过 {SPECIFIC_TAG_MAX_CHARS} 字：{tag}"
+    if tag in set(hashtag_base):
+        return False, f"特有词与固定格重复：{tag}"
+    return True, ""
+
+
+def merge_hashtags(
+    specific_tag: str,
+    hashtag_base: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """**本地拼**最终 hashtags = 固定格 + 特有词（ADR-017 回填）。
+
+    ⚠️ **对外接口不变** —— 落盘的 ``hashtags`` 仍是**最终列表**
+    （``base + [特有词]``），下游 package / cover / subcopy **零改动**。
+
+    :param specific_tag: 模型产出的特有词（空 ⇒ 只有固定格）
+    :param hashtag_base: 账号级固定格
+    :return: 最终 hashtags 元组
+    """
+    base = tuple(str(t).strip() for t in hashtag_base if str(t).strip())
+    tag = specific_tag.strip()
+    if not tag:
+        return base
+    if tag in base:
+        return base  # 重复则**只保固定格**，不重复落
+    return (*base, tag)
+
+
 def build_prompt(
     item: StyleCopyInput,
     *,
     language: str = "en",
     title_max_chars: int = 40,
-    hashtag_min: int = 2,
-    hashtag_max: int = 5,
+    hashtag_base: Sequence[str] = (),
     hashtag_extra_languages: Sequence[str] = (),
 ) -> str:
     """组装 prompt（人设 + 硬约束 + 本款素材）。
 
     ⚠️ **素材里没有款号** —— 这是 ADR-016 决策 5 的落点：外传 payload 只说
     「商品是什么」，不说「生意怎么样」（spec §4.1）。
+
+    ⚠️ **hashtag 固定格不由模型产出**（ADR-017 回填）—— prompt 只让模型
+    填「视频特有词」1 个，固定格**本地拼**。
     """
     extra_hint = ""
     if hashtag_extra_languages:
@@ -634,8 +715,7 @@ def build_prompt(
         COPY_PROMPT_TEMPLATE.format(
             language_label=language_label(language),
             title_max_chars=title_max_chars,
-            hashtag_min=hashtag_min,
-            hashtag_max=hashtag_max,
+            hashtag_base_hint=hashtag_base_hint(hashtag_base),
             extra_languages_hint=extra_hint,
             style_index=item.style_index,
         ),
@@ -997,22 +1077,23 @@ def generate(
     language: str = "en",
     retry: int = 1,
     title_max_chars: int = 40,
-    hashtag_min: int = 2,
-    hashtag_max: int = 5,
+    hashtag_base: Sequence[str] = (),
     hashtag_extra_languages: Sequence[str] = (),
 ) -> CopyItem:
     """生成一条文案。
 
     **只读操作允许重试 1 次**（spec §3.4）—— 写操作零自动重试，文案生成是读操作。
 
-    :raises CopyError: 调用失败或输出始终无法解析
+    ⚠️ **hashtag 固定格本地拼**（ADR-017 回填）—— 模型只产出「视频特有词」
+    1 个，固定格在这里拼上 ⇒ **对外的 ``hashtags`` 仍是最终列表**。
+
+    :raises CopyError: 调用失败 / 输出始终无法解析 / 特有词不合规
     """
     prompt = build_prompt(
         item,
         language=language,
         title_max_chars=title_max_chars,
-        hashtag_min=hashtag_min,
-        hashtag_max=hashtag_max,
+        hashtag_base=hashtag_base,
         hashtag_extra_languages=hashtag_extra_languages,
     )
 
@@ -1024,9 +1105,18 @@ def generate(
             last_error = f"调用失败：{exc}"
             continue
         try:
-            return _parse_copy_response(raw, item.style_index)
+            parsed = _parse_copy_response(raw, item.style_index)
         except CopyError as exc:
             last_error = str(exc)
+            continue
+        ok, why = check_specific_tag(parsed.specific_tag, hashtag_base)
+        if not ok:
+            last_error = f"特有词不合规：{why}"
+            continue
+        return replace(
+            parsed,
+            hashtags=merge_hashtags(parsed.specific_tag, hashtag_base),
+        )
 
     raise CopyError(f"文案生成失败（已重试 {retry} 次）：{last_error}")
 
@@ -1064,16 +1154,27 @@ def _parse_copy_response(raw: str, style_index: int) -> CopyItem:
             )
         )
 
-    raw_hashtags = entry.get("hashtags", []) or []
-    if isinstance(raw_hashtags, str):
-        raw_hashtags = [raw_hashtags]
-    hashtags = tuple(str(tag) for tag in raw_hashtags if str(tag).strip())
+    # ⚠️ **只读「视频特有词」**（ADR-017 回填）—— 固定格本地拼，不读模型的
+    # hashtags 数组（LLM 只填最后一格）。
+    specific_tag = str(entry.get("specific_tag", "") or "").strip()
+    if not specific_tag:
+        # ⚠️ **兼容兜底**：模型仍按旧 schema 返回 ``hashtags`` 数组时，
+        # 取**第一个**当特有词。
+        legacy = entry.get("hashtags", []) or []
+        if isinstance(legacy, str):
+            legacy = [legacy]
+        for candidate in legacy:
+            token = str(candidate).strip().lstrip("#")
+            if token:
+                specific_tag = token
+                break
 
     return CopyItem(
         style_index=int(entry.get("style_index", style_index)),
         title=str(entry.get("title", "") or "").strip(),
         description=str(entry.get("description", "") or "").strip(),
-        hashtags=hashtags,
+        hashtags=(),  # ⬇ 由调用方 merge_hashtags() 本地拼
+        specific_tag=specific_tag,
         basis=tuple(basis),
         # ⚠️ **risk_flags 只用本地词表的结果** —— 模型的自我标注不可靠
         # （它可能把合法的「寓意」标成风险）。本地词表是确定性判据。
@@ -1108,21 +1209,23 @@ def validate(
     style_range: tuple[float, float],
     *,
     title_max_chars: int = 40,
-    hashtag_min: int = 2,
-    hashtag_max: int = 5,
+    hashtag_base: Sequence[str] = (),
     tolerance: float = 0.5,
 ) -> tuple[bool, str]:
     """机械校验一条文案。
 
-    判据（ADR-016 决策 4 的表）：
+    判据（ADR-016 决策 4 的表 + ADR-017 回填）：
 
     | 校验 | 不通过 |
     |---|---|
     | ``basis`` 非空，且每条 ``start/end`` 落在该款区间内 | 判失败 |
     | ``title`` 非空、长度 ≤ 上限 | 判失败 |
-    | ``hashtags`` 2–5 个、无 ``#`` 前缀、无空格 | 判失败 |
+    | ``specific_tag`` 不带 ``#``/空格、不与固定格重复、≤5 字 | 判失败 |
+    | ``hashtags`` = 固定格 +（特有词）—— **数量必须对得上** | 判失败 |
+    | ``hashtags`` 各项无 ``#`` 前缀、无空格 | 判失败 |
 
     :param style_range: 该款的时间区间 ``(起, 止)``（全场绝对秒）
+    :param hashtag_base: 账号级固定格（数量对账用）
     :return: ``(是否通过, 失败原因)``；通过时原因为空串
     """
     low, high = style_range
@@ -1146,8 +1249,15 @@ def validate(
     if len(item.title) > title_max_chars:
         return False, f"title 超过 {title_max_chars} 字符（实际 {len(item.title)}）"
 
-    if not (hashtag_min <= len(item.hashtags) <= hashtag_max):
-        return False, (f"hashtags 数量 {len(item.hashtags)} 不在 {hashtag_min}-{hashtag_max} 之间")
+    ok, why = check_specific_tag(item.specific_tag, hashtag_base)
+    if not ok:
+        return False, why
+    expected = len(hashtag_base) + (1 if item.specific_tag.strip() else 0)
+    if len(item.hashtags) != expected:
+        return False, (
+            f"hashtags 数量 {len(item.hashtags)} ≠ 固定格 {len(hashtag_base)}"
+            f" + 特有词 {1 if item.specific_tag.strip() else 0}（ADR-017 回填）"
+        )
     for tag in item.hashtags:
         if tag.startswith("#"):
             return False, f"hashtag 不能带 # 前缀：{tag}"
@@ -1171,6 +1281,7 @@ def run_copy(
     smartedit_lang: str = "",
     client: CopyClient | None = None,
     dry_run: bool = False,
+    hashtag_base: Sequence[str] = (),
 ) -> StepOutcome:
     """跑一遍文案生成（环节 2.6）。
 
@@ -1181,6 +1292,8 @@ def run_copy(
     :param smartedit_lang: ``smartedit`` 的 ``lang`` 参数（判定链第 1 级）
     :param client: LLM 客户端。None ⇒ 用 MiniMax 既有客户端
     :param dry_run: True 时**不调 LLM、不落盘**，只打印将要生成什么
+    :param hashtag_base: **账号级 hashtag 固定格**（ADR-017 回填）——
+        本地拼进最终 ``hashtags``，**不经 LLM**
     """
     session = session_id or ws.session_id
     seg_dir = ws.segments
@@ -1251,8 +1364,7 @@ def run_copy(
                 language=language,
                 retry=cfg.max_retry,
                 title_max_chars=cfg.title_max_chars,
-                hashtag_min=cfg.hashtag_min,
-                hashtag_max=cfg.hashtag_max,
+                hashtag_base=hashtag_base,
                 hashtag_extra_languages=cfg.hashtag_extra_languages,
             )
         except CopyError as exc:
@@ -1264,8 +1376,7 @@ def run_copy(
             generated,
             (draft.style_start, draft.style_end),
             title_max_chars=cfg.title_max_chars,
-            hashtag_min=cfg.hashtag_min,
-            hashtag_max=cfg.hashtag_max,
+            hashtag_base=hashtag_base,
         )
         if not ok:
             failed += 1
@@ -1514,14 +1625,16 @@ STYLE_PROMPT_TEMPLATE = """你是跨境女装短视频的文案写手（东南�
 【标题长度】
 不超过 {title_max_chars} 个字符。
 
-【话题标签】
-{hashtag_min} 到 {hashtag_max} 个；每个都**不带 # 前缀**、**不含空格**。
+【视频特有词】
+输出 1 个话题特有词：这条视频的差异化卖点（面料差异 / 工艺 / 版型特点），
+**不带 # 前缀**、**不含空格**、**不超过 5 个汉字**。提不出就输出空字符串 ""。
+前几格（{hashtag_base_hint}）由本地拼（**账号级配置，不硬编码**），你**不要输出**它们。
 {extra_languages_hint}
 
 【输出】
 **严格输出 JSON 数组**，不要任何解释文字、不要 Markdown 代码块：
 [{{"style_index": 0, "title": "...", "description": "...",
-  "hashtags": ["...", "..."],
+  "specific_tag": "...",
   "basis": [{{"start": 0, "end": 0, "claim": "这条主张对应的素材原话要点"}}]}}]
 
 （``style_index`` **固定填 0** —— 真实组序号由系统回填，不要自己编号。）
@@ -1826,7 +1939,10 @@ class StyleCopy:
     :param end: 款区间结束秒
     :param title: 标题。**非空是硬要求**
     :param description: 描述
-    :param hashtags: 话题标签（2–5 个，不带 ``#``）
+    :param hashtags: **最终**话题标签（固定格 + 特有词，不带 ``#``）——
+        对外接口**不变**（下游 package/cover/subcopy 零改动）
+    :param specific_tag: LLM 产出的「视频特有词」（**只 1 个或空**）。
+        ⚠️ **固定格不在这里** —— 固定格本地拼（ADR-017 回填）
     :param basis: 依据列表。**非空是硬要求**
     :param risk_flags: 合规命中标注（**只标注，不改写**）
     :param term_fixes: 术语纠错留痕
@@ -1840,6 +1956,7 @@ class StyleCopy:
     title: str = ""
     description: str = ""
     hashtags: tuple[str, ...] = ()
+    specific_tag: str = ""
     basis: tuple[BasisRef, ...] = ()
     risk_flags: tuple[str, ...] = ()
     term_fixes: tuple[TermFix, ...] = ()
@@ -1854,6 +1971,7 @@ class StyleCopy:
             "title": self.title,
             "description": self.description,
             "hashtags": list(self.hashtags),
+            "specific_tag": self.specific_tag,
             "basis": [b.to_dict() for b in self.basis],
             "risk_flags": list(self.risk_flags),
             "term_fixes": [f.to_dict() for f in self.term_fixes],
@@ -2765,8 +2883,7 @@ def build_style_prompt(
     language: str = "en",
     canonical_terms: Sequence[str] = (),
     title_max_chars: int = 40,
-    hashtag_min: int = 2,
-    hashtag_max: int = 5,
+    hashtag_base: Sequence[str] = (),
     hashtag_extra_languages: Sequence[str] = (),
 ) -> str:
     """组装**相邻组级** prompt（人设 + 硬约束 + 本组 **Top3 卖点** + 术语正词表）。
@@ -2803,8 +2920,7 @@ def build_style_prompt(
         STYLE_PROMPT_TEMPLATE.format(
             language_label=language_label(language),
             title_max_chars=title_max_chars,
-            hashtag_min=hashtag_min,
-            hashtag_max=hashtag_max,
+            hashtag_base_hint=hashtag_base_hint(hashtag_base),
             extra_languages_hint=extra_hint,
         ),
         "【这一组】",
@@ -2863,17 +2979,29 @@ def parse_style_response(raw: str, style_index: int) -> StyleCopy:
         if isinstance(row, dict)
     )
 
-    raw_hashtags = entry.get("hashtags", []) or []
-    if isinstance(raw_hashtags, str):
-        raw_hashtags = [raw_hashtags]
-    hashtags = tuple(str(tag).strip() for tag in raw_hashtags if str(tag).strip())
+    # ⚠️ **只读「视频特有词」**（ADR-017 回填）—— 固定格本地拼，不读模型的
+    # hashtags 数组（LLM 只填最后一格）。
+    specific_tag = str(entry.get("specific_tag", "") or "").strip()
+    if not specific_tag:
+        # ⚠️ **兼容兜底**：模型仍按旧 schema 返回 ``hashtags`` 数组时，
+        # 取**第一个**当特有词（旧的多个卖点词列表 ⇒ 只留第一个差异化词）。
+        # ⚠️ **不静默丢** —— 走这条路会在报告里留痕（见调用方）。
+        legacy = entry.get("hashtags", []) or []
+        if isinstance(legacy, str):
+            legacy = [legacy]
+        for candidate in legacy:
+            token = str(candidate).strip().lstrip("#")
+            if token:
+                specific_tag = token
+                break
 
     return StyleCopy(
         # ⚠️ **回填真实组序号** —— 模型填的 0 只是一枚占位符
         style_index=style_index,
         title=str(entry.get("title", "") or "").strip(),
         description=str(entry.get("description", "") or "").strip(),
-        hashtags=hashtags,
+        hashtags=(),  # ⬇ 由调用方 merge_hashtags() 本地拼
+        specific_tag=specific_tag,
         basis=basis,
         # ⚠️ **risk_flags 只用本地词表的结果** —— 模型的自我标注不可靠
         risk_flags=(),
@@ -2885,20 +3013,22 @@ def check_style_copy(
     material: StyleMaterial,
     *,
     title_max_chars: int = 40,
-    hashtag_min: int = 2,
-    hashtag_max: int = 5,
+    hashtag_base: Sequence[str] = (),
     tolerance: float = 0.5,
 ) -> tuple[bool, str]:
-    """校验一条**相邻组级**文案（ADR-016 决策 4）。
+    """校验一条**相邻组级**文案（ADR-016 决策 4 + ADR-017 回填）。
 
     | 校验 | 不通过 |
     |---|---|
     | ``basis`` 非空，每条 ``start/end`` 落在**组区间**内 | 判失败 |
     | 每条 basis 的时间**能在素材句里找到对应**（不许编区间） | 判失败 |
     | ``title`` 非空、长度 ≤ 上限 | 判失败 |
-    | ``hashtags`` 2–5 个、无 ``#`` 前缀、无空格 | 判失败 |
+    | ``specific_tag`` 不带 ``#``/空格、不与固定格重复、≤5 字 | 判失败 |
+    | ``hashtags`` = 固定格 +（特有词）—— **数量必须对得上** | 判失败 |
+    | ``hashtags`` 各项无 ``#`` 前缀、无空格 | 判失败 |
 
     :param material: 该组的素材（**依据只能从这里来**）
+    :param hashtag_base: 账号级固定格（数量对账用）
     :return: ``(是否通过, 失败原因)``；通过时原因为空串
     """
     if not item.basis:
@@ -2925,8 +3055,15 @@ def check_style_copy(
     if len(item.title) > title_max_chars:
         return False, f"title 超过 {title_max_chars} 字符（实际 {len(item.title)}）"
 
-    if not (hashtag_min <= len(item.hashtags) <= hashtag_max):
-        return False, f"hashtags 数量 {len(item.hashtags)} 不在 {hashtag_min}-{hashtag_max} 之间"
+    ok, why = check_specific_tag(item.specific_tag, hashtag_base)
+    if not ok:
+        return False, why
+    expected = len(hashtag_base) + (1 if item.specific_tag.strip() else 0)
+    if len(item.hashtags) != expected:
+        return False, (
+            f"hashtags 数量 {len(item.hashtags)} ≠ 固定格 {len(hashtag_base)}"
+            f" + 特有词 {1 if item.specific_tag.strip() else 0}（ADR-017 回填）"
+        )
     for tag in item.hashtags:
         if tag.startswith("#"):
             return False, f"hashtag 不能带 # 前缀：{tag}"

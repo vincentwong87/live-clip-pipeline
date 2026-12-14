@@ -280,9 +280,12 @@ def _handle_one(
     if not clip.exists():
         raise CoverError(f"切片不存在 {clip}")
 
+    # ⚠️ **钩子输入是 basis（主播原话卖点），不是 hashtags** ——
+    # hashtags 已回填成账号级固定格（ADR-040 决策 4 输入来源演进）。
+    basis_rows = copy_item.get("basis", []) or []
     lines = cover_lines(
         str(copy_item.get("title", "")),
-        [str(t) for t in copy_item.get("hashtags", [])],
+        [b for b in basis_rows if isinstance(b, dict)],
     )
 
     # ── 参考图：商品图优先，切片帧兜底 ──────────────────────────────────

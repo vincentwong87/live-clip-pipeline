@@ -31,7 +31,12 @@ import argparse
 import sys
 from pathlib import Path
 
-from liveclip.core.config import ConfigError, MatchConfig, SubCopyConfig, load_step_config
+from liveclip.core.config import (
+    ConfigError,
+    MatchConfig,
+    SubCopyConfig,
+    load_step_config,
+)
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE, HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
@@ -190,6 +195,7 @@ def _dispatch(
                 report,
                 dry_run=True,
                 only_styles=only_styles,
+                hashtag_base=cfg.hashtag_base,
             )
     if args.step == "subcopy":
         from liveclip.steps import subcopy
@@ -200,6 +206,9 @@ def _dispatch(
             cfg,
             report,
             only_styles=only_styles,
+            # ⚠️ **账号级 hashtag 固定格**（ADR-017 回填）—— 顶层
+            # ``[hashtag].base`` 已由 load_step_config 灌进 cfg。
+            hashtag_base=cfg.hashtag_base,
         )
     if args.step == "match":
         from liveclip.steps import match as match_step

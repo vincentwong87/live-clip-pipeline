@@ -533,6 +533,16 @@ freshness_15_to_30_days = 0.95
 freshness_7_to_15_days = 0.90
 freshness_under_7_days = 0.80
 
+[hashtag]
+# 账号级 hashtag 固定格（ADR-017「固定 5 格」回填，2026-12-14）。
+# ⚠️ **换账号改这里，代码/prompt 零改动** —— 固定格是**账号级策略**，
+#    不是某个步骤的参数（所以放在顶层，不在 [steps.*] 下）。
+# ⚠️ **固定格本地拼，绝不经过 LLM** —— 让模型抄必漏地域词
+#    （实测产出「四经绞罗/版型/省/女装」这种卖点词列表，缺地域词与宽泛词）。
+# ⇒ **LLM 只产出第 5 格「特有词」1 个**（提不出就空，不编造）。
+# V1 单账号（tiktok 东南亚香云纱店）；多账号时再扩 [accounts.<name>] 结构。
+base = ["香云纱", "丝绸", "新加坡", "马来西亚"]
+
 [steps.copy]
 # 环节 2.6 文案生成（ADR-016）。**0 豆级** —— 只调 MiniMax 文本
 # 判定链四级：smartedit lang → analysis._source 转写标记 → **转写文本本身**
@@ -541,8 +551,6 @@ freshness_under_7_days = 0.80
 language = "auto"
 # 标题字符上限。⚠️ **待 T20 实测平台上限后校准**
 title_max_chars = 40
-hashtag_min = 2
-hashtag_max = 5
 # 额外语言的话题标签。**默认空** —— 如需英文 tag 提高搜索覆盖，届时填
 hashtag_extra_languages = []
 # 复用既有 MiniMax 客户端，**不新增依赖**（ADR-016 决策 3）
@@ -577,8 +585,6 @@ smartedit_lang = ""
 
 # 标题字符上限。⚠️ **待 T20 实测平台上限后校准**
 title_max_chars = 40
-hashtag_min = 2
-hashtag_max = 5
 # 额外语言的话题标签。**默认空** —— 如需英文 tag 提高搜索覆盖，届时填
 hashtag_extra_languages = []
 # 复用既有 MiniMax 客户端，**不新增依赖**（ADR-016 决策 3）

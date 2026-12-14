@@ -78,11 +78,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg = CopyConfig(
             language=args.language,
             title_max_chars=cfg.title_max_chars,
-            hashtag_min=cfg.hashtag_min,
-            hashtag_max=cfg.hashtag_max,
+            hashtag_base=cfg.hashtag_base,
             hashtag_extra_languages=cfg.hashtag_extra_languages,
             model=cfg.model,
             max_retry=cfg.max_retry,
+            reasoning_effort=cfg.reasoning_effort,
         )
 
     report_path = args.report or (ws.reports / f"copy-{args.session}.json")
@@ -96,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
             session_id=args.session,
             smartedit_lang=args.smartedit_lang,
             dry_run=args.dry_run,
+            # ⚠️ **账号级 hashtag 固定格**（ADR-017 回填）—— 顶层
+            # ``[hashtag].base`` 已由 load_step_config 灌进 cfg。
+            hashtag_base=cfg.hashtag_base,
         )
     except CopyError as exc:
         print(f"硬失败：{exc}", file=sys.stderr)

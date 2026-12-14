@@ -32,6 +32,7 @@ __all__ = [
     "EntrypointConfig",
     "GalleryConfig",
     "GapCompositeConfig",
+    "HashtagConfig",
     "LedgerConfig",
     "MatchConfig",
     "PackageConfig",
@@ -44,6 +45,7 @@ __all__ = [
     "TrimConfig",
     "UploadConfig",
     "load_config",
+    "load_hashtag_config",
     "load_step_config",
 ]
 
@@ -537,6 +539,23 @@ class PackageConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class HashtagConfig:
+    """**账号级 hashtag 固定格**（ADR-017「固定 5 格」回填，2026-12-14）。
+
+    ⚠️ **账号级策略，不硬编码** —— 换账号改 ``config.toml`` 的
+    ``[hashtag].base``，**代码 / prompt 零改动**。
+    ⚠️ **固定格本地拼，绝不经过 LLM** —— 让模型抄必漏地域词
+    （实测产出「四经绞罗/版型/省/女装」这种卖点词列表，缺地域词与宽泛词）。
+    ⇒ **LLM 只产出第 5 格「特有词」1 个**。
+
+    :param base: 固定格（如 ``["香云纱", "丝绸", "新加坡", "马来西亚"]``）。
+        **空列表 = 不拼固定格**（行为同旧版）
+    """
+
+    base: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class CopyConfig:
     """环节 2.6：文案生成（ADR-016）。
 
@@ -544,8 +563,9 @@ class CopyConfig:
         analysis._source → 转写文本 → 本项）；**显式值**则直接用。
         ⚠️ **没有兜底语言** —— 四级全落空即停该款（ADR-016 决策 3b）
     :param title_max_chars: 标题字符上限。**待 T20 实测平台上限后校准**
-    :param hashtag_min: 话题标签数量下限
-    :param hashtag_max: 话题标签数量上限
+    :param hashtag_base: **账号级 hashtag 固定格**（ADR-017 回填）。
+        固定格**本地拼**、LLM 只填「特有词」1 个 ⇒ 最终 hashtags =
+        ``base + [特有词]``（特有词为空则只有 base）。**默认空** = 旧行为
     :param hashtag_extra_languages: 额外语言的话题标签。**默认空** ——
         如需英文 tag 提高搜索覆盖，届时填，不默认开
     :param model: 模型 ID。复用既有 MiniMax 客户端，**不新增依赖**
@@ -558,8 +578,7 @@ class CopyConfig:
 
     language: str = "auto"
     title_max_chars: int = 40
-    hashtag_min: int = 2
-    hashtag_max: int = 5
+    hashtag_base: tuple[str, ...] = ()
     hashtag_extra_languages: tuple[str, ...] = ()
     model: str = "MiniMax-M4"
     max_retry: int = 1
@@ -577,8 +596,9 @@ class SubCopyConfig:
     :param smartedit_lang: ``smartedit`` 的 ``lang`` 参数（判定链第 1 级）。
         2.0 没有开拍 chat，默认空
     :param title_max_chars: 标题字符上限（同 1.0）
-    :param hashtag_min: 话题标签数量下限
-    :param hashtag_max: 话题标签数量上限
+    :param hashtag_base: **账号级 hashtag 固定格**（ADR-017 回填）。
+        固定格**本地拼**、LLM 只填「特有词」1 个 ⇒ 最终 hashtags =
+        ``base + [特有词]``（特有词为空则只有 base）。**默认空** = 旧行为
     :param hashtag_extra_languages: 额外语言的话题标签。**默认空**
     :param model: 模型 ID。复用既有 MiniMax 客户端，**不新增依赖**。
         可换轻模型（降耗杠杆之一）
@@ -620,8 +640,7 @@ class SubCopyConfig:
     language: str = "auto"
     smartedit_lang: str = ""
     title_max_chars: int = 40
-    hashtag_min: int = 2
-    hashtag_max: int = 5
+    hashtag_base: tuple[str, ...] = ()
     hashtag_extra_languages: tuple[str, ...] = ()
     model: str = "MiniMax-M4"
     max_tokens: int = 8000
@@ -892,6 +911,25 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ConfigError(f"配置文件 TOML 语法错误 ({path}): {exc}") from exc
 
 
+def load_hashtag_config(path: Path) -> HashtagConfig:
+    """读 ``config.toml`` 的**顶层** ``[hashtag]`` 段。
+
+    ⚠️ **账号级策略，不在 ``[steps.*]`` 下** —— hashtag 固定格不是某个步骤的
+    参数，而是**整个账号的策略**（换账号改这里，代码/prompt 零改动）。
+
+    :param path: ``config.toml`` 路径
+    :return: :class:`HashtagConfig`（段不存在 ⇒ 空固定格 = 旧行为）
+    :raises ConfigError: 段存在但字段非法
+    """
+    payload = load_config(path)
+    raw = payload.get("hashtag", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            f"config.toml 的 [hashtag] 必须是表，实际是 {type(raw).__name__}"
+        )
+    return _build(HashtagConfig, raw, "hashtag")
+
+
 def load_step_config(
     path: Path,
     step_name: str,
@@ -912,4 +950,12 @@ def load_step_config(
         raise ConfigError(
             f"config.toml 的 [steps.{step_name}] 必须是表，实际是 {type(raw).__name__}"
         )
+    # ⚠️ **hashtag 固定格从顶层 [hashtag].base 喂进来**（ADR-017 回填）——
+    # 固定格是**账号级策略**，不在某个步骤段里（换账号只改一处）。
+    # ⚠️ **步骤段显式写了 hashtag_base 就以步骤段为准**（便于单步临时覆盖）。
+    has_base_field = any(f.name == "hashtag_base" for f in fields(config_cls))  # type: ignore[arg-type]
+    if has_base_field and "hashtag_base" not in raw:
+        top = payload.get("hashtag", {})
+        if isinstance(top, dict) and "base" in top:
+            raw = {**raw, "hashtag_base": top["base"]}
     return _build(config_cls, raw, f"steps.{step_name}")

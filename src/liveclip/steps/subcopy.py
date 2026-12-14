@@ -53,6 +53,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -69,9 +70,11 @@ from liveclip.copy import (
     apply_term_fixes,
     build_style_inputs,
     build_style_prompt,
+    check_specific_tag,
     check_style_copy,
     detect_material_language,
     group_dense_units_into_adjacent_groups,
+    merge_hashtags,
     parse_dense_units,
     parse_style_response,
     parse_transcript_sentences,
@@ -114,6 +117,7 @@ def run(
     client: UsageClient | None = None,
     dry_run: bool = False,
     only_styles: list[int] | None = None,
+    hashtag_base: Sequence[str] = (),
 ) -> StepOutcome:
     """跑一遍**相邻组级**文案生成（阶段 2 · 文字侧）。
 
@@ -128,6 +132,8 @@ def run(
         生效位置：**孤组过滤之后、LLM 循环之前** ⇒ 省的是 LLM 调用次数。
         ⚠️ 走的是「**只减工作量、不改产出逻辑**」的路子 —— 聚类/孤组判定
         仍跑全场，**保证选中的组拿到的是全场口径下同一个组**（不因缩量而变）。
+    :param hashtag_base: **账号级 hashtag 固定格**（ADR-017 回填）——
+        本地拼进最终 ``hashtags``，**不经 LLM**
     """
     seg_dir = ws.segments
     analysis_path = seg_dir / "analysis_llm.json"
@@ -355,6 +361,7 @@ def run(
                     title=str(row.get("title", "") or ""),
                     description=str(row.get("description", "") or ""),
                     hashtags=tuple(str(t) for t in row.get("hashtags", []) or []),
+                    specific_tag=str(row.get("specific_tag", "") or ""),
                     basis=tuple(
                         BasisRef(
                             start=float(b.get("start", 0.0) or 0.0),
@@ -416,8 +423,7 @@ def run(
             language=language,
             canonical_terms=canonical_terms,
             title_max_chars=cfg.title_max_chars,
-            hashtag_min=cfg.hashtag_min,
-            hashtag_max=cfg.hashtag_max,
+            hashtag_base=hashtag_base,
             hashtag_extra_languages=cfg.hashtag_extra_languages,
         )
 
@@ -467,11 +473,22 @@ def run(
                     reasoning_effort=cfg.reasoning_effort or "max(默认)",
                 )
             try:
-                generated = parse_style_response(raw, material.style_index)
-                last_error = ""
-                break
+                parsed = parse_style_response(raw, material.style_index)
             except CopyError as exc:
                 last_error = str(exc)
+                continue
+            # ⚠️ **特有词不合规就重试**（ADR-017 回填）—— 带 # / 空格 /
+            # 与固定格重复 / 超长 ⇒ 判失败，不落盘。
+            ok_tag, why = check_specific_tag(parsed.specific_tag, hashtag_base)
+            if not ok_tag:
+                last_error = f"特有词不合规：{why}"
+                continue
+            generated = replace(
+                parsed,
+                hashtags=merge_hashtags(parsed.specific_tag, hashtag_base),
+            )
+            last_error = ""
+            break
 
         if generated is None:
             failed += 1
@@ -490,13 +507,17 @@ def run(
             },
             glossary,
         )
-        # ⚠️ **hashtags 逐个纠错** —— 不整串拼起来纠再拆回去，
-        # 否则一个标签里的错词可能被换到隔壁标签上。
-        fixed_tags: list[str] = []
-        for tag in generated.hashtags:
-            fixed_tag, tag_hits = apply_term_fixes({"hashtag": tag}, glossary)
-            fixed_tags.append(fixed_tag["hashtag"])
+        # ⚠️ **固定格不纠错** —— 固定格是**账号级策略**（香云纱/丝绸/新加坡/
+        # 马来西亚），术语纠错表里没有它们，纠了反而改掉账号策略。
+        # ⇒ 只纠错**特有词**（LLM 产出的那一个）。
+        fixed_specific = ""
+        if generated.specific_tag:
+            fixed_map, tag_hits = apply_term_fixes(
+                {"hashtag": generated.specific_tag}, glossary
+            )
+            fixed_specific = fixed_map["hashtag"]
             fixes = fixes + tag_hits
+        fixed_tags = list(merge_hashtags(fixed_specific, hashtag_base))
 
         item = StyleCopy(
             style_index=material.style_index,
@@ -506,6 +527,7 @@ def run(
             title=corrected["title"],
             description=corrected["description"],
             hashtags=tuple(fixed_tags),
+            specific_tag=fixed_specific,
             basis=generated.basis,
             term_fixes=tuple(fixes),
         )
@@ -514,8 +536,7 @@ def run(
             item,
             material,
             title_max_chars=cfg.title_max_chars,
-            hashtag_min=cfg.hashtag_min,
-            hashtag_max=cfg.hashtag_max,
+            hashtag_base=hashtag_base,
         )
         if not ok:
             failed += 1
@@ -569,6 +590,7 @@ def run(
                 title=item.title,
                 description=item.description,
                 hashtags=item.hashtags,
+                specific_tag=item.specific_tag,
                 basis=item.basis,
                 risk_flags=flags,
                 term_fixes=item.term_fixes,

@@ -123,23 +123,37 @@ COVER_BLACKLIST_TERMS: tuple[str, ...] = (
     "百搭",
 )
 
-#: 钩子生成 prompt（ADR-040 决策 4）—— **完整模板，落地为代码常量，方便后续调**。
+#: 钩子生成 prompt（ADR-040 决策 4 **输入来源演进** hashtags→basis）——
+#: **完整模板，落地为代码常量，方便后续调**。
 #:
-#: ⚠️ **款号 sku 不进这个 prompt**（只传 title/hashtags，沿用数据外传红线）。
+#: ⚠️ **款号 sku 不进这个 prompt**（只传 title/basis，沿用数据外传红线）。
+#:
+#: ⚠️ **输入是 ``basis``（主播原话卖点要点），不是 hashtags** —— hashtags 已
+#: 回填成**账号级固定格**（香云纱/丝绸/新加坡/马来西亚 + 特有词），
+#: **不再承载卖点词** ⇒ 钩子的卖点线索改从 basis 取。
+#:
+#: ⚠️ **红线不变**（ADR-040 决策 4）：款号不进 prompt / 不与内容脱节 /
+#: **不放技术术语**（basis 里可能有「省道」这类原话，钩子不得照搬）。
 COVER_COPY_PROMPT = """你是短视频封面文案专家。给这条卖衣服的切片写封面主标题和副标题，唯一目标是让人想点进来。
 
 款式：{title}
-核心卖点：{hashtags_joined}
+主播原话里的卖点要点（**你的钩子必须从这里面提炼**，不要自己编卖点）：
+{basis_block}
 
 要求（逐条遵守）：
 1. 主标题 = 钩子（痛点/结果/数字/反差/疑问，任选其一），6~12 字，写「最有冲突感或利益点」的那一句，不是写「这是什么」。
 2. 副标题 = 补一个卖点或承诺，不超过 10 字。
-3. 不出现技术术语（省、制版、工艺词这类客户看不懂的词）。
+3. 不出现技术术语（省、制版、工艺词这类客户看不懂的词）—— **原话里的技术词也要翻译成买家听得懂的话，不要照搬**。
 4. 不标题党到与内容脱节（钩子可以夸张，但不能说内容里根本没有的东西）。
 5. 不要 AI 味（「惊艳」「一眼」「高级感」这类泛词一律不用）。
 6. 主副标题都严格控制在字数上限内。
 
 只输出 JSON，不要任何解释：{{"title": "...", "subtitle": "..."}}"""
+
+#: **basis 为空时的副标题兜底泛词**（ADR-040 决策 4 兜底）。
+#:
+#: ⚠️ basis 空 ⇒ 没有卖点线索 ⇒ 硬编卖点就是标题党 ⇒ 副标题降级用泛词。
+COVER_FALLBACK_SUBTITLE = "高定女装"
 
 
 def resolve_cover_reference(
@@ -178,26 +192,41 @@ def resolve_cover_reference(
     return main if main.exists() else None
 
 
-def _filter_blacklist(hashtags: list[str]) -> list[str]:
-    """滤掉品类/穿搭词与泛词，只留卖点词（ADR-039 决策 1）。
+def _basis_claims(basis: list[dict[str, Any]] | None) -> list[str]:
+    """从 ``basis`` 取出**主播原话**（去重、保序 + **黑名单过滤**）。
 
-    ⚠️ **整词匹配，不做子串判断** —— 「省」是工艺卖点但也是高频字，
-    子串判断会误杀（ADR-039 最可能错的地方 #2）。
+    ⚠️ **不本地硬切词** —— basis 的 ``claim`` 是主播原话整句，机械切词会
+    把「主播表示这个料子就是一个顶配的料子」这类句子切碎或整句留下
+    （实测：按长度过滤后只剩 1 个词，主卖点全丢）。
+    ⇒ **原话直接给模型，由 Flash 自己提炼**（prompt 里写明「你的钩子必须
+    从这里面提炼」）—— **提炼是模型的活，不是本地硬编**。
+
+    ⚠️ **黑名单在「喂给模型前」拦原话**（ADR-039 决策 1 的新落点）——
+    hashtags 已回填成账号级固定格（不再承载卖点词）⇒ 黑名单改拦
+    **含泛词的原话**（实测：「好的衣服要从好的面料开始」这类原话喂进去，
+    模型就会把「面料」搬进钩子）。**整句含黑名单词就丢掉整句** ——
+    句子是卖点原话，拆半句更糟。
+
+    :param basis: ``[{"start":…, "end":…, "claim":…}]``
+    :return: 可用的原话列表
     """
+    if not basis:
+        return []
     blacklist = set(COVER_BLACKLIST_TERMS)
     out: list[str] = []
-    for tag in hashtags:
-        clean = tag.strip()
-        if not clean or clean in blacklist:
+    for row in basis:
+        claim = str(row.get("claim", "") or "").strip()
+        if not claim or claim in out:
             continue
-        if clean not in out:
-            out.append(clean)
+        if any(word in claim for word in blacklist):
+            continue
+        out.append(claim)
     return out
 
 
 def generate_cover_copy(
     title: str,
-    hashtags: list[str],
+    basis: list[dict[str, Any]] | None = None,
     *,
     model_id: str = "MiniMax-M3.1-Flash",
     max_tokens: int = 4000,
@@ -208,12 +237,18 @@ def generate_cover_copy(
     **为什么是 Flash 而不是 M4**：钩子是结构化输出（JSON），不需要旗舰推理；
     且封面是高频环节，用 Flash 边际成本≈0（RES-021 已实证 Flash+low 质量够用）。
 
-    **输入**：``title``（款式名）+ ``hashtags``（**已过滤黑名单**的卖点词）。
+    **输入**：``title``（款式名）+ ``basis``（**主播原话卖点要点**）。
+    ⚠️ **不再传 hashtags**（ADR-040 决策 4 **输入来源演进**）—— hashtags 已
+    回填成账号级固定格，**不再承载卖点词** ⇒ 钩子的卖点线索改从 basis 取。
+
     **输出**：``(主标题, 副标题)``。
 
-    ⚠️ **款号 sku 不进 prompt**（禁传红线，只传 title/hashtags）。
+    ⚠️ **款号 sku 不进 prompt**（禁传红线，只传 title/basis）。
     ⚠️ **合规**：生成结果**过 :func:`liveclip.copy.scan_risk`**，命中即停不改写。
+    ⚠️ **basis 空 ⇒ 副标题降级泛词**（:data:`COVER_FALLBACK_SUBTITLE`）——
+    没有卖点线索时硬编卖点就是标题党。
 
+    :param basis: ``[{"start":…, "end":…, "claim":…}]``（``copy.json`` 的 basis）
     :raises CoverError: title 为空 / LLM 调用失败 / 返回不是合法 JSON /
         合规红线命中
     """
@@ -223,10 +258,15 @@ def generate_cover_copy(
     if not title:
         raise CoverError("title 为空 —— 钩子生成需要款式名，**不编造**")
 
-    selling_points = _filter_blacklist(hashtags)
+    claims = _basis_claims(basis)
+    basis_block = (
+        "\n".join(f"- {claim}" for claim in claims)
+        if claims
+        else "（本条没有可用卖点要点 —— 副标题请用泛词，不要编卖点）"
+    )
     prompt = COVER_COPY_PROMPT.format(
         title=title,
-        hashtags_joined="、".join(selling_points) if selling_points else "（无）",
+        basis_block=basis_block,
     )
 
     try:
@@ -244,12 +284,19 @@ def generate_cover_copy(
     subtitle = str(payload.get("subtitle", "")).strip()
     if not main_title:
         raise CoverError(f"钩子文案缺少主标题 —— 模型返回：{raw[:200]}")
+    if not subtitle:
+        # ⚠️ **basis 空 ⇒ 副标题降级泛词**（不硬编卖点）
+        if not claims:
+            subtitle = COVER_FALLBACK_SUBTITLE
+        else:
+            raise CoverError(f"钩子文案缺少副标题 —— 模型返回：{raw[:200]}")
 
     hits = scan_risk(f"{main_title} {subtitle}")
     if hits:
         raise CoverError("封面文案命中合规红线（**不静默改写**，需人决定）：" + "、".join(hits))
 
     return (main_title, subtitle)
+
 
 
 def _parse_cover_copy(raw: str) -> dict[str, str]:
@@ -1027,7 +1074,7 @@ def _b64_image_local(path: Path) -> str:
 
 def cover_lines(
     title: str,
-    hashtags: list[str],
+    basis: list[dict[str, Any]] | None = None,
     *,
     model_id: str = "MiniMax-M3.1-Flash",
     max_tokens: int = 4000,
@@ -1038,14 +1085,18 @@ def cover_lines(
     ⚠️ **description 已退出封面文案链路**（ADR-039 决策 3）—— 它是带 basis 的
     可验证叙述句，切短语天然失效（group42 实锤切出 40 字废话）。
 
+    ⚠️ **hashtags 也退出了**（ADR-040 决策 4 **输入来源演进**）—— hashtags 已
+    回填成**账号级固定格**（香云纱/丝绸/新加坡/马来西亚 + 特有词），
+    **不再承载卖点词** ⇒ 钩子的卖点线索改从 **basis**（主播原话）取。
+
     :param title: 款式名（``copy.json`` 的 title）
-    :param hashtags: 卖点词（``copy.json`` 的 hashtags）—— 内部过黑名单过滤
+    :param basis: 卖点依据（``copy.json`` 的 basis）—— 主播原话要点
     :return: ``(主标题, 副标题)``
     :raises CoverError: 生成失败 / 合规命中（详见 :func:`generate_cover_copy`）
     """
     return generate_cover_copy(
         title,
-        hashtags,
+        basis,
         model_id=model_id,
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
