@@ -4,7 +4,7 @@
 **日期**：2026-12-14
 **决策者**：用户（2026-12-14 定「发布也自动化，mode=auto 自动发 / mode=recheck 人工确认」）
 **关联**：[ADR-015](015-uploader-semi-auto.md)（决策 1、决策 3 被本 ADR 取代）、[STD-009](../standards/009-tiktok-publish-sop.md)（全机制唯一权威）、[RES-009](../research/009-file-input-cdp-injection.md)（选文件注入实测）、[ADR-018](018-pipeline-orchestration.md) 决策 5（2.0 发布要更自动化）
-**影响范围**：`upload.py`（或新增 `uploader.py`）；`config.toml` `[steps.upload]`；ADR-015 决策 1/3 的 supersede 标注
+**影响范围**：`upload.py`（或新增 `uploader.py`）；新增 `scripts/reconcile_upload.py`（对账回填，决策 6）；`config.toml` `[steps.upload]`；ADR-015 决策 1/3 的 supersede 标注
 
 ---
 
@@ -61,6 +61,28 @@ auto 模式下，P4 点发布前必须满足（沿用 ADR-015 已有判据，不
 
 定时发布的回读（预约即分配 `platform_video_id`、标题话题可验证、`SUCCEEDED` 参与拦截）与「立即发布」同判据，**不新增状态**。auto / recheck 两 mode 共用同一套回读回填。
 
+### 决策 6：recheck 是「批量预填 → 人点发布 → 对账回填」三段式，补对账回填步骤（2026-12-14 补）
+
+recheck 模式的真实运行语义（对决策 2 的澄清，非翻转）：
+
+- AI 顺序跑完所有就绪条目，每条「选文件→填表→定时→停在点发布前」后继续下一条，**跑完即退出**，不逐条等人、不轮询 tab。
+- N 个款 = N 个 tab（默认保留，`--close-tab` 可关），由**人逐个点发布**。
+
+两个断点（本决策补）：
+
+1. 人点发布后 AI 已退出，账本停在 `PENDING`，没有「回填 `platform_video_id` + `SUCCEEDED`」这一步。
+2. 幂等 `already_uploaded` 只拦 `SUCCEEDED`/`SUBMITTED_UNVERIFIED`，**不拦 `PENDING`** ⇒ 若不对账，下次重跑会重复预填（recheck 靠人再点才发，但会堆 tab + 重复劳动）；且 `platform_video_id` 缺失使 D-3「平台侧删除回填账本」失去依据（spec 定案 6 的前置条件断）。
+
+**决策**：新增独立「对账回填」命令（`scripts/reconcile_upload.py`，命名交 03），人点完发布后跑一次：
+
+1. 读后台作品列表（T22 已探明：`/tiktokstudio/content` 每条 `<a href="/@<账号>/video/<19位ID>">`，19 位 ID 从 href 提取）；
+2. 按款号/标题文案匹配账本 `PENDING` 条目；
+3. 匹配上 → 回填 `platform_video_id` + 状态 `SUCCEEDED`；匹配不上 → 保持 `PENDING` 并列出（人没点、或真没发，交人补口述）。
+
+**理由**：回填是「读后台已发布」的**对账性质**，不是「点发布」的写操作，落在「AI 搬数据、人决策」的分工内；T22 已探明作品列表回读，成本低。不采用方案 A（AI 轮询 tab 等人 → 脆弱、效率低）、方案 C（改 auto 全自动 → 放行权交出）。
+
+匹配键方向 = 款号 `style_code`（账本以款为 key，ADR-008 数据契约）；后台作品列表链接文本 = 标题+描述+hashtags 拼接，若款号不在其中则回退标题文案匹配，**唯一性细节交 03 真跑验证**。`record_upload.py` 手动回填保留作兜底。
+
 ## supersede
 
 - **ADR-015 决策 1**（不写浏览器自动化代码）→ 作废，改为 CDP 自动化落代码
@@ -73,11 +95,14 @@ auto 模式下，P4 点发布前必须满足（沿用 ADR-015 已有判据，不
 
 **auto 模式的账号风险**（ADR-015 决策 3 理由 3 仍成立）：AI 连续点发布正是自动化特征。auto 模式**只该在「人明确要批量发」时启用**，日常单条仍走 recheck。auto 不是默认，是显式选择 —— 这正是「mode 是开关」的本意。
 
+**对账回填的匹配唯一性**（决策 6）：后台作品列表的链接文本 = 标题+描述+hashtags 拼接，若标题文案在同类款中不唯一（同款不同片段标题相近），按标题匹配会误回填到别的款。发现方式：匹配结果须回显「款号 ↔ 19 位 ID」让人复核；唯一性存疑时不自动回填、列出来交人定。
+
 ## 验证方式
 
 - recheck：跑一次完整「选文件→填表→定时→停在点发布」，回显表单，人确认后回读回填 video_id。
 - auto：`--mode auto` 跑一次，AI 点发布，回读回填 video_id。
 - 两 mode 都验「回读失败 → SUBMITTED_UNVERIFIED」路径。
+- 对账回填（决策 6）：recheck 预填 N 条 → 人点发布 → 跑对账命令，验证 `PENDING` 条目正确回填 `SUCCEEDED` + `platform_video_id`；再验「匹配不上」路径（不自动回填、列出交人）。
 
 ## 不在本 ADR 范围内
 
