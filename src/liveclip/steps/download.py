@@ -68,6 +68,7 @@ def run(
                 dest,
                 user_agent=cfg.user_agent,
                 verify=verify,
+                cleanup_parts=cfg.cleanup_parts,
             )
         else:
             result = fetch_replay(

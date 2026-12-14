@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"▶  款{index:02d} dense[{start:.0f}-{end:.0f}] {dense_duration:.0f}s "
             f"(style {style_start:.0f}-{style_end:.0f} {style_duration:.0f}s) "
-            f"{style.get('fabric_term', '')[:20]}"
+            f"{(style.get('fabric_term') or '')[:20]}"
         )
         if args.dry_run:
             manifest.append(
@@ -139,9 +139,9 @@ def main(argv: list[str] | None = None) -> int:
                 "style_start": style_start,
                 "style_end": style_end,
                 "style_duration": round(style_duration, 3),
-                "fabric_term": style.get("fabric_term", ""),
-                "color_and_style": style.get("color_and_style", ""),
-                "carried_or_worn": style.get("carried_or_worn", ""),
+                "fabric_term": style.get("fabric_term") or "",
+                "color_and_style": style.get("color_and_style") or "",
+                "carried_or_worn": style.get("carried_or_worn") or "",
                 "selling_point_dense_range": style.get("selling_point_dense_range"),
                 # ⚠️ 段级款号**不继承**（ADR-013 决策 7.4）
                 "style_code": "",

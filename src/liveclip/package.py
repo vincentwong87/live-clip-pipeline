@@ -42,6 +42,7 @@ from typing import Any
 from uuid import uuid4
 
 from liveclip.core.meta import MediaMeta, write_media_meta
+from liveclip.download import remove_tree
 
 __all__ = [
     "KaipaiError",
@@ -466,7 +467,10 @@ def download_artifact(url: str, out_dir: Path, *, timeout: float = 600.0) -> Pat
         shutil.move(str(files[0]), str(dest))
         return dest
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        # ⚠️ **不用 shutil.rmtree** —— 沙箱 hook 了它，删 >50 个文件时抛
+        # ``SystemExit(1)``（穿透 except Exception ⇒ 静默退 1）。
+        # 详见 liveclip.download.remove_tree 的 docstring。
+        remove_tree(tmp_dir)
 
 
 # ══════════════════════════════════════════════════════════════════════════

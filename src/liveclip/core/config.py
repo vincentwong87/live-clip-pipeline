@@ -70,6 +70,15 @@ class DownloadConfig:
         low=2 / mid=4 / high=6。**默认值 = high 档**（= 原来的代码常量
         ``DEFAULT_HLS_CONCURRENCY = 6``，不改变现有行为）。
         ⇒ **别再留两套默认值** —— 代码常量已改为引用本字段。
+    :param cleanup_parts: 下载成功后**是否删掉 ``.parts/`` 分片缓存**。
+
+        ⚠️ **默认 False**（2026-12-15 实测，RES-046 §5）：沙箱的批量删除
+        护栏是「**同 tool_call 内累计删除数 ≥50 ⇒ 拦**」⇒ 删 987 个分片
+        会把**整条 run_batch 链的删除额度用光** ⇒ 后续步骤连删 1 个文件
+        都被拦 ⇒ 整条链退 1（且报错原文一行都没有）。
+
+        ⇒ **.parts/ 留着无害**（下次下载幂等命中 mp4），代价 1.7GB 磁盘。
+        人工清理请**单独一次**跑（别和主链路同 turn）。
     """
 
     chunk_bytes: int = 8 * 1024 * 1024
@@ -78,6 +87,7 @@ class DownloadConfig:
     connect_timeout: float = 15.0
     read_timeout: float = 30.0
     concurrency: int = 6
+    cleanup_parts: bool = False
     user_agent: str = (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
