@@ -49,6 +49,7 @@ from liveclip.cover import (
     cover_lines,
     extract_visual_attrs,
     generate_cover,
+    infer_category_hint,
     locate_torso_frame,
     pick_frame,
     resolve_cover_reference,
@@ -160,17 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
             "``llm`` = M4 挑（抽帧拼网格 → 单问，约 3k token）"
         ),
     )
-    parser.add_argument(
-        "--category",
-        default=None,
-        choices=("上装", "连体", "下装"),
-        help=(
-            "**品类档位**（T47）—— 决定视觉识别问哪些字段、封面保真清单写哪几行："
-            "``上装``=通用4+上身4 / ``连体``=通用4+上身4+长度/腰线 / "
-            "``下装``=通用4+长度/腰线/裤腿。"
-            "**不给 ⇒ 硬失败**（不静默猜品类）"
-        ),
-    )
+    # ⚠️ ``--category`` 已退役（任务八 / ADR-041 决策 2）—— 品类 = M4 视觉自判
+    #    （三档全列 + 画面语义 hint），整场单一品类会把下装按上装字段识别。
     parser.add_argument(
         "--recut-session",
         default=None,
@@ -187,14 +179,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     ws = Workspace(root=args.root, session_id=args.session)
-
-    # ⚠️ **品类必填**（T47）—— 字段框架按品类分派，不给就硬失败（不静默猜）。
-    if not args.category:
-        print(
-            "硬失败：必须给 --category（上装/连体/下装）—— 字段框架按品类分派，**不静默猜品类**",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE
 
     cfg: CoverConfig | None = None
     try:
@@ -326,7 +310,6 @@ def main(argv: list[str] | None = None) -> int:
                 vision=args.vision,
                 torso_frames=args.torso_frames,
                 mode=args.mode,
-                category=args.category or "",
                 cover_lines_arg=args.cover_lines,
                 vision_attrs_path=args.vision_attrs,
             )
@@ -359,7 +342,6 @@ def _handle_one(
     vision: bool = False,
     torso_frames: int = 6,
     mode: str = "manual",
-    category: str | None = None,
     cover_lines_arg: str | None = None,
     vision_attrs_path: Path | None = None,
 ) -> None:
@@ -433,11 +415,12 @@ def _handle_one(
                     " —— **不瞎猜**，跳过该组"
                 )
             frame_type = raw_frame_type or "其他"
-            # ② 双图识别（非人台帧走保守模板，不写「上身效果/袖子」类表述）
+            # ② 双图识别（品类自判 = 三档全列 + 画面语义 hint；非人台帧走保守模板）
+            category_hint = infer_category_hint(str(style.get("visual_description", "")))
             attrs = extract_visual_attrs(
                 product_img,
                 torso_img,
-                category=category or "上装",
+                category_hint=category_hint,
                 frame_type=frame_type,
                 model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
                 max_tokens=(cfg.vision_max_tokens if cfg else 8000),
@@ -448,11 +431,13 @@ def _handle_one(
                 f"  ⚠️ 识别字段缺失={attrs.missing} 模糊={attrs.vague}（不脑补，照标注值出图）",
                 file=sys.stderr,
             )
+        for issue in attrs.category_issues:
+            print(f"  ⚠️ 品类/字段归属异常：{issue}", file=sys.stderr)
         prompt = build_cover_prompt_from_attrs(
             attrs,
             lines[0],
             lines[1],
-            category=category or "上装",
+            category=(attrs.category or None),
             frame_type=frame_type,
         )
         # usage 落盘（ADR-016）
@@ -482,6 +467,7 @@ def _handle_one(
     if torso_img is not None:
         print(f"参考帧（{frame_type}）：{torso_img}")
     if attrs is not None:
+        print(f"品类（M4 自判）：{attrs.category or '未识别（按上装兜底）'}")
         for field, value in attrs.values.items():
             print(f"  · {field}: {value}")
     print("提示词全文：")

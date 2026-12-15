@@ -143,15 +143,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--category",
-        choices=("上装", "连体", "下装"),
-        default=None,
-        help=(
-            "**品类档位**（ADR-044 决策 5 / ADR-041）—— 透传给 cover。"
-            "**不给则 cover 硬失败**（维持 run_cover.py 现有行为）"
-        ),
-    )
-    parser.add_argument(
         "--apply-labels",
         default=None,
         help=(
@@ -548,7 +539,7 @@ def _recut_tail(
     """**2.0 recut 选片线**（ADR-044 决策 1 —— **顺序不可改**）。
 
     ``recut_candidates`` → ``subcopy`` → ``scoring`` → ``match``
-    → ``trim15+concat`` → ``package --recut-session`` → ``cover --category --vision``
+    → ``trim15+concat`` → ``package --recut-session`` → ``cover --vision``（品类自适应）
     → ``upload_prepare``【关口2】
 
     ⚠️ **match 的两档编排**（ADR-044 决策 4）：
@@ -600,11 +591,9 @@ def _recut_tail(
         "--mode",
         _match_mode(str(args.config)),
     ]
-    if args.category:
-        cover_argv += ["--category", args.category]
     # ⚠️ cover 不再吃 --max-items（跟成片走 —— 任务三）
-    # ⚠️ **不给 --category ⇒ run_cover.py 自己硬失败**（品类必填，T47）——
-    # 编排层**不代猜品类**（ADR-044 决策 5：品类来源 = 人传）。
+    # ⚠️ **不再传 --category**（任务八 / ADR-041 决策 2）—— 品类 = M4 视觉自判
+    #    （三档全列 + 画面语义 hint），整场单一品类会把下装按上装字段识别。
 
     match_argv = [
         "scripts/run_step.py",
@@ -761,8 +750,6 @@ def _preselect_tail(
         package_argv += ["--wait-timeout", str(args.wait_timeout)]
 
     cover_argv = ["scripts/run_cover.py", "--root", root, "--session", session]
-    if args.category:
-        cover_argv += ["--category", args.category]
     cover_argv += ["--mode", _match_mode(str(args.config))]
 
     return [

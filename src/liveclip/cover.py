@@ -70,6 +70,7 @@ __all__ = [
     "fields_for_category",
     "generate_cover",
     "generate_cover_copy",
+    "infer_category_hint",
     "locate_torso_frame",
     "pick_frame",
     "resolve_cover_reference",
@@ -443,7 +444,7 @@ def fields_for_category(category: str) -> tuple[str, ...]:
     if key not in _CATEGORY_GROUPS:
         raise CoverError(
             f"品类 {category!r} 非法 —— 只支持 {'/'.join(COVER_VISION_CATEGORIES)}"
-            "（**不静默猜**：请显式传 --category）"
+            "（**不静默猜**：由 M4 视觉自判或显式传合法枚举）"
         )
     out: list[str] = []
     for group in _CATEGORY_GROUPS[key]:
@@ -496,30 +497,115 @@ def field_description(field: str, category: str = "") -> str:
 #: 切分依据是**「图里有没有这个信息」**，不是某一款的特例。
 COVER_VISION_SILHOUETTE_SOURCE = "torso"
 
-#: **双图视觉识别 prompt 模板**（通用版，禁止给单个字段加码）。
+#: **品类自判（任务八）** —— 画面语义 hint 关键词表（软提示，不额外调 LLM）。
+#: 顺序 = 优先级：「连衣」含「裙」字样，必须先判「连体」再判「下装」。
+_CATEGORY_HINT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("连体", ("连衣", "旗袍", "连体")),
+    ("下装", ("裤", "半身裙", "裙", "下装")),
+    (
+        "上装",
+        (
+            "上衣",
+            "衬衫",
+            "开衫",
+            "外套",
+            "小衫",
+            "T恤",
+            "t恤",
+            "polo",
+            "Polo",
+            "针织衫",
+            "马甲",
+            "卫衣",
+            "打底",
+        ),
+    ),
+)
+
+
+def infer_category_hint(text: str) -> str:
+    """从画面语义描述（match 的 ``video_description``）提取品类 hint。
+
+    ⚠️ **只看首句** —— ``video_description`` 可能在后文提到「另一件商品」（如
+    group17 开衫描述末尾出现黑底橘花连衣裙）⇒ 全句扫关键词会被带偏。
+    ⚠️ **只是 hint**（软提示）—— 最终品类由 M4 看图自判；取不到返回空串。
+    """
+    s = (text or "").strip()
+    if not s:
+        return ""
+    for sep in ("。", "\n", "；"):
+        if sep in s:
+            s = s.split(sep, 1)[0]
+    for category, keywords in _CATEGORY_HINT_KEYWORDS:
+        if any(keyword in s for keyword in keywords):
+            return category
+    return ""
+
+
+def _normalize_category(raw: object) -> str:
+    """把 M4 返回的 ``category`` 归一成枚举；非法/空返回空串（不硬失败）。"""
+    text = str(raw or "").strip()
+    if text in COVER_VISION_CATEGORIES:
+        return text
+    hits = [cat for cat in COVER_VISION_CATEGORIES if cat in text]
+    return hits[0] if len(hits) == 1 else ""
+
+
+def _category_fields_block() -> str:
+    """三档字段清单全列（每档适用字段 + 字段口径说明）。"""
+    blocks: list[str] = []
+    for cat in COVER_VISION_CATEGORIES:
+        fields = fields_for_category(cat)
+        lines = [f"- {field}：{field_description(field, cat)}" for field in fields]
+        blocks.append(f"【{cat}（{len(fields)} 字段）】\n" + "\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _json_skel_block() -> str:
+    """三档 JSON 骨架（每档只列该品类适用字段）。"""
+    lines: list[str] = []
+    for cat in COVER_VISION_CATEGORIES:
+        fields = fields_for_category(cat)
+        parts = [f'"category":"{cat}"'] + [f'"{field}":"…"' for field in fields]
+        lines.append(f"- {cat}：{{{','.join(parts)}}}")
+    return "\n".join(lines)
+
+
+#: **双图视觉识别 prompt 模板**（品类自适应版，任务八 —— 三档全列 + M4 自判 category）。
 #:
 #: ⚠️ **不给某个字段单独写判定步骤** —— 02 实测：给「门襟」单独加判定步骤后，
 #: 模型对**别的**字段也开始套先验；通用版反而更稳。
 #:
-#: ⚠️ **字段清单按品类动态注入**（T47）—— 不拿「领型」去问一条裤子，
-#: 避免模型对不适用字段瞎编或写「无」。
+#: ⚠️ **品类不再由外部传入** —— M4 在一次双图识别调用里先判 ``category``
+#: （上装/连体/下装），再按自判品类只输出适用字段（不拿「领型」问一条裤子）。
 COVER_VISION_PROMPT_TEMPLATE = """这是同一件中式女装的两张图：
 - 图A 是商品图（挂衣架拍的平面图）：颜色、门襟、闭合方式、领型等平面细节清晰，但挂衣架状态看不出立体廓形。
 - 图B 是同一件衣服穿在人台上的直播画面：能看出穿上身之后的立体廓形（收腰、伞摆、直筒等）。
 
-请结合两张图提取具体视觉属性。**字段来源分工（严格）**：
+第一步：结合两张图（以图B 的实物形态为主）判断这件服装的品类 category，只能是 上装 / 连体 / 下装 之一：
+- 上装：衬衫、上衣、开衫、外套、卫衣、马甲等上身穿着的服装；
+- 连体：连衣裙、旗袍、连体裤等一体式服装；
+- 下装：裤子、半身裙、裙裤等下身穿着的服装。
+{category_hint}
+第二步：按你判定的 category，只按该品类的适用字段清单提取视觉属性。
+
+【三档字段清单（全列 —— 只输出你所判品类那一档）】
+{category_fields_block}
+
+**字段来源分工（严格）**：
 - silhouette（廓形/版型）—— 只看图B（图B是人台立体上身效果，能看出肩→腰→下摆的宽窄变化）；
-- 其余所有字段（{other_fields}）—— 只看图A，完全忽略图B。
+- 其余所有字段 —— 只看图A，完全忽略图B。
 
 【识别总要求 —— 通用】
 1. 只描述确实看到的，不推测不脑补；
 2. 每个字段给具体可核对描述，禁「一般/常见/普通」模糊词；
 3. 警惕「常见形态」先验：图里衣服实际是什么就写什么，不要套「直筒」「对襟」这种默认形态；
 4. 拿不准写「看不清」；
-5. **只输出下列字段，不要增删字段名**。
+5. **先写 category，再只输出该品类适用字段** —— 不要输出其它品类的字段
+   （如判下装时不写 collar/placket/sleeve/fastening；判上装时不写 length/waist/leg）。
 
-只输出 JSON 对象，字段：
-{json_skeleton}
+只输出 JSON 对象，第一个键必须是 "category"（上装/连体/下装 三选一），按所判品类只输出该档字段：
+{json_skel_block}
 """
 
 #: **非人台帧（挂拍/展开）的识别 prompt 变体**（prompt-03-v2-wrapup 任务四）。
@@ -530,47 +616,62 @@ COVER_VISION_PROMPT_NON_TORSO_TEMPLATE = """这是同一件中式女装的两张
 - 图A 是商品图（挂衣架拍的平面图）：颜色、门襟、闭合方式、领型等平面细节清晰，但挂衣架状态看不出立体廓形。
 - 图B 是同一件衣服在直播中的「{frame_type}」展示画面（衣服**未被穿着**，只是挂起/展开状态）：只能看到挂起/展开状态下衣服外轮廓的宽窄变化，不能推断穿着在身上的效果。
 
-请结合两张图提取具体视觉属性。**字段来源分工（严格）**：
+第一步：结合两张图（以图B 的实物形态为主）判断这件服装的品类 category，只能是 上装 / 连体 / 下装 之一：
+- 上装：衬衫、上衣、开衫、外套、卫衣、马甲等上身穿着的服装；
+- 连体：连衣裙、旗袍、连体裤等一体式服装；
+- 下装：裤子、半身裙、裙裤等下身穿着的服装。
+{category_hint}
+第二步：按你判定的 category，只按该品类的适用字段清单提取视觉属性。
+
+【三档字段清单（全列 —— 只输出你所判品类那一档）】
+{category_fields_block}
+
+**字段来源分工（严格）**：
 - silhouette（廓形/版型）—— 只看图B，只按画面可见的肩/腰/下摆宽窄变化做保守描述（挂拍/展开状态近似）；
   **不得写「上身效果」「收腰显瘦」「袖子自然下垂」这类只有穿在身上才成立的表述**；
-- 其余所有字段（{other_fields}）—— 只看图A，完全忽略图B。
+- 其余所有字段 —— 只看图A，完全忽略图B。
 
 【识别总要求 —— 通用】
 1. 只描述确实看到的，不推测不脑补；
 2. 每个字段给具体可核对描述，禁「一般/常见/普通」模糊词；
 3. 警惕「常见形态」先验：图里衣服实际是什么就写什么，不要套「直筒」「对襟」这种默认形态；
 4. 拿不准写「看不清」；
-5. **只输出下列字段，不要增删字段名**。
+5. **先写 category，再只输出该品类适用字段** —— 不要输出其它品类的字段
+   （如判下装时不写 collar/placket/sleeve/fastening；判上装时不写 length/waist/leg）。
 
-只输出 JSON 对象，字段：
-{json_skeleton}
+只输出 JSON 对象，第一个键必须是 "category"（上装/连体/下装 三选一），按所判品类只输出该档字段：
+{json_skel_block}
 """
 
 
-def build_vision_prompt(category: str, frame_type: str = "人台") -> str:
-    """按品类渲染识别 prompt（**字段清单随品类变**；非人台帧走专用模板）。
+def build_vision_prompt(frame_type: str = "人台", *, category_hint: str = "") -> str:
+    """渲染识别 prompt（**三档全列 + M4 自判品类**；非人台帧走专用模板）。
 
-    :param category: ``上装`` / ``连体`` / ``下装``
     :param frame_type: 参考帧类型（``人台`` / ``挂拍`` / ``展开`` / ``其他``）
-    :raises CoverError: 品类非法
+    :param category_hint: 画面语义预判 hint（软提示；``上装/连体/下装`` 或空）
     """
-    fields = fields_for_category(category)
-    others = [f for f in fields if f != "silhouette"]
-    skeleton = "\n".join(f'  "{f}": "{field_description(f, category)}",' for f in fields)
-    if frame_type == "人台":
-        return COVER_VISION_PROMPT_TEMPLATE.format(
-            other_fields=" / ".join(others),
-            json_skeleton="{\n" + skeleton + "\n}",
-        )
-    return COVER_VISION_PROMPT_NON_TORSO_TEMPLATE.format(
+    hint = category_hint if category_hint in COVER_VISION_CATEGORIES else ""
+    hint_line = (
+        f"\n【品类预判 hint（仅参考，以你看图为准）】画面语义描述像「{hint}」，"
+        "但最终以你看图判断为准。\n"
+        if hint
+        else ""
+    )
+    template = (
+        COVER_VISION_PROMPT_TEMPLATE
+        if frame_type == "人台"
+        else COVER_VISION_PROMPT_NON_TORSO_TEMPLATE
+    )
+    return template.format(
         frame_type=frame_type or "挂拍",
-        other_fields=" / ".join(others),
-        json_skeleton="{\n" + skeleton + "\n}",
+        category_hint=hint_line,
+        category_fields_block=_category_fields_block(),
+        json_skel_block=_json_skel_block(),
     )
 
 
-#: **默认（上装）识别 prompt** —— 保留常量形态供直接引用。
-COVER_VISION_PROMPT = build_vision_prompt("上装")
+#: **默认识别 prompt（品类自适应）** —— 保留常量形态供直接引用。
+COVER_VISION_PROMPT = build_vision_prompt()
 
 #: **模糊/缺失字段的占位词**（识别结果命中这些词 ⇒ 视为「没识别出来」）。
 _VAGUE_MARKERS: frozenset[str] = frozenset(
@@ -603,7 +704,7 @@ class VisualAttrs:
     :param vague: 「看不清」这类占位词命中的字段名
     """
 
-    __slots__ = ("missing", "usage", "vague", "values")
+    __slots__ = ("category", "category_issues", "missing", "usage", "vague", "values")
 
     def __init__(
         self,
@@ -612,11 +713,17 @@ class VisualAttrs:
         missing: list[str] | None = None,
         vague: list[str] | None = None,
         usage: LLMUsage | None = None,
+        category: str = "",
+        category_issues: list[str] | None = None,
     ) -> None:
         self.values = dict(values)
         self.missing = list(missing or [])
         self.vague = list(vague or [])
         self.usage = usage
+        #: M4 自判的品类（``上装``/``连体``/``下装``；空 = 未识别，按上装兜底）
+        self.category = category
+        #: 品类/字段归属异常（如「判下装却输出了 sleeve」）—— 不静默，交人
+        self.category_issues = list(category_issues or [])
 
     def __getitem__(self, key: str) -> str:
         return self.values[key]
@@ -627,6 +734,8 @@ class VisualAttrs:
     def to_dict(self) -> dict[str, object]:
         """落盘形态（**含 usage**，沿 ADR-016 token/豆用量落盘要求）。"""
         payload: dict[str, object] = {
+            "category": self.category,
+            "category_issues": list(self.category_issues),
             "values": dict(self.values),
             "missing": list(self.missing),
             "vague": list(self.vague),
@@ -645,6 +754,8 @@ class VisualAttrs:
             {str(k): str(v) for k, v in values.items()},
             missing=[str(x) for x in _str_list(payload.get("missing"))],
             vague=[str(x) for x in _str_list(payload.get("vague"))],
+            category=str(payload.get("category", "") or "").strip(),
+            category_issues=[str(x) for x in _str_list(payload.get("category_issues"))],
         )
 
     @property
@@ -714,13 +825,13 @@ def extract_visual_attrs(
     product_img: Path,
     torso_img: Path,
     *,
-    category: str = "上装",
+    category_hint: str = "",
     frame_type: str = "人台",
     model_id: str = "MiniMax-M4",
     max_tokens: int = 8000,
     reasoning_effort: str = "low",
 ) -> VisualAttrs:
-    """**双图视觉识别** —— 商品图 + 直播人台帧 ⇒ 该款具体视觉属性。
+    """**双图视觉识别** —— 商品图 + 直播人台帧 ⇒ 该款具体视觉属性（品类自判，任务八）。
 
     **为什么要双图**（ADR-041 决策 2，02 实测）：
 
@@ -730,10 +841,13 @@ def extract_visual_attrs(
 
     ⇒ 商品图管平面细节，人台帧管立体廓形，**两者结合才完整**。
 
-    ⚠️ **识别文字只是辅助**（ADR-041 决策 3）：平面细节（门襟/盘扣/颜色）
-    最终靠「商品图参考」保真 —— 02 实测门襟识别文字偶发退化成「对襟」，
-    但开拍以商品图为原型时仍画对了偏襟。
-    ⇒ **真正必须写死进 prompt 的是 ``silhouette``**（商品图上没有）。
+    **品类来源三层**（ADR-041 决策 2 修订 / 任务八）：
+
+    1. M4 看图自判 ``category``（同一次识别调用内，不增加调用）；
+    2. ``category_hint`` 画面语义软提示（来自 match ``video_description``，不调 LLM）；
+    3. 判不出（空/非法）⇒ 不硬失败：按上装默认字段兜底 + 标异常交人。
+
+    ⚠️ **识别文字只是辅助**（ADR-041 决策 3）—— **真正必须写死进 prompt 的是 ``silhouette``**。
 
     ⚠️ **款号 sku 不进 prompt**（禁传红线）—— 只传两张图。
 
@@ -742,13 +856,13 @@ def extract_visual_attrs(
 
     :param product_img: 商品图（平面细节来源）
     :param torso_img: 直播人台帧（廓形来源）
-    :param category: 品类档位（``上装``/``连体``/``下装``）—— **只问适用字段**
-    :raises CoverError: 图片不存在 / LLM 调用失败 / 输出不是合法 JSON / 品类非法
+    :param category_hint: 画面语义预判 hint（软提示；空 = 不提示）
+    :param frame_type: 参考帧类型（``人台``/``挂拍``/``展开``/``其他``）
+    :raises CoverError: 图片不存在 / LLM 调用失败 / 输出不是合法 JSON
     """
     from liveclip.match import MatchError, _b64_image, call_llm_with_usage
 
-    fields = fields_for_category(category)
-    prompt = build_vision_prompt(category, frame_type)
+    prompt = build_vision_prompt(frame_type, category_hint=category_hint)
 
     for path, name in ((product_img, "商品图"), (torso_img, "人台帧")):
         if not path.exists():
@@ -773,9 +887,41 @@ def extract_visual_attrs(
         raise CoverError(f"视觉识别失败：{exc}") from exc
 
     payload = _parse_attrs_json(raw)
+    raw_category = str(payload.get("category", "") or "").strip()
+    category = _normalize_category(raw_category)
+    issues: list[str] = []
+    if category:
+        fields = fields_for_category(category)
+    else:
+        # 兜底：判不出品类不硬失败 —— 按上装默认字段 + 标异常交人
+        fields = fields_for_category("上装")
+        issues.append(
+            f"category 未识别（模型返回 {raw_category!r}）—— "
+            "按上装默认字段兜底交人核对"
+        )
+
+    # 字段归属校验：不适用字段却输出了值 ⇒ 标异常，不静默
+    foreign = [
+        field
+        for field in COVER_VISION_ATTRS
+        if field not in fields and str(payload.get(field, "") or "").strip()
+    ]
+    if foreign:
+        scope = f"品类={category}" if category else "category 未识别/按上装兜底"
+        issues.append(
+            f"{scope} 却输出了不适用字段：{', '.join(foreign)}（已忽略，交人核对）"
+        )
+
     values = {key: str(payload.get(key, "") or "").strip() for key in fields}
     missing, vague = detect_attr_issues(values, fields=fields)
-    return VisualAttrs(values, missing=missing, vague=vague, usage=usage)
+    return VisualAttrs(
+        values,
+        missing=missing,
+        vague=vague,
+        usage=usage,
+        category=category,
+        category_issues=issues,
+    )
 
 
 #: **按识别结果拼装的封面 prompt 模板**（ADR-041 决策 3）。
@@ -855,16 +1001,16 @@ def build_cover_prompt_from_attrs(
     title: str,
     subtitle: str,
     *,
-    category: str = "上装",
+    category: str | None = None,
     frame_type: str = "人台",
 ) -> str:
-    """把视觉识别结果**逐项填进**详细 prompt（ADR-041 决策 3 + T47 品类分派）。
+    """把视觉识别结果**逐项填进**详细 prompt（ADR-041 决策 3 + T47/任务八 品类分派）。
 
     :param attrs: :func:`extract_visual_attrs` 的结果（或等价的字段 dict）
     :param title: 主标题（钩子）
     :param subtitle: 副标题
-    :param category: 品类档位（``上装``/``连体``/``下装``）—— 决定问哪些字段、
-        保真清单写哪几行
+    :param category: 品类档位（``上装``/``连体``/``下装``）—— 缺省取
+        ``attrs.category``（M4 自判）；自判为空/非法时按 ``上装`` 兜底
     :raises CoverError: 文案缺失 / 文案命中合规红线 / 关键字段缺失 / 品类非法
     """
     title = title.strip()
@@ -876,6 +1022,9 @@ def build_cover_prompt_from_attrs(
     if hits:
         raise CoverError("封面文案命中合规红线（**不静默改写**，需人决定）：" + "、".join(hits))
 
+    if category is None or not str(category).strip():
+        inferred = attrs.category if isinstance(attrs, VisualAttrs) else ""
+        category = inferred or "上装"
     fields = fields_for_category(category)
     values = attrs.values if isinstance(attrs, VisualAttrs) else dict(attrs)
     missing, vague = detect_attr_issues(values, fields=fields)
