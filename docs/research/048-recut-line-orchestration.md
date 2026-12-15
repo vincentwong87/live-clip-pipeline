@@ -336,7 +336,7 @@ match llm 档的款号 + 画面描述（节选）：
 **⚠️ 另记**：`run_cover.py` 的 `dry_run` 在 LLM 调用**之后**才 return ⇒ **llm 档 dry-run 也扣 M4**
 （`locate_torso_frame` + `extract_visual_attrs` 两次调）—— dry-run 不省钱，别指望它试 llm 档。
 
-### 5.8 最终结果（截至 14:16）
+### 5.8 结果（截至 15:10；14:16 卡 429 → 15:05 额度恢复后续跑）
 
 | 步 | 结果 |
 |---|---|
@@ -346,11 +346,75 @@ match llm 档的款号 + 画面描述（节选）：
 | match（llm） | ✅ 0（7 组 confirmed，7/7 `video_description` 非空） |
 | trim15concat | ✅ 0（修完后 39 成功 / 0 失败 / 2 跳过） |
 | package | ✅ 0（3 条成片：@374.5 / @502.1 / @551.4） |
-| cover | ⏸ **卡 429**（修完 Bug 6/7 待额度恢复真跑） |
-| upload_prepare【关口2】 | ⏸ 未到 |
+| cover（llm 档真跑） | ❌ **退出码 1**（2 条成功 + 1 条「定位不到人台帧」失败，见 §5.9） |
+| upload_prepare【关口2】 | ⏸ 未到（cover 失败 ⇒ 编排层停） |
 
-**外部阻塞**：MiniMax `HTTP 429 rate_limit_error 已达到 Token Plan 用量上限 (2056)`
-（14:0x 与 14:16 两次实测均 429）。**非代码卡住**，额度恢复后 `--resume-from cover` 续跑。
+> 14:16 前曾外部阻塞：MiniMax `HTTP 429 已达到 Token Plan 用量上限 (2056)`；
+> 15:05 探针已恢复（Flash 小请求 200 / 222 token），随后从 cover 续跑。
+
+### 5.9 额度恢复后续跑 cover（15:06–15:10）—— 2 条封面成功、1 条失败、暴露 Bug 8
+
+**命令**（走编排层，不绕过）：
+`run_batch --root data --session 7716544547778398996 --account local-test --submit --category 上装 --max-items 3 --resume-from cover`
+
+**结果**：cover 退出码 1，编排层停（`❌ 步骤 cover 失败（退出码 1）—— 后续步骤不跑`），未到关口2。
+
+| 目标 | 结果 |
+|---|---|
+| `@1658.300`（group17，红底黑竹叶，sku 101-25C10） | ✅ 封面落盘 `_packaged/...@1658.300.cover.jpg`（人台帧 `f_001`，M4 网格挑帧选对，网格里 F1/F4 确有真实人台）；两行文案「香云纱凭什么这么顶配？/ 厚薄和垂顺都能打」逐字正确、零错字；llm 档 cover 链路（`--mode llm` + `--vision` + 回绑 sku + 精剪成片抽帧）**实测通** |
+| `@1871.700`（group19，同款 101-25C10） | ✅ 生成了封面，**但这是 dedup 已丢弃的重复组** ⇒ Bug 8（见下），不该出 |
+| `@551.400`（group03，706-G-3105） | ❌ 失败，原文：`❌ 7716544547778398996@551.400：定位不到人台帧 —— **不瞎猜**。silhouette（廓形）只能来自人台帧，用错帧出图必然退化成直筒。请人工指定人台帧后重跑` |
+| 无 sku 的 28 条 | ⏭ 跳过（`--vision` 需要商品图，常态） |
+
+#### 5.9.1 @551.400 失败的根因 —— **不是 bug，是数据 + ADR-041 硬判据**
+
+抽出的 6 帧网格（`_cover/...@551.400/torso_grid.jpg`）显示：**全是「衣架挂拍 + 主播手举/
+手触」画面**（F1/F2 手遮挡、F3/F6 整件挂拍、F4 手摸领口、F5 袖口特写），**没有任何一帧
+是「衣服穿在人台/模特身上」**。`TORSO_FRAME_PROMPT` 第 2 条明确要求「穿在人台或模特身上
+（不是挂着、不是平铺）」⇒ M4 按判据返回 `NONE` ⇒ `locate_torso_frame` 返回 `None` ⇒
+`CoverError`（设计内的「不瞎猜」）。
+
+对照 group17（同场另一段）的网格：F1/F4 有真实无头人台（JZ 标签可见），M4 选对 `f_001`。
+⇒ **本场两种素材形态并存**：人台展示（可出封面）vs 衣架手持展示（现判据下人台帧缺失）。
+真实直播线里「挂拍/手持」不会是少数 ⇒ **需 02 拍板**（方案取舍，03 不擅自放宽判据）：
+(a) 该组跳过不出封面、其余照常（单条不拖垮整批）；(b) 放宽人台判据允许「完整挂拍帧」；
+(c) 人工指定帧的兜底路径（现只有切 manual 档 + `--cover-sec` 才能传）。
+
+#### 5.9.2 🔴 Bug 8：下游三处没人消费 match 的 `dedup.dropped`
+
+`match_result.json` 的 `dedup` 明明写了 `kept=[3,15,17,24,28]`、
+`dropped=[25(101-26A35→24), 19(101-25C10→17)]`（**同款去重后置本身是工作的**），
+但：
+- `run_cover._matched_skus` / `_matched_cover_secs`、`run_package._matched_skus`
+  **只读 `groups[].assignment.status == confirmed`**，不看 `dedup` ⇒ group19/25 照样拿到款号；
+- `trim15concat` 只按切组结果跑 ⇒ group19/25 照样切了精剪成片（`trimmed/group19_精剪.mp4` 30MB、`group25` 存在）；
+- 结果：**被去重丢弃的重复组 group19 仍生成了封面**（@1871.700），违反 ADR-038
+  「同款去重后置…其余从候选剔除（**不重复剪辑同一个款**）」。
+
+**修法**：新增 `src/liveclip/core/match_result.py`（`load_match_result` /
+`dedup_dropped_group_ids`）作**唯一口径**，三处下游消费：
+- `trim15concat`：跳过 dropped 组，`trim_report.json` 记 `dedup_dropped`；
+- `run_package._load_items_from_recut`：跳过 dropped 组（打 ⏭ 提示）；`_matched_skus` 排除 dropped；
+- `run_cover`：主循环跳过 dropped 组（打 ⏭ 提示）；`_matched_skus` / `_matched_cover_secs` 排除 dropped。
+
+**验证（不调 LLM，直接 import 实数据）**：`dropped={19,25}`；cover skus 仍
+`[3,15,17,24,28]`（无 19/25）；package items `32→31`（group19 被跳过并打提示）。
+⚠️ 修复前的旧产物 `trimmed/group19_精剪.mp4` / `group25_精剪.mp4` 与
+`_packaged/@1871.700.cover.jpg` 仍在盘上（未擅自删），重跑编排层会跳过但不会清理。
+
+#### 5.9.3 ⚠️ `--max-items` 在 package / cover 口径不一致（验证跑暴露，交 02）
+
+| 脚本 | `--max-items 3` 截在哪一层 | 实际选中 |
+|---|---|---|
+| package | 对 `copy.json` **全量 32 条**（style_index 升序）截前 3 | style 1/2/3 = @374.5/@502.1/@551.4（其中 1/2 无 sku） |
+| cover | **先过滤**「有 sku 且有商品图」，再截前 3 | style 3/17/19 = @551.4/@1658.3/@1871.7 |
+
+⇒ 封面为「没有 packaged 成片」的 1658.3 / 1871.7 出了图；已出片的 374.5 / 502.1 无封面
+（`upload_prepare` 会因 `缺封面图` 记 stop_reason）。**根子不是 max-items 本身**，是
+「**哪些组该出片**」这个口径没定：copy 全量 32？match confirmed ∧ dedup kept（4 组）？
+scoring 高分的 top N？配合 ADR-036「打分 = 预排序缩量，人只看 top 8–10」，全量提交
+32 条 = 256 豆显然不是本意。⇒ **交 02 拍板**：出片候选集口径 + max-items 作用层
+（统一在「候选集」上截，还是按脚本各自截）。
 
 ---
 
@@ -364,6 +428,11 @@ match llm 档的款号 + 画面描述（节选）：
 3. **manual 档的款号标注** —— 关口提示已给命令，但「对话层问用户 → 组装 JSON → 回填」
    这段是 03 的活，本轮没做（llm 档验证不需要）。
 4. **单测交 04**（03 不写测试）—— 清单见 §7。
+5. **出片候选集口径未定**（§5.9.3，交 02）—— package 按 copy.json 全量（32 条 = 256 豆），
+   还是只出 match confirmed ∧ dedup kept（4 组）/ 打分 top N？`--max-items` 该作用在哪一层？
+6. **cover 遇「无人台帧」怎么办 / 单条失败是否停整批**（§5.9.1，交 02）—— 本场
+   group03 是衣架手持展示，无人台帧按 ADR-041 硬失败 ⇒ 整条 batch 停在 cover，
+   连带的 upload_prepare 关口2 没走到。
 
 ---
 
@@ -393,5 +462,10 @@ match llm 档的款号 + 画面描述（节选）：
 | 20 | `run_package.py` | 精剪成片缺失 ⇒ 回落 `group<NN>_素材.mp4` |
 | 21 | `run_cover.py` | 同 19/20（切片路径优先级） |
 | 22 | `trim15concat.py` | 切组参数与 subcopy 一致（组号对齐） |
+| 23 | `core/match_result.py` | `dedup_dropped_group_ids` 正确解析 dropped 组号；缺失/损坏/无 dedup 块返回空集 |
+| 24 | `run_package._matched_skus` / `run_cover._matched_skus` / `_matched_cover_secs` | **排除 dedup.dropped 组**（不再把重复组的款号/秒数绑上来） |
+| 25 | `run_package._load_items_from_recut` | dedup.dropped 组不出条目（打 ⏭ 提示，不静默） |
+| 26 | `run_cover.main` | dedup.dropped 组不进 targets（任何模式） |
+| 27 | `trim15concat.run` | dedup.dropped 组不切精剪；`trim_report.json` 的 `dedup_dropped` 记录组号 |
 | 23 | `trim15concat.py` | 命中判据两级（严格 + 宽松） |
 | 24 | `trim15concat.py` | `split_trim_ranges` 去重叠（无重叠窗口） |

@@ -48,6 +48,7 @@ from liveclip.copy import (
 )
 from liveclip.core.config import Trim15ConcatConfig
 from liveclip.core.errors import HardFailure
+from liveclip.core.match_result import dedup_dropped_group_ids
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
@@ -159,6 +160,15 @@ def run(
     kept_groups, orphan_groups = split_orphan_groups(
         groups, min_selling_points=cfg.top_selling_points
     )
+
+    # ── 同款去重剔除（ADR-038 §4 决策 2）──────────────────────────────
+    # match 在 trim15 之前跑；其产物里的 ``dedup.dropped`` 是「同款重复、
+    # **不重复剪辑**」的剔除依据。此前没人消费 ⇒ 被丢弃的重复组也出了精剪
+    # （2026-12-15 实测：group19 / group25 同款已 drop，仍切了 30MB 成片）。
+    dropped_groups = dedup_dropped_group_ids(recut_dir)
+    dedup_skipped = sorted(g.style_index for g in kept_groups if g.style_index in dropped_groups)
+    if dropped_groups:
+        kept_groups = [g for g in kept_groups if g.style_index not in dropped_groups]
 
     out_dir = recut_dir / TRIMMED_DIR_REL
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -296,6 +306,7 @@ def run(
                 "failed": failed,
                 "skipped": skipped,
                 "orphan_groups": [o.style_index for o in orphan_groups],
+                "dedup_dropped": dedup_skipped,
                 "rows": rows,
             },
             ensure_ascii=False,

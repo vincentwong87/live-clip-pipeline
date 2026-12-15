@@ -33,6 +33,7 @@ from typing import Any
 
 from liveclip.core.config import ConfigError, PackageConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.match_result import dedup_dropped_group_ids
 from liveclip.core.visual_description import (
     MATCH_RESULT_REL,
     load_group_ranges,
@@ -485,6 +486,7 @@ def _load_items_from_recut(
 
     ranges = _group_ranges(recut_dir)
     skus = _matched_skus(recut_dir)
+    dropped_groups = dedup_dropped_group_ids(recut_dir)
 
     out: list[dict[str, object]] = []
     for row in payload:
@@ -495,6 +497,9 @@ def _load_items_from_recut(
         except (TypeError, ValueError):
             continue
         if group_id <= 0:
+            continue
+        if group_id in dropped_groups:
+            print(f"⏭ 跳过 group{group_id:02d}：同款去重已剔除（重复款，不剪辑不出片）")
             continue
         start = float(row.get("start", 0.0) or 0.0)
         # ⚠️ **trimmed/ 存在 ⇒ 只用精剪成片**（ADR-044 步骤序：trim15+concat
@@ -663,6 +668,7 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+    dropped = dedup_dropped_group_ids(recut_dir)
     out: dict[int, str] = {}
     for row in payload.get("groups", []) or []:
         if not isinstance(row, dict):
@@ -676,9 +682,12 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
         if not sku:
             continue
         try:
-            out[int(row["group_id"])] = sku
+            gid = int(row["group_id"])
         except (KeyError, TypeError, ValueError):
             continue
+        if gid in dropped:
+            continue
+        out[gid] = sku
     return out
 
 

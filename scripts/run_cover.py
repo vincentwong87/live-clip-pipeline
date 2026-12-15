@@ -33,6 +33,7 @@ from typing import Any
 
 from liveclip.core.config import CoverConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.match_result import dedup_dropped_group_ids
 from liveclip.core.visual_description import (
     MATCH_RESULT_REL,
     load_group_ranges,
@@ -242,11 +243,22 @@ def main(argv: list[str] | None = None) -> int:
     matched_cover_secs: dict[int, float] = (
         _matched_cover_secs(args.root / "recut" / args.recut_session) if args.recut_session else {}
     )
+    # ⚠️ **同款去重丢弃的组 ⇒ 不出封面**（ADR-038 §4 决策 2「从候选剔除」）。
+    # 2026-12-15 真跑实测：group19 与 group17 同款 101-25C10，dedup 已把 19 丢掉，
+    # 但 downstream 没人读 dedup ⇒ 19 照样生成了封面。
+    dropped_groups: set[int] = (
+        dedup_dropped_group_ids(args.root / "recut" / args.recut_session)
+        if args.recut_session
+        else set()
+    )
 
     targets: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for _style_index, copy_item in sorted(copies.items()):
         key = f"{args.session}@{float(copy_item.get('start', 0.0)):.3f}"
         if args.only and key != args.only:
+            continue
+        if _style_index in dropped_groups:
+            print(f"⏭ 跳过 {key}：同款去重已剔除（group{_style_index:02d} 是重复款）")
             continue
         visual_description = _visual_description_for(
             descriptions, group_ranges, _style_index, copy_item
@@ -589,6 +601,7 @@ def _matched_cover_secs(recut_dir: Path) -> dict[int, float]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+    dropped = dedup_dropped_group_ids(recut_dir)
     out: dict[int, float] = {}
     for row in payload.get("groups", []) or []:
         if not isinstance(row, dict):
@@ -597,9 +610,12 @@ def _matched_cover_secs(recut_dir: Path) -> dict[int, float]:
         if raw is None:
             continue
         try:
-            out[int(row["group_id"])] = float(raw)
+            gid = int(row["group_id"])
         except (KeyError, TypeError, ValueError):
             continue
+        if gid in dropped:
+            continue
+        out[gid] = float(raw)
     return out
 
 
@@ -615,6 +631,7 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+    dropped = dedup_dropped_group_ids(recut_dir)
     out: dict[int, str] = {}
     for row in payload.get("groups", []) or []:
         if not isinstance(row, dict):
@@ -628,9 +645,12 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
         if not sku:
             continue
         try:
-            out[int(row["group_id"])] = sku
+            gid = int(row["group_id"])
         except (KeyError, TypeError, ValueError):
             continue
+        if gid in dropped:
+            continue
+        out[gid] = sku
     return out
 
 
