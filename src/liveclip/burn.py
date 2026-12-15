@@ -105,13 +105,17 @@ def build_cover_burn_args(
         str(cover),
         "-filter_complex",
         (
-            f"[1:v]scale={width}:{height}:flags=lanczos,fps={fps},format=yuv420p[cv];"
+            # ⚠️ **setsar=1 必须加** —— concat 同时要求尺寸与 SAR 一致；实测
+            # 新 smartedit 原片（异常 SAR/0:1）与封面图 scale 后 SAR 512:513
+            # 不一致会报 `SAR 0:1 do not match ... SAR 512:513`（2026-12-15
+            # 任务七 @2305.400 实踩）。两侧统一置 1:1。
+            f"[1:v]scale={width}:{height}:flags=lanczos,fps={fps},format=yuv420p,setsar=1[cv];"
             f"[cv]trim=duration={seconds},setpts=PTS-STARTPTS[cover];"
             # ⚠️ **原片也必须 scale** —— concat 要求两侧尺寸一致。
             # 实测 smartedit 成片是 1080×**2160**（不是 1920），
             # 不 scale 会报 `Input link in0:v0 parameters (size 1080x2160)
             # do not match the corresponding output link (1080x1920)`。
-            f"[0:v]scale={width}:{height}:flags=lanczos,fps={fps},format=yuv420p[restv];"
+            f"[0:v]scale={width}:{height}:flags=lanczos,fps={fps},format=yuv420p,setsar=1[restv];"
             f"[restv]trim=start={seconds},setpts=PTS-STARTPTS[rest];"
             "[cover][rest]concat=n=2:v=1:a=0[v]"
         ),

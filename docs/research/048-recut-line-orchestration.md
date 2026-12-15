@@ -514,13 +514,20 @@ scoring 高分的 top N？配合 ADR-036「打分 = 预排序缩量，人只看 
 
 - `scoring` 额外写 `scoring/unmatched_words.json` = `[{word, count}]`（按 count 降序、word 升序）。16:50 实跑：160 个唯一词。报告 §6 仍保留；**未补词**（STD-005 未改）。
 
-### 8.7 任务七：端到端 llm 档验证 —— ⏸ 外部阻塞（MiniMax Token Plan 429）
+### 8.7 任务七：端到端 llm 档验证 —— ✅ 已跑完（2026-12-15 22:54–23:56，03）
 
-- 16:5x 再次撞 `HTTP 429 已达到 Token Plan 用量上限 (2056)`；16:56 / 16:58 两次探针（Flash 微请求）仍 429 ⇒ **非代码阻塞**，任务七未跑。
-- 当前 `config.toml [steps.match].mode = "llm"`（保持待跑）；额度恢复后执行：
-  `uv run python scripts/run_batch.py --root data --session 7716544547778398996 --account local-test --submit --category 上装 --max-items 5 --resume-from scoring --skip-existing`
-  （`--resume-from scoring` 走 scoring→match→trim15concat→package→cover 到 upload_prepare【关口2】；`--skip-existing` 复用已出片的 @551.400=group03 省 8 豆；要全量重出则去掉）。
-- 验收点：match Top7 不含故障/孤组（本场无故障组；超时组可进，实测 Top7 同前）；cover 分层判据真跑（group03 应走挂拍次选、不再 `CoverError` 硬失败）；package ≤5（预期 4 条）；cover 只跟随 `_packaged`；走到【关口2】后**恢复 `match.mode = "manual"`**。
+- 执行：`run_batch.py --resume-from scoring ...`（llm 档），中途三次失败均先查根因再修：
+  1. **match safe-delete 拦截**（环境守卫，非代码 bug）：`_extract_frames` 清理旧缓存帧时单轮删 >50 文件被沙箱拒 → 旧 `match_group*` 缓存按项目惯例移至 `/tmp/liveclip-stale-matchframes-20261215/`，`--resume-from match` 续跑。
+  2. **package `@2305.400` CLI 超时 600s**：提交阶段上传+开工超过 600s，CLI 被杀但服务端**已扣 8 豆并完成出片**（查 `kaipai history` 找到会话 `v2:2c236b8c…`，成品 51.5s 已就绪）。按既有补救路径下载成品到 `_packaged/_raw/` → `run_package.py --only …@2305.400 --reuse-raw <成品> --submit` 补齐成片/meta/台账（未重发、未重复扣费）。
+  3. **cover 分层判据真跑暴露两个 bug**（已修）：
+     - `TORSO_FRAME_PROMPT` 原文对「遮挡 / 别的款混入」口径过严，group03（@551.400）网格含 F3/F6 完整挂拍帧却被 M4 判 `NONE` ⇒ 补「边界口径」段：手扶衣架/捏边角、背景有其它衣物不算排除；主体衣身完整即可。修正后实跑 M4 返 `F3|挂拍`（cover 取 f_006 挂拍、封面成功落盘，**不再 `CoverError` 硬失败**）。
+     - upload_prepare 封面烧帧：新 smartedit 原片与封面图 `scale` 后 SAR 不一致（0:1 vs 512:513）⇒ concat 报错。`burn.py` 两路 `scale` 后补 `setsar=1`，修复后 3 条烧帧全过。
+- 结果：
+  - scoring Top7 = `[3, 24, 25, 28, 15, 17, 19]`，**无 `❌ 故障 / ❌ 孤组`**；group24（超时组 `over_n=true`）正常进 Top7（验收点 1 ✅）。
+  - match（llm 档）：确认 5 / 待确认 1（group15）/ 失败 1（group28：`Server disconnected without sending a response`，M4 瞬时断连，不阻断）；confirmed ∧ dedup kept = **3 组**（group03/17/24，group19/25 同款去重剔除）→ package 实出 **3 条**（≤5；预期 4 是因为本轮 group28 匹配失败丢了 1 条）。
+  - cover 只跟 `_packaged` 走：31 条非成片组全部跳过，仅 3 条成片出封面（@551.400 挂拍、@1658.300 人台、@2305.400 挂拍）。
+  - upload_prepare【关口2】到达并 **退出码 0**：共 3 条、就绪 3、停线 0（验收集合在 `_packaged/` 三组）。
+- `config.toml [steps.match].mode` 已恢复 `"manual"`（生产默认档）。
 - ⚠️ 待 02 回填：ADR-041 决策 5/6 的「人台帧定位」口径已被分层判据放宽（03 不落 ADR 文档）。
 
 ### 8.8 单测（交 04）
