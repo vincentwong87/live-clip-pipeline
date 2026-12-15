@@ -530,6 +530,34 @@ scoring 高分的 top N？配合 ADR-036「打分 = 预排序缩量，人只看 
 - `config.toml [steps.match].mode` 已恢复 `"manual"`（生产默认档）。
 - ⚠️ 待 02 回填：ADR-041 决策 5/6 的「人台帧定位」口径已被分层判据放宽（03 不落 ADR 文档）。
 
-### 8.8 单测（交 04）
+### 8.8 任务八：品类自适应 —— ✅ 实跑验证通过（2026-12-16 03:25–03:40，03）
 
-见 `prompt-03-v2-wrapup.md`「单测方向」7 组：质检清单拆筐断言 / 超时组正常打分 / `_select_groups` 硬淘汰过滤且不回填 / `run_package --max-items` 默认 5 / cover 跟成片走 / `locate_torso_frame` 分层解析与 `frame_type` 透传 / 切组参数三处同 config 值。
+- 实现 commit `8ff2787`：`build_vision_prompt` 三档全列 + M4 同一次双图调用自判 `category`；`extract_visual_attrs` 改 `category_hint` 软提示；`infer_category_hint` 取 match `video_description` 首句；`VisualAttrs` 落盘 `category` / `category_issues`；`run_cover.py` / `run_batch.py` 的 `--category` 退役。
+- 验证命令（不传 `--category`）：`run_batch.py --root data --session 7716544547778398996 --account local-test --submit --max-items 5 --resume-from cover --skip-existing` ⇒ cover 退出码 0、upload_prepare 退出码 0；报告 `upload-prepare-20261215T194049Z.json`：共 3 条｜就绪 3｜停线 0 ⇒ **关口2 到达 ✅**。
+- 真跑结果（cover `--mode llm`，与盘上 match_result 同档）：
+
+| 成片 | 款号（组） | M4 自判 category | vision 字段 | 封面 |
+|---|---|---|---|---|
+| @551.400 | 706-G-3105（group03） | 上装 | color/silhouette/fabric_texture/hem/collar/placket/sleeve/fastening（8） | 03:26 旧封面保留（本轮重出遇 kaipai 账户状态异常失败） |
+| @1658.300 | 101-25C10（group17） | 上装 | 同上 8 字段 | ✅ 03:37 重出 |
+| @2305.400 | 101-26A35（group24） | **下装** | color/silhouette/fabric_texture/hem/**length/waist/leg**（7，无 collar/placket/sleeve/fastening） | ✅ 03:39 重出 |
+
+- 三组 `category_issues` 均为 `[]`、`missing`/`vague` 均为 `[]`。离线模拟补验兜底路径：① `category=""` ⇒ 不抛错，按上装 8 字段兜底 + `category_issues=["category 未识别（模型返回 ''）—— 按上装默认字段兜底交人核对"]`；② `category=下装` 却返回 `sleeve` ⇒ 标异常并忽略该字段（不进 `values`、不进 prompt）。
+- ⚠️ **manual 档 resume 踩坑（交 02）**：第一轮按 `match.mode=manual` 直接 `--resume-from cover` ⇒ cover 以 `--mode manual` 把 match（llm 档）按**粗剪素材**帧号换算的 `cover_sec` 用在**精剪**成片上抽帧（时长不同：group17 素材 57.98s vs 精剪 44.33s）⇒ 抽到另一件黑底橘花连衣裙，M4 把 group17 判成「连体」（张冠李戴，非品类逻辑错）。切回 `match.mode=llm` 重跑后恢复 上装/上装/下装。⇒ 待 02 定 manual 档 `cover_sec` 的时间轴基准（粗剪素材 or 精剪），并建议 resume 时校验 match_result 的 mode 与 cover `--mode` 一致。
+- ⚠️ **外部服务抖动 2 例**（非代码 bug，不阻断）：① 第一轮 @1658.300 封面生成返回「提案已准备好…」未出图（旧封面保留）；② 第二轮 @551.400 封面生成返回「当前账户状态异常，图片生成未能完成」（kaipai chat 退出码 1；旧封面 03:26 保留）。两条均有既有封面落盘，未卡批。
+- `config.toml [steps.match].mode` 已恢复 `"manual"`。未动测试、账本、ADR。
+
+### 8.9 单测清单（交 04）
+
+1. **任务一**：质检清单 verdict 拆筐断言（孤组 / 时长超N / 黑帧静音）；`_select_groups` 硬淘汰过滤（故障/孤组不进 TopN、超时组可进、不回填）。
+2. **任务二 / 六**：`scoring` 正式化搬迁等价（阈值/权重/词库一字未改）；`unmatched_words.json` 落盘（`{word,count}`、count 降序 word 升序）。
+3. **任务三**：`run_package --max-items` 默认 5；cover 跟 `_packaged` 成片走（不按 max-items 独立截断）。
+4. **任务四**：`locate_torso_frame` 分层解析（人台 → 挂拍/展开 → NONE）与 `frame_type` 透传；边界口径（手扶衣架/背景衣物不算排除）。
+5. **任务五**：切组参数三处默认值同源 config（`max_group_duration` / `gap_seconds`）。
+6. **任务七回归**：`burn.py` 两路 `scale` 后带 `setsar=1`（SAR 不一致不再触发 concat 参数不匹配）。
+7. **任务八**：
+   - `build_vision_prompt` 三档全列（上装 8 / 连体 10 / 下装 7 字段骨架；有/无 hint 行；人台 vs 非人台模板）。
+   - `infer_category_hint` 只取 `video_description` **首句**（group17 末尾「连衣裙」不得误判连体）。
+   - `extract_visual_attrs`：解析自判 `category`；空/非法 ⇒ 不抛错、上装兜底、`category_issues` 标异常；下装却输出 `sleeve` ⇒ 标异常并忽略、不进 `values`/prompt；`VisualAttrs.to_dict/from_dict` 往返保留 `category`/`category_issues`。
+   - `build_cover_prompt_from_attrs` 按 category 分派保真清单（下装有 长度/腰型/裤腿、无 领型/门襟/袖子/闭合；上装反之；空 category 兜底上装）。
+   - CLI：`run_cover.py` / `run_batch.py` 无 `--category`；不传 category 不硬失败。
