@@ -391,9 +391,7 @@ def _process_segment(
             file=sys.stderr,
         )
 
-    result = run_with_retry(
-        _attempt, policy, fingerprint=fingerprint, on_retry=_on_retry
-    )
+    result = run_with_retry(_attempt, policy, fingerprint=fingerprint, on_retry=_on_retry)
     elapsed = time.monotonic() - began
 
     if not result.outcome.ok:
@@ -403,7 +401,9 @@ def _process_segment(
                 f"   ⏱ 段{index:02d} 超时（尝试 {result.outcome.attempts} 次），废弃继续",
                 file=sys.stderr,
             )
-            reason = f"段{index:02d} 超时（>{args.timeout:.0f}s，尝试 {result.outcome.attempts} 次）"
+            reason = (
+                f"段{index:02d} 超时（>{args.timeout:.0f}s，尝试 {result.outcome.attempts} 次）"
+            )
         elif "退出码" in error:
             print(
                 f"   ❌ 退出码错误（尝试 {result.outcome.attempts} 次）：{error}",

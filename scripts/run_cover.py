@@ -59,6 +59,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", default="data", type=Path, help="落盘根目录（默认 data）")
     parser.add_argument("--session", required=True, help="场次 ID（如 20261207）")
     parser.add_argument(
+        "--max-items",
+        default=0,
+        type=int,
+        help=(
+            "**最多处理几条**（成本闸门）—— 封面生成每次调用都扣豆，"
+            "几十组一次全跑就是几十豆。0 = 不限（生产默认）"
+        ),
+    )
+    parser.add_argument(
         "--only",
         default=None,
         help="只处理某一条（台账 key，如 20261207@676.000）；省略则处理全部有文案的款",
@@ -239,9 +248,12 @@ def main(argv: list[str] | None = None) -> int:
             "style_index": _style_index,
         }
         if args.recut_session:
-            style["path"] = str(
-                args.root / "recut" / args.recut_session / f"group{int(_style_index):02d}_素材.mp4"
-            )
+            # ⚠️ **优先用精剪成片**（ADR-044 步骤序：trim15+concat 在 cover 之前）
+            # —— 封面应从**最终成片**抽帧，不是粗剪素材。缺失才回落素材。
+            recut_dir = args.root / "recut" / args.recut_session
+            trimmed = recut_dir / "trimmed" / f"group{int(_style_index):02d}_精剪.mp4"
+            raw_clip = recut_dir / f"group{int(_style_index):02d}_素材.mp4"
+            style["path"] = str(trimmed if trimmed.exists() else raw_clip)
         targets.append((key, style, copy_item))
 
     if not targets:
@@ -250,6 +262,11 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return EXIT_USAGE
+
+    # ⚠️ **条数上限（成本闸门）** —— 封面每次调用都扣豆。
+    if args.max_items and args.max_items > 0 and len(targets) > args.max_items:
+        print(f"⚠️ 条数上限：只处理前 {args.max_items} 条（共 {len(targets)} 条）")
+        targets = targets[: args.max_items]
 
     failed = 0
     for key, style, copy_item in targets:

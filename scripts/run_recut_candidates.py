@@ -28,9 +28,15 @@ analysis_llm.json + plan.json + transcript.json
 用法：
 
 ```bash
+# ⚠️ **session 化（编排层用）** —— 输入读 data/sessions/<session>/segments/，
+#    输出落 data/recut/<session>/（源视频自动指向该场次的 raw/<session>.mp4）
+.venv/bin/python scripts/run_recut_candidates.py --session 7716544547778398996
+
+# 探针期复现（硬编码 s25 路径）
 .venv/bin/python scripts/run_recut_candidates.py --force
 ```
 """
+
 from __future__ import annotations
 
 import argparse
@@ -60,17 +66,16 @@ from liveclip.trim_silence import (  # noqa: E402
     snap_bounds,
 )
 
-#: 默认数据源（a2b_g 落盘备份）
+#: 默认数据源（a2b_g 落盘备份）—— ⚠️ **仅探针期的兜底**；session 化后由
+#: ``--session`` 推导（``data/sessions/<session>/segments/``）。
 DEFAULT_SEGMENTS = REPO / "docs/research/evidence/028-s25-full-recut"
 #: 默认源视频
-DEFAULT_SOURCE = (
-    REPO / "data/archive/7716544547778398996/raw/7716544547778398996.mp4"
-)
+DEFAULT_SOURCE = REPO / "data/archive/7716544547778398996/raw/7716544547778398996.mp4"
 #: 默认产出目录
 #:
 #: ⚠️ **落仓库 `data/` 下（不是 `/tmp`）** —— `/tmp` 会被系统清理
 #: （§25 开工第一件事就是抢救 `/tmp` 里的权威数据）⇒ 候选素材与质检清单
-#: 放 `data/recut/s25/`（`data/*` 已被 `.gitignore` 排除 ⇒ 不入 git、
+#: 放 `data/recut/<session>/`（`data/*` 已被 `.gitignore` 排除 ⇒ 不入 git、
 #: 但**本地留存**）。
 DEFAULT_OUT = REPO / "data/recut/s25"
 
@@ -114,9 +119,16 @@ def detect_black_frames(path: Path, *, min_duration: float = 0.5) -> list[tuple[
     """
     proc = subprocess.run(
         [
-            _ffmpeg_binary(), "-hide_banner", "-nostats", "-i", str(path),
-            "-vf", f"blackdetect=d={min_duration}:pix_th=0.10",
-            "-f", "null", "-",
+            _ffmpeg_binary(),
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            str(path),
+            "-vf",
+            f"blackdetect=d={min_duration}:pix_th=0.10",
+            "-f",
+            "null",
+            "-",
         ],
         capture_output=True,
         text=True,
@@ -144,9 +156,16 @@ def detect_long_silences(
     """
     proc = subprocess.run(
         [
-            _ffmpeg_binary(), "-hide_banner", "-nostats", "-i", str(path),
-            "-af", f"silencedetect=noise={noise_db}dB:d={min_duration}",
-            "-f", "null", "-",
+            _ffmpeg_binary(),
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            str(path),
+            "-af",
+            f"silencedetect=noise={noise_db}dB:d={min_duration}",
+            "-f",
+            "null",
+            "-",
         ],
         capture_output=True,
         text=True,
@@ -199,15 +218,49 @@ def _segment_starts(plan: dict[str, Any]) -> dict[int, float]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="§25.3 全量重切候选 + §25.4 质检清单")
-    ap.add_argument("--segments-dir", type=Path, default=DEFAULT_SEGMENTS)
-    ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
-    ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    ap.add_argument(
+        "--session",
+        type=str,
+        default=None,
+        help=(
+            "场次 ID（如 ``7716544547778398996``）—— **session 化的主入口**："
+            "输入读 ``data/sessions/<session>/segments/``、输出落 "
+            "``data/recut/<session>/``。⚠️ **不给则走探针期的硬编码默认路径**"
+        ),
+    )
+    ap.add_argument(
+        "--root",
+        default="data",
+        type=Path,
+        help="落盘根目录（默认 data）—— 编排层传进来，与其它步骤同口径",
+    )
+    ap.add_argument("--segments-dir", type=Path, default=None)
+    ap.add_argument("--source", type=Path, default=None)
+    ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--work", type=Path, default=None)
     ap.add_argument("--gap", type=float, default=50.0)
     ap.add_argument("--max-duration", type=float, default=60.0)
     ap.add_argument("--min-points", type=int, default=3)
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
+
+    # ── session 化：路径按场次推导（ADR-044 决策 1）───────────────────
+    # ⚠️ **源视频** = ``data/sessions/<session>/raw/<session>.mp4``（run_batch
+    # 的 download 步产物）⇒ 编排层不需要再传 ``--source``。
+    if args.session:
+        session_dir = args.root / "sessions" / args.session
+        if args.segments_dir is None:
+            args.segments_dir = session_dir / "segments"
+        if args.source is None:
+            args.source = session_dir / "raw" / f"{args.session}.mp4"
+        if args.out is None:
+            args.out = args.root / "recut" / args.session
+    else:
+        # ⚠️ **探针期兜底** —— 无 --session 时保留硬编码默认（探针复现用）
+        args.segments_dir = args.segments_dir or DEFAULT_SEGMENTS
+        args.source = args.source or DEFAULT_SOURCE
+        args.out = args.out or DEFAULT_OUT
+        print("⚠️ 未给 --session —— 走探针期硬编码默认路径（探针复现用）", file=sys.stderr)
 
     seg_dir: Path = args.segments_dir
     out_dir: Path = args.out
@@ -251,8 +304,12 @@ def main() -> int:
     kept, orphans = split_orphan_groups(groups, min_selling_points=args.min_points)
 
     print("═══ §25.3 全量重切候选素材 ═══")
-    print(f"dense 话题单元 {len(units)} → 组 {len(groups)} → 保留 {len(kept)} / 孤组 {len(orphans)}")
-    print(f"参数：gap={args.gap:g}s  N={args.max_duration:g}s  crf={tcfg.crf}  preset={tcfg.preset}")
+    print(
+        f"dense 话题单元 {len(units)} → 组 {len(groups)} → 保留 {len(kept)} / 孤组 {len(orphans)}"
+    )
+    print(
+        f"参数：gap={args.gap:g}s  N={args.max_duration:g}s  crf={tcfg.crf}  preset={tcfg.preset}"
+    )
     print(f"源视频：{args.source}\n")
 
     by_index = {unit.index: unit for unit in units}
@@ -480,8 +537,7 @@ def main() -> int:
             "elapsed_s": round(elapsed, 1),
         },
         "notes": [
-            "**只分档 + 标注，不自动淘汰、不自动改** —— 放行条件定义权在人"
-            "（ADR-035 决策 8.4）。",
+            "**只分档 + 标注，不自动淘汰、不自动改** —— 放行条件定义权在人（ADR-035 决策 8.4）。",
             "`STYLE_SWITCH_WORDS`（换款词）是**初值**，待用户校准"
             "（ADR-011 §5 记「换款话术待用户提供」）。",
             "封面禁词扫的是**组卖点词并集**（文案未生成，title 还不存在）。",

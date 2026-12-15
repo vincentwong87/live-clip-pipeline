@@ -301,9 +301,7 @@ def detect_silences(
         "-",
     ]
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, check=False
-        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"silencedetect 超时（{timeout}s）：[{start:.3f}, {end:.3f})") from exc
     except OSError as exc:

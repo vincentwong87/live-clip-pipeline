@@ -350,8 +350,10 @@ def build_prompt(segment: SegmentInput) -> str:
         f"- 本段全场绝对秒：{segment.start:.1f} - {segment.end:.1f}",
     ]
     if segment.decision:
-        lines.append(f"- 本地预筛判定：{segment.decision}"
-                     + (f"（原因 {', '.join(segment.reasons)}）" if segment.reasons else ""))
+        lines.append(
+            f"- 本地预筛判定：{segment.decision}"
+            + (f"（原因 {', '.join(segment.reasons)}）" if segment.reasons else "")
+        )
     lines.append(f"- 口播字数：{segment.speech_chars}")
 
     lines.append("")
@@ -454,18 +456,12 @@ def parse_analysis_response(
 
     # ── 整段判定时间基准 → 归一化（**只收集 dense 的时间值**）────────
     all_times = [value for start, end, _ in raw_dense for value in (start, end)]
-    absolute = _detect_absolute_times(
-        all_times, segment_start, segment_duration
-    )
+    absolute = _detect_absolute_times(all_times, segment_start, segment_duration)
 
     dense = [
         DenseRange(
-            start=_normalize_time(
-                start, segment_start, segment_duration, absolute=absolute
-            ),
-            end=_normalize_time(
-                end, segment_start, segment_duration, absolute=absolute
-            ),
+            start=_normalize_time(start, segment_start, segment_duration, absolute=absolute),
+            end=_normalize_time(end, segment_start, segment_duration, absolute=absolute),
             selling_points=points,
         )
         for start, end, points in raw_dense
@@ -662,8 +658,7 @@ def run_analyze(
         report.success(
             "analyze",
             f"segment_{segment.segment_id}",
-            f"卖点密集 {len(result.dense_ranges)} 段"
-            f"（{'保留' if result.kept else '丢弃'}）",
+            f"卖点密集 {len(result.dense_ranges)} 段（{'保留' if result.kept else '丢弃'}）",
             kept=result.kept,
             dense_count=len(result.dense_ranges),
         )
@@ -675,9 +670,7 @@ def run_analyze(
         "model": cfg.model,
         "segments": [item.to_dict() for item in results],
     }
-    out_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # ⚠️ **统计口径 = dense_ranges 非空 = keep**（瘦契约后没有 verdict）
     kept = sum(1 for item in results if item.kept)
@@ -686,7 +679,6 @@ def run_analyze(
         exit_code=0,
         artifacts=(out_path,),
         message=(
-            f"分析 {len(results)} 段：保留 {kept}、丢弃 {len(results) - kept}"
-            f"（失败 {failed} 段）"
+            f"分析 {len(results)} 段：保留 {kept}、丢弃 {len(results) - kept}（失败 {failed} 段）"
         ),
     )

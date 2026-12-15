@@ -280,9 +280,7 @@ def _load_segments(plan_path: Path) -> tuple[SegmentView, ...]:
     return tuple(out)
 
 
-def _load_motion(
-    source: Path, cfg: PrescreenConfig, report: ReportWriter
-) -> MotionSamples:
+def _load_motion(source: Path, cfg: PrescreenConfig, report: ReportWriter) -> MotionSamples:
     """测运动量（**复用 1.0 原语** ``gap.measure_motion``）。
 
     失败不阻断 —— 运动量缺失时静止占比恒为 0，判定降级为「只按其它信号判」，
@@ -302,9 +300,7 @@ def _load_motion(
     )
 
 
-def _load_low_info(
-    source: Path, cfg: PrescreenConfig, report: ReportWriter
-) -> LowInfoSamples:
+def _load_low_info(source: Path, cfg: PrescreenConfig, report: ReportWriter) -> LowInfoSamples:
     """测低信息（**新增原语** ``lowinfo.measure_low_info``）。
 
     失败不阻断 —— 同上，缺低信息信号时该判据不生效。
@@ -389,7 +385,9 @@ def _soft_delete(ws: Workspace, result: PrescreenReport, report: ReportWriter) -
             if target.exists():
                 # 同名已存在（重跑）⇒ 幂等跳过，不覆盖
                 report.warning(
-                    "prescreen", item.label, f"{REJECTED_DIR_NAME}/{source_dir.name} 已存在，跳过移动"
+                    "prescreen",
+                    item.label,
+                    f"{REJECTED_DIR_NAME}/{source_dir.name} 已存在，跳过移动",
                 )
                 moved += 1
                 continue

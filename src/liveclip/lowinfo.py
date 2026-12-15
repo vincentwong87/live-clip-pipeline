@@ -184,9 +184,7 @@ class LowInfoSamples:
                     kind = "flat"
                 else:
                     kind = "mixed"
-                windows.append(
-                    DeadWindow(start=run_start, end=last_time + step, kind=kind)
-                )
+                windows.append(DeadWindow(start=run_start, end=last_time + step, kind=kind))
             run_start = None
             run_points = 0
             run_dark = 0
@@ -291,9 +289,7 @@ def measure_low_info(
         "-",
     ]
     try:
-        proc = subprocess.run(
-            args, capture_output=True, text=True, timeout=timeout, check=False
-        )
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         raise LowInfoError("ffmpeg 低信息测量超时") from exc
     except OSError as exc:

@@ -268,9 +268,7 @@ def transcribe(
     try:
         from funasr import AutoModel
     except ImportError as exc:
-        raise AsrError(
-            "funasr 未安装 —— 请 `uv sync` 安装依赖（ADR-033 决策 1）"
-        ) from exc
+        raise AsrError("funasr 未安装 —— 请 `uv sync` 安装依赖（ADR-033 决策 1）") from exc
 
     table = glossary or default_glossary()
 
@@ -359,9 +357,7 @@ def transcribe_many(
     try:
         from funasr import AutoModel
     except ImportError as exc:
-        raise AsrError(
-            "funasr 未安装 —— 请 `uv sync` 安装依赖（ADR-033 决策 1）"
-        ) from exc
+        raise AsrError("funasr 未安装 —— 请 `uv sync` 安装依赖（ADR-033 决策 1）") from exc
 
     try:
         import torch
@@ -497,9 +493,7 @@ def transcribe_chunks(
     try:
         from funasr import AutoModel
     except ImportError as exc:
-        raise AsrError(
-            "funasr 未安装 —— 请 `uv sync` 安装依赖（ADR-033 决策 1）"
-        ) from exc
+        raise AsrError("funasr 未安装 —— 请 `uv sync` 安装依赖（ADR-033 决策 1）") from exc
 
     try:
         import torch
@@ -545,9 +539,7 @@ def transcribe_chunks(
             raise AsrError(f"ASR 返回空结果（{audio} 第 {chunks} 片）")
         payload = raw[0]
         if not isinstance(payload, dict):
-            raise AsrError(
-                f"ASR 返回结构异常（{audio} 第 {chunks} 片）：{type(payload).__name__}"
-            )
+            raise AsrError(f"ASR 返回结构异常（{audio} 第 {chunks} 片）：{type(payload).__name__}")
 
         text = strip_rich_tags(str(payload.get("text", "")))
         timestamps = payload.get("timestamp") or []
@@ -559,9 +551,7 @@ def transcribe_chunks(
         # （重叠区归下一片，避免同一句被识别两次）
         # 最后一片（没有下一片）⇒ 不截断。
         has_next = end < len(samples)
-        time_limit_ms = (
-            int((chunk_seconds - overlap_seconds) * 1000) if has_next else None
-        )
+        time_limit_ms = int((chunk_seconds - overlap_seconds) * 1000) if has_next else None
 
         # 本片的时间戳是**片内相对毫秒** ⇒ 加偏移还原成全场绝对秒
         chunk_sentences = _build_sentences(
@@ -806,13 +796,9 @@ def _align_char_timestamps(
         token_remaining -= 1
         if token_remaining <= 0:
             token_index += 1
-            token_remaining = (
-                len(tokens[token_index][0]) if token_index < len(tokens) else 0
-            )
+            token_remaining = len(tokens[token_index][0]) if token_index < len(tokens) else 0
             # 文本还有非空格字符但 token 已用尽 ⇒ 对齐失败
-            if token_index >= len(token_spans) and any(
-                c != " " for c in text[len(aligned):]
-            ):
+            if token_index >= len(token_spans) and any(c != " " for c in text[len(aligned) :]):
                 return None
     return aligned
 
@@ -859,9 +845,7 @@ def _build_sentences(
                     text_corrected=correct_text(text, table),
                 ),
             )
-        aligned = [
-            (int(ts[0]), int(ts[1])) for ts in timestamps
-        ]
+        aligned = [(int(ts[0]), int(ts[1])) for ts in timestamps]
 
     # 分片截断：只保留「下一片起点之前」的字符 ⇒ 各片内容天然不交叠
     if time_limit_ms is not None:

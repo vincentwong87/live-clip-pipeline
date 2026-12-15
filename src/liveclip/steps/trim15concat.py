@@ -1,0 +1,356 @@
+"""步骤：阶段 2 · 形态侧 —— **组内 Top3 卖点 × 15s 精剪 + concat**（ADR-028 转正）。
+
+**位置**（ADR-044 决策 1）：match 之后、package 之前。
+
+```
+data/sessions/<id>/segments/analysis_llm.json   ← A-2b 理解（dense 话题单元）
+data/sessions/<id>/segments/plan.json           ← 分段计划（段起点）
+data/sessions/<id>/segments/transcript.json     ← A-2a 转写（逐句）
+data/recut/<id>/group<NN>_素材.mp4               ← recut_candidates 的组素材
+  │ ① 切组（**与 subcopy / recut_candidates 同源同参** ⇒ 组号一致）
+  │ ② 每组取 **Top3 卖点**（口径同 ``subcopy``）
+  │ ③ 每卖点滑 15s 窗口（吸附句边界）→ **去重叠**（各自独占段）
+  │ ④ 切段 + concat → 精剪成片
+  ▼
+data/recut/<id>/trimmed/group<NN>_精剪.mp4        ← 精剪成片（package 的输入）
+data/recut/<id>/trimmed/trim_report.json         ← 每组的窗口/时长留痕
+```
+
+⚠️ **为什么要去重叠**（RES-023 §2.2 实测）：Top3 三个卖点**全部命中同一个
+dense 区间**时，滑出来的三个窗口**两两重叠**（两个完全相同）⇒ 直接 concat
+⇒ **同一段 16.6s 的内容在成片里出现两次**（用户一眼就能看出来）。
+⇒ 必须走 :func:`liveclip.trim15.split_trim_ranges`（扣掉已被占用的时间）。
+
+⚠️ **命中判据必须两级**（RES-023 §2.1）：卖点词是**转述、不是逐字摘抄**
+（`四锦角踝的面料` vs 原话「四锦角踝的**一个**面料」）⇒ 严格子串不命中会
+退化成「随便取覆盖句最多的窗口」⇒ 精剪等于没做。⇒ 先严格、再宽松
+（按中文助词切分后各段都在句里）。
+
+⚠️ **切组口径必须与 subcopy / recut_candidates 完全一致** —— 切组不同 ⇒
+组号错位 ⇒ 精剪到别的组的区间 ⇒ 成片内容与文案不符。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from liveclip.copy import (
+    CopyError,
+    group_dense_units_into_adjacent_groups,
+    parse_dense_units,
+    parse_transcript_sentences,
+    select_top_selling_points,
+    split_orphan_groups,
+)
+from liveclip.core.config import Trim15ConcatConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
+from liveclip.trim15 import (
+    plan_trim_windows,
+    split_trim_ranges,
+)
+
+__all__ = ["TRIMMED_DIR_REL", "run"]
+
+#: 精剪成片的落盘子目录（选片目录内）。
+TRIMMED_DIR_REL = "trimmed"
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CopyError(f"读取失败 {path}: {exc}") from exc
+
+
+def _load_segment_starts(plan: dict[str, Any]) -> dict[int, float]:
+    """从 ``plan.json`` 取每段的起始绝对秒（段序号 = 下标 + 1）。
+
+    ⚠️ **与 ``subcopy._load_segment_starts`` 同口径**（同一份数据、同一算法）——
+    不一致 ⇒ dense 区间的绝对秒偏移 ⇒ 精剪到错的区间。
+    """
+    ledger = plan.get("ledger")
+    rows = ledger.get("segments") if isinstance(ledger, dict) else None
+    if not isinstance(rows, list):
+        raise CopyError("plan.json 缺 ledger.segments 数组")
+    out: dict[int, float] = {}
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            continue
+        try:
+            out[index] = float(row["start"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not out:
+        raise CopyError("plan.json 的 ledger.segments 里没有可用的 start")
+    return out
+
+
+def _sentences_as_tuples(
+    sentences: tuple[Any, ...],
+) -> tuple[tuple[float, float, str], ...]:
+    """把 :class:`MaterialSentence` 转成 ``(start, end, text)`` 三元组。
+
+    ⚠️ **trim15 的入参口径**（``plan_trim_windows`` / ``split_trim_ranges``）。
+    """
+    return tuple((s.start, s.end, s.text) for s in sentences)
+
+
+def run(
+    ws: Workspace,
+    cfg: Trim15ConcatConfig,
+    report: ReportWriter,
+) -> StepOutcome:
+    """跑一遍「组内 Top3 × 15s 精剪 + concat」。
+
+    :param ws: 落盘根（场次内聚）
+    :param cfg: 本步骤配置
+    :param report: 报告写入器
+    :raises HardFailure: 上游产物缺失
+    """
+    if not cfg.enabled:
+        report.warning("trim15concat", ws.session_id, "特性开关关闭（enabled=false）—— 跳过")
+        return StepOutcome(status="skipped", exit_code=0, message="精剪步骤已关闭")
+
+    seg_dir = ws.segments
+    analysis_path = seg_dir / "analysis_llm.json"
+    plan_path = seg_dir / "plan.json"
+    transcript_path = seg_dir / "transcript.json"
+    recut_dir = ws.recut
+
+    for path, hint in (
+        (analysis_path, "请先跑 analyze 步骤"),
+        (plan_path, "请先跑 segment 步骤"),
+        (transcript_path, "请先跑 asr 步骤"),
+    ):
+        if not path.exists():
+            raise HardFailure(f"缺少上游产物 {path}。{hint}")
+
+    try:
+        plan = _read_json(plan_path)
+        segment_starts = _load_segment_starts(plan)
+        units = parse_dense_units(_read_json(analysis_path), segment_starts=segment_starts)
+        sentences = parse_transcript_sentences(_read_json(transcript_path))
+    except CopyError as exc:
+        raise HardFailure(str(exc)) from exc
+
+    if not units:
+        raise HardFailure(f"{analysis_path} 里没有 dense 话题单元 —— 无可精剪内容")
+
+    # ── 切组（**与 subcopy / recut_candidates 同源同参** ⇒ 组号一致）──
+    try:
+        groups = group_dense_units_into_adjacent_groups(
+            units,
+            gap_seconds=cfg.group_gap_seconds,
+            max_group_duration=cfg.max_group_duration,
+            segment_starts=segment_starts,
+        )
+    except Exception as exc:  # pragma: no cover - 防御
+        raise HardFailure(f"切组失败：{exc}") from exc
+    if not groups:
+        raise HardFailure("dense 话题单元聚类后没有相邻组 —— 无可精剪内容")
+
+    kept_groups, orphan_groups = split_orphan_groups(
+        groups, min_selling_points=cfg.top_selling_points
+    )
+
+    out_dir = recut_dir / TRIMMED_DIR_REL
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    sentence_tuples = _sentences_as_tuples(sentences)
+    rows: list[dict[str, Any]] = []
+    succeeded = 0
+    failed = 0
+    skipped = 0
+
+    for group in kept_groups:
+        style_index = group.style_index
+        material = recut_dir / f"group{style_index:02d}_素材.mp4"
+        dest = out_dir / f"group{style_index:02d}_精剪.mp4"
+
+        if not material.exists():
+            report.warning(
+                "trim15concat",
+                f"group{style_index:02d}",
+                f"组素材不存在，跳过：{material}",
+            )
+            skipped += 1
+            continue
+
+        # ── Top3 卖点（口径同 subcopy）────────────────────────────────
+        try:
+            refs = select_top_selling_points(
+                units,
+                group,
+                top_n=cfg.top_selling_points,
+            )
+        except Exception as exc:  # pragma: no cover - 防御
+            report.warning(
+                "trim15concat",
+                f"group{style_index:02d}",
+                f"取卖点失败，跳过：{exc}",
+            )
+            failed += 1
+            continue
+
+        if not refs:
+            report.warning(
+                "trim15concat",
+                f"group{style_index:02d}",
+                "组内无卖点词（Top3 为空）—— 跳过精剪（**不猜**）",
+            )
+            skipped += 1
+            continue
+
+        # ── 15s 滑窗（吸附句边界）+ 去重叠 ──────────────────────────
+        plan_obj = plan_trim_windows(
+            [(r.word, r.start, r.end) for r in refs],
+            sentence_tuples,
+            window_seconds=cfg.window_seconds,
+            max_seconds=cfg.max_seconds,
+        )
+        parts = split_trim_ranges(plan_obj.trims, sentence_tuples)
+        if not parts:
+            report.warning(
+                "trim15concat",
+                f"group{style_index:02d}",
+                "精剪窗口去重后为空 —— 跳过（**不猜**）",
+            )
+            skipped += 1
+            continue
+
+        row = _cut_and_concat(
+            material=material,
+            dest=dest,
+            parts=parts,
+            cfg=cfg,
+            out_dir=out_dir,
+            style_index=style_index,
+        )
+        rows.append(row)
+        if row["status"] == "ok":
+            succeeded += 1
+        else:
+            failed += 1
+            report.warning(
+                "trim15concat",
+                f"group{style_index:02d}",
+                f"精剪失败：{row.get('message', '')}",
+            )
+
+    report_path = out_dir / "trim_report.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "session": ws.session_id,
+                "window_seconds": cfg.window_seconds,
+                "max_seconds": cfg.max_seconds,
+                "top_selling_points": cfg.top_selling_points,
+                "group_gap_seconds": cfg.group_gap_seconds,
+                "max_group_duration": cfg.max_group_duration,
+                "groups_total": len(kept_groups),
+                "succeeded": succeeded,
+                "failed": failed,
+                "skipped": skipped,
+                "orphan_groups": [o.style_index for o in orphan_groups],
+                "rows": rows,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    message = (
+        f"精剪完成：成功 {succeeded} / 失败 {failed} / 跳过 {skipped}"
+        f"（共 {len(kept_groups)} 组，孤组 {len(orphan_groups)}）"
+    )
+    return StepOutcome(
+        status="warn" if failed else "ok",
+        exit_code=0 if not failed else 1,
+        artifacts=(report_path,),
+        message=message,
+    )
+
+
+def _cut_and_concat(
+    *,
+    material: Path,
+    dest: Path,
+    parts: tuple[tuple[float, float], ...],
+    cfg: Trim15ConcatConfig,
+    out_dir: Path,
+    style_index: int,
+) -> dict[str, Any]:
+    """切段 + concat → 一条精剪成片。
+
+    ⚠️ **0 段 / 1 段的处理**：
+    - **0 段** ⇒ 调用方已拦（不猜）。
+    - **1 段** ⇒ **不 concat**（``concat_videos`` 要求 ≥2 段）—— 直接把
+      那段切成成片。⚠️ **不为了凑 concat 而补段**（补了就是张冠李戴）。
+    """
+    from liveclip.concat import ConcatError, concat_videos
+    from liveclip.cut import CutError, cut_range
+
+    work_dir = out_dir / "_work" / f"g{style_index:02d}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    cut_parts: list[Path] = []
+    try:
+        for index, (start, end) in enumerate(parts, start=1):
+            part_path = work_dir / f"p{index:02d}.mp4"
+            cut_range(
+                material,
+                part_path,
+                start=start,
+                end=end,
+                reencode=cfg.reencode,
+                preset=cfg.preset,
+                crf=cfg.crf,
+            )
+            cut_parts.append(part_path)
+    except CutError as exc:
+        return {
+            "group": style_index,
+            "status": "failed",
+            "message": f"切段失败：{exc}",
+            "parts": [list(p) for p in parts],
+        }
+
+    try:
+        if len(cut_parts) == 1:
+            # ⚠️ **只有 1 段 ⇒ 不 concat**（concat_videos 要求 ≥2）
+            cut_parts[0].replace(dest)
+            duration = round(parts[0][1] - parts[0][0], 3)
+        else:
+            result = concat_videos(
+                cut_parts,
+                dest,
+                reencode=cfg.reencode,
+                preset=cfg.preset,
+                crf=cfg.crf,
+            )
+            duration = round(result.duration, 3)
+    except (ConcatError, OSError) as exc:
+        return {
+            "group": style_index,
+            "status": "failed",
+            "message": f"拼接失败：{exc}",
+            "parts": [list(p) for p in parts],
+        }
+
+    return {
+        "group": style_index,
+        "status": "ok",
+        "material": str(material),
+        "output": str(dest),
+        "parts": [list(p) for p in parts],
+        "part_count": len(parts),
+        "duration": duration,
+        "bytes": dest.stat().st_size if dest.exists() else 0,
+    }

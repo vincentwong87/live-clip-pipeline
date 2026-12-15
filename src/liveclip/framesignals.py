@@ -113,10 +113,7 @@ class FrameSignals:
         if abs(self.times[nearest] - t) > tol:
             # 附近没有采样点 ⇒ 该秒没有观测到低信息 ⇒ 不算废帧
             return False
-        return (
-            self.y_avgs[nearest] < dark_threshold
-            or self.contrasts[nearest] < flat_threshold
-        )
+        return self.y_avgs[nearest] < dark_threshold or self.contrasts[nearest] < flat_threshold
 
 
 def write_frame_signals(

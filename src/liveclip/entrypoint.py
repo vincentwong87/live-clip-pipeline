@@ -364,9 +364,7 @@ def select_entry_points(
             if value > 0.0:
                 reasons.append(soft.reason(sentence, value))
 
-        passed.append(
-            (sentence, score, "；".join(reasons), tuple(results))
-        )
+        passed.append((sentence, score, "；".join(reasons), tuple(results)))
 
     # 同分时按起点靠前 —— 更贴近区间开头，语义上更「像一个开头」
     passed.sort(key=lambda item: (-item[1], item[0].start))
@@ -584,9 +582,7 @@ def build_opening_criteria(
         "独立性": cfg.independence,
     }
 
-    def weighted_score(
-        sentence: SentenceBoundary, rule: SoftRule, weight: float
-    ) -> float:
+    def weighted_score(sentence: SentenceBoundary, rule: SoftRule, weight: float) -> float:
         return rule.score(sentence) * weight
 
     return EntryCriteria(

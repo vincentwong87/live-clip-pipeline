@@ -210,8 +210,7 @@ class TikTokPublisher:
         # ⇒ 正文写不进去 ⇒ 重试又开新 tab ⇒ 草稿框越堆越多 ⇒ 死循环。
         if not self.dismiss_draft_modal(discard=discard_draft):
             raise PublishError(
-                "清草稿超时 —— 页面还有模态框残留，报错停，不继续"
-                "（避免越开越多 tab）"
+                "清草稿超时 —— 页面还有模态框残留，报错停，不继续（避免越开越多 tab）"
             )
         return self._tab_id
 
@@ -287,7 +286,7 @@ class TikTokPublisher:
             "(() => {"
             " const KEY = " + json.dumps(keyword, ensure_ascii=False) + ";"
             " const cands = [...document.querySelectorAll("
-            "   '.TUXModal, [class*=\"modal\"], [role=\"dialog\"]')];"
+            '   \'.TUXModal, [class*="modal"], [role="dialog"]\')];'
             " let scope = cands.find(m => (m.innerText || '').includes(KEY));"
             " if (!scope) {"
             "   const bs = [...document.querySelectorAll('button')]"
@@ -585,9 +584,7 @@ class TikTokPublisher:
             except PublishError as exc:
                 last_error = str(exc)
                 time.sleep(1.0)
-        raise PublishError(
-            f"选文件失败（{attempt} 次尝试，{timeout:.0f}s）：{last_error}"
-        )
+        raise PublishError(f"选文件失败（{attempt} 次尝试，{timeout:.0f}s）：{last_error}")
 
     def wait_for_form(self, *, timeout: float = 180.0, interval: float = 3.0) -> None:
         """等上传完成 + caption 编辑器出现。
@@ -610,7 +607,9 @@ class TikTokPublisher:
             )
             data = json.loads(state) if isinstance(state, str) else {}
             if data.get("error"):
-                raise PublishError("页面报错「出错了请重试」—— 需要人工处理（刷新会弹模态框，**关页重开**）")
+                raise PublishError(
+                    "页面报错「出错了请重试」—— 需要人工处理（刷新会弹模态框，**关页重开**）"
+                )
             # ⚠️ 草稿框 / 二次确认框可能在**上传阶段**才真正弹出来（渲染时机不定）——
             # 留到这一步再收敛一次；**清不干净就报错停**（不重试开新 tab）。
             if re.search(DRAFT_KEYWORD, data.get("body", "")) or re.search(
@@ -703,10 +702,7 @@ class TikTokPublisher:
             current = self._editor_text()
             if self._norm_text(current) == self._norm_text(caption):
                 return
-        raise PublishError(
-            f"caption 写入失败 —— 重写两遍回读都不等于目标。"
-            f"回读={current[:60]!r}"
-        )
+        raise PublishError(f"caption 写入失败 —— 重写两遍回读都不等于目标。回读={current[:60]!r}")
 
     # ── 动作 3：hashtag 点选（三通道，v3 根因复盘）────────────────────
 
@@ -756,8 +752,7 @@ class TikTokPublisher:
         cand = self._wait_hashtag_candidate(tag, timeout=8.0)
         if cand is None:
             raise PublishError(
-                f"hashtag「{tag}」无精确匹配候选 —— 不点发布。"
-                f"现场：{self._diag_state()}"
+                f"hashtag「{tag}」无精确匹配候选 —— 不点发布。现场：{self._diag_state()}"
             )
         self.click(cand["x"], cand["y"])
         time.sleep(1.2)
@@ -868,7 +863,7 @@ class TikTokPublisher:
             " const ce = document.querySelector('[contenteditable=true]');"
             " if (!ce) return 0;"
             " return (ce.querySelectorAll('span.mention').length"
-            "   || (ce.innerHTML.match(/class=\"mention\"/g) || []).length);"
+            '   || (ce.innerHTML.match(/class="mention"/g) || []).length);'
             "})()"
         )
         return int(result) if isinstance(result, (int, float)) else 0
@@ -925,15 +920,10 @@ class TikTokPublisher:
         data = json.loads(raw) if isinstance(raw, str) else {}
         if not data.get("ok"):
             # ⚠️ **尽力而为**（2026-12-15 用户口径）—— 找不到就留空，不卡发布。
-            print(
-                "  ⚠️ 找不到位置输入框 → **留空不填**"
-                "（位置字段可选，不卡发布）"
-            )
+            print("  ⚠️ 找不到位置输入框 → **留空不填**（位置字段可选，不卡发布）")
             return ""
         if float(data.get("w", 0)) <= 0 or float(data.get("h", 0)) <= 0:
-            print(
-                "  ⚠️ 位置输入框尺寸为 0 → **留空不填**（位置字段可选，不卡发布）"
-            )
+            print("  ⚠️ 位置输入框尺寸为 0 → **留空不填**（位置字段可选，不卡发布）")
             return ""
         self.click(float(data["x"]), float(data["y"]))
 
@@ -970,9 +960,7 @@ class TikTokPublisher:
         # ⑤ 回读验证（字段里得真的有东西）
         actual = self.read_location()
         if not actual.strip():
-            print(
-                "  ⚠️ 位置点选后回读为空 → **留空不填**（位置字段可选，不卡发布）"
-            )
+            print("  ⚠️ 位置点选后回读为空 → **留空不填**（位置字段可选，不卡发布）")
             return ""
         return actual
 
@@ -1443,8 +1431,7 @@ class TikTokPublisher:
 
         if not self._switch_visible("AI 生成的内容"):
             raise PublishError(
-                "点了「显示更多」但「AI 生成的内容」仍不可见 —— "
-                "**不披露 AI 就发是红线**，报错停"
+                "点了「显示更多」但「AI 生成的内容」仍不可见 —— **不披露 AI 就发是红线**，报错停"
             )
         return True
 

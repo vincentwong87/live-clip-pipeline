@@ -61,10 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--location",
         default=None,
-        help=(
-            "发布位置（覆盖 config 的 ``[steps.upload].location``）—— "
-            "给空串 = 不填位置"
-        ),
+        help=("发布位置（覆盖 config 的 ``[steps.upload].location``）—— 给空串 = 不填位置"),
     )
     parser.add_argument("--config", default=Path("config.toml"), type=Path, help="配置文件路径")
     parser.add_argument(

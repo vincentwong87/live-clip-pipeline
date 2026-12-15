@@ -47,6 +47,7 @@ __all__ = [
 #: STD-005 文档路径（相对仓库根）
 GLOSSARY_DOC = Path("docs/standards/005-fabric-glossary.md")
 
+
 class GlossaryError(RuntimeError):
     """术语表解析失败（**文档缺失 / 表结构对不上**）。
 
@@ -63,6 +64,7 @@ class Glossary:
     """
 
     terms: dict[str, tuple[str, ...]]
+
     def canonical_words(self) -> tuple[str, ...]:
         """全部正词。"""
         return tuple(sorted(self.terms))
@@ -254,9 +256,7 @@ def _parse_doc(path: Path) -> dict[str, tuple[str, ...]]:
         # （如「⚠️ **ASR 错词**（ADR-031 Q41 基线词）」），
         # 只按「含错词二字」判 ⇒ **数据行被误当表头** ⇒ 错词列索引错位。
         # ⇒ 判据 = 首格是「正词」**且**存在含「错词」的列。
-        if headers and headers[0] == "正词" and any(
-            "错词" in h for h in headers
-        ):
+        if headers and headers[0] == "正词" and any("错词" in h for h in headers):
             error_col = next(i for i, h in enumerate(headers) if "错词" in h)
             continue
         if error_col < 0 or error_col >= len(cells):
@@ -470,9 +470,7 @@ def _parse_selling_point_classes(path: Path) -> list[SellingPointClass]:
             start = index
             break
     if start is None:
-        raise GlossaryError(
-            f"STD-005 里找不到 §2 小节（{path}）—— 术语表结构对不上"
-        )
+        raise GlossaryError(f"STD-005 里找不到 §2 小节（{path}）—— 术语表结构对不上")
 
     results: list[SellingPointClass] = []
     seen: set[str] = set()
@@ -502,9 +500,7 @@ def _parse_selling_point_classes(path: Path) -> list[SellingPointClass]:
         if "卖点分类" in header:
             class_col = header.index("卖点分类")
             word_col = 0
-            variant_col = next(
-                (i for i, h in enumerate(header) if "错词" in h), -1
-            )
+            variant_col = next((i for i, h in enumerate(header) if "错词" in h), -1)
             continue
         # ⚠️ **表头行必须每次重新识别** —— §2.4「纤维规范名」是**三列表**
         # （无「卖点分类」列），若沿用上一个表的 class_col，会把「规范名（成分栏）」
@@ -546,9 +542,7 @@ def _parse_selling_point_classes(path: Path) -> list[SellingPointClass]:
         )
 
     if not results:
-        raise GlossaryError(
-            f"STD-005 §2 里没解析出任何带「卖点分类」的词条（{path}）—— 结构对不上"
-        )
+        raise GlossaryError(f"STD-005 §2 里没解析出任何带「卖点分类」的词条（{path}）—— 结构对不上")
     return results
 
 
@@ -597,9 +591,7 @@ def _parse_style_switch_words(path: Path) -> tuple[str, ...]:
             words.append(word)
 
     if not words:
-        raise GlossaryError(
-            f"STD-005 §2.6 里没解析出换款词（{path}）—— 结构对不上"
-        )
+        raise GlossaryError(f"STD-005 §2.6 里没解析出换款词（{path}）—— 结构对不上")
     return tuple(words)
 
 
@@ -627,9 +619,7 @@ def load_strong_selling_points(
 
     ⚠️ **7 子类的分组信息**用 :func:`load_strong_selling_point_groups` 取。
     """
-    return tuple(
-        item.word for item in load_selling_point_classes(doc_path) if item.is_strong
-    )
+    return tuple(item.word for item in load_selling_point_classes(doc_path) if item.is_strong)
 
 
 def load_strong_selling_point_groups(
@@ -659,9 +649,7 @@ def load_carrier_words(doc_path: Path | None = None) -> tuple[str, ...]:
     算成卖点 ⇒ 强占比虚高，见 RES-030 §4.3）。
     """
     return tuple(
-        item.word
-        for item in load_selling_point_classes(doc_path)
-        if item.classification == "载体"
+        item.word for item in load_selling_point_classes(doc_path) if item.classification == "载体"
     )
 
 
@@ -673,9 +661,7 @@ def load_weak_selling_points(doc_path: Path | None = None) -> tuple[str, ...]:
     :raises GlossaryError: 解析失败
     """
     return tuple(
-        item.word
-        for item in load_selling_point_classes(doc_path)
-        if item.classification == "弱"
+        item.word for item in load_selling_point_classes(doc_path) if item.classification == "弱"
     )
 
 
@@ -722,12 +708,8 @@ def match_selling_points(
     ⚠️ **``strong_ratio`` 的分母含全部四类**（强 + 载体 + 弱 + 未命中）
     —— ADR-036：「命中的算强词，未命中的按弱词计」。
     """
-    strong_table = (
-        tuple(strong) if strong is not None else load_strong_selling_points()
-    )
-    carrier_table = (
-        tuple(carrier) if carrier is not None else load_carrier_words()
-    )
+    strong_table = tuple(strong) if strong is not None else load_strong_selling_points()
+    carrier_table = tuple(carrier) if carrier is not None else load_carrier_words()
     weak_table = tuple(weak) if weak is not None else load_weak_selling_points()
 
     strong_hits: list[str] = []

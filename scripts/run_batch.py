@@ -70,6 +70,16 @@ from liveclip.core.memguard import (
 #: 人工关口名
 GATE_PRESELECT = "预选确认"
 GATE_PUBLISH = "上传点发布"
+GATE_MATCH_LABEL = "款号标注"
+
+#: 后半段线路（ADR-044 决策 1 / 决策 6）
+#:
+#: - ``recut``（**默认**）—— 2.0 主链路：recut_candidates → subcopy → scoring
+#:   → match → trim15+concat → package --recut-session → cover → upload_prepare
+#: - ``preselect`` —— 1.0 兜底线（**保留不删**，ADR-044 决策 6）：
+#:   chat_analysis → merge → resegment → preselect【关口1】→ copy → package → cleanup
+LINE_RECUT = "recut"
+LINE_PRESELECT = "preselect"
 
 #: 步骤名常量
 STEP_DOWNLOAD = "download"
@@ -89,6 +99,12 @@ STEP_COPY = "copy"
 STEP_PACKAGE = "package"
 STEP_COVER = "cover"
 STEP_UPLOAD_PREPARE = "upload_prepare"
+# ── 2.0 recut 线（ADR-044 决策 1）──────────────────────────────
+STEP_RECUT_CANDIDATES = "recut_candidates"
+STEP_SUBCOPY = "subcopy"
+STEP_SCORING = "scoring"
+STEP_MATCH = "match"
+STEP_TRIM15CONCAT = "trim15concat"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -113,6 +129,45 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="只打印要执行的命令序列，**不真跑**",
+    )
+    parser.add_argument(
+        "--line",
+        choices=(LINE_RECUT, LINE_PRESELECT),
+        default=LINE_RECUT,
+        help=(
+            "**后半段走哪条线**（ADR-044）："
+            "`recut` = 2.0 主链路（recut_candidates → subcopy → scoring → match "
+            "→ trim15+concat → package → cover）；"
+            "`preselect` = 1.0 兜底线（保留不删，ADR-044 决策 6）。"
+            "**前半段（download → … → subclip）两条线共用**"
+        ),
+    )
+    parser.add_argument(
+        "--category",
+        choices=("上装", "连体", "下装"),
+        default=None,
+        help=(
+            "**品类档位**（ADR-044 决策 5 / ADR-041）—— 透传给 cover。"
+            "**不给则 cover 硬失败**（维持 run_cover.py 现有行为）"
+        ),
+    )
+    parser.add_argument(
+        "--apply-labels",
+        default=None,
+        help=(
+            '**match 段2 补标**（JSON 字符串，如 \'{"group42": "101-25B31"}\'）—— '
+            "manual 档人工标完款号后，**配 `--resume-from match` 续跑**。"
+            "llm 档给了会报错（款号由模型判定）"
+        ),
+    )
+    parser.add_argument(
+        "--max-items",
+        default=0,
+        type=int,
+        help=(
+            "**每条产线最多出几条**（成本闸门）—— package 真提交 8 豆/条、"
+            "封面每次调用也扣豆。0 = 不限（生产默认）。**验证跑必传小值**"
+        ),
     )
     parser.add_argument(
         "--submit",
@@ -334,7 +389,7 @@ def _build_steps(
     if args.submit:
         package_argv.append("--submit")
 
-    return [
+    common: list[tuple[str, list[str], str, list[Path]]] = [
         (STEP_DOWNLOAD, download_argv, "", []),
         (
             STEP_SEGMENT,
@@ -449,6 +504,239 @@ def _build_steps(
                 segments / "plan.json",
             ],
         ),
+    ]
+
+    if args.line == LINE_PRESELECT:
+        return common + _preselect_tail(args, session, upload_argv, segments, packaged)
+
+    return common + _recut_tail(args, session, upload_argv, segments, packaged)
+
+
+def _match_mode(config_path: str) -> str:
+    """读 ``config.toml`` 的 ``[steps.match].mode``（读不到 ⇒ ``manual``）。"""
+    try:
+        from liveclip.core.config import MatchConfig, load_step_config
+
+        cfg = load_step_config(Path(config_path), "match", MatchConfig)
+        return cfg.mode
+    except Exception:
+        return "manual"
+
+
+def _recut_tail(
+    args: argparse.Namespace,
+    session: str,
+    upload_argv: list[str],
+    segments: Path,
+    packaged: Path,
+) -> list[tuple[str, list[str], str, list[Path]]]:
+    """**2.0 recut 选片线**（ADR-044 决策 1 —— **顺序不可改**）。
+
+    ``recut_candidates`` → ``subcopy`` → ``scoring`` → ``match``
+    → ``trim15+concat`` → ``package --recut-session`` → ``cover --category --vision``
+    → ``upload_prepare``【关口2】
+
+    ⚠️ **match 的两档编排**（ADR-044 决策 4）：
+
+    - **llm 档**：一次跑完（模型判定款号 + 出画面描述），**无额外关口**。
+    - **manual 档**：段1 出待标注清单后**停在关口1**（人标款号）⇒ 段2 用
+      ``--resume-from match`` + ``--apply-labels '<JSON>'`` 续跑。
+
+    ⇒ 「是否停在 match 关口」由 **档位 + 有没有给 --apply-labels** 共同决定：
+    给了 ``--apply-labels`` 说明人已经标完 ⇒ 直接跑段2，不该再停一次。
+    """
+    root = str(args.root)
+    config = str(args.config)
+    recut = args.root / "recut" / session
+
+    package_argv = [
+        "scripts/run_package.py",
+        "--root",
+        root,
+        "--config",
+        config,
+        "--session",
+        session,
+        "--recut-session",
+        session,
+    ]
+    if args.submit:
+        package_argv.append("--submit")
+    if args.max_items and args.max_items > 0:
+        package_argv += ["--max-items", str(args.max_items)]
+
+    cover_argv = [
+        "scripts/run_cover.py",
+        "--root",
+        root,
+        "--session",
+        session,
+        "--config",
+        config,
+        "--recut-session",
+        session,
+        "--vision",
+    ]
+    if args.category:
+        cover_argv += ["--category", args.category]
+    if args.max_items and args.max_items > 0:
+        cover_argv += ["--max-items", str(args.max_items)]
+    # ⚠️ **不给 --category ⇒ run_cover.py 自己硬失败**（品类必填，T47）——
+    # 编排层**不代猜品类**（ADR-044 决策 5：品类来源 = 人传）。
+
+    match_argv = [
+        "scripts/run_step.py",
+        "match",
+        "--root",
+        root,
+        "--config",
+        config,
+        "--session",
+        session,
+    ]
+    if args.apply_labels:
+        match_argv += ["--apply-labels", args.apply_labels]
+
+    match_gate = ""
+    if _match_mode(args.config) == "manual" and not args.apply_labels:
+        match_gate = GATE_MATCH_LABEL
+
+    return [
+        (
+            STEP_RECUT_CANDIDATES,
+            [
+                "scripts/run_recut_candidates.py",
+                "--root",
+                root,
+                "--session",
+                session,
+            ],
+            "",
+            [
+                segments / "analysis_llm.json",
+                segments / "plan.json",
+                segments / "transcript.json",
+            ],
+        ),
+        (
+            STEP_SUBCOPY,
+            [
+                "scripts/run_step.py",
+                "subcopy",
+                "--root",
+                root,
+                "--config",
+                config,
+                "--session",
+                session,
+            ],
+            "",
+            [
+                segments / "analysis_llm.json",
+                segments / "transcript.json",
+                segments / "plan.json",
+            ],
+        ),
+        (
+            STEP_SCORING,
+            [
+                "scripts/probe_scoring.py",
+                "--root",
+                root,
+                "--session",
+                session,
+            ],
+            "",
+            [recut / "quality_checklist.json"],
+        ),
+        (
+            STEP_MATCH,
+            match_argv,
+            match_gate,
+            [recut / "scoring" / "quality_score.json"],
+        ),
+        (
+            STEP_TRIM15CONCAT,
+            [
+                "scripts/run_step.py",
+                "trim15concat",
+                "--root",
+                root,
+                "--config",
+                config,
+                "--session",
+                session,
+            ],
+            "",
+            [
+                segments / "analysis_llm.json",
+                segments / "transcript.json",
+                segments / "plan.json",
+            ],
+        ),
+        (
+            STEP_PACKAGE,
+            package_argv,
+            "",
+            [
+                segments / "copy.json",
+                recut / "match" / "match_result.json",
+            ],
+        ),
+        (
+            STEP_COVER,
+            cover_argv,
+            "",
+            [
+                segments / "copy.json",
+                recut / "match" / "match_result.json",
+            ],
+        ),
+        (
+            STEP_UPLOAD_PREPARE,
+            upload_argv,
+            GATE_PUBLISH,
+            [packaged],
+        ),
+    ]
+
+
+def _preselect_tail(
+    args: argparse.Namespace,
+    session: str,
+    upload_argv: list[str],
+    segments: Path,
+    packaged: Path,
+) -> list[tuple[str, list[str], str, list[Path]]]:
+    """**1.0 preselect 线**（ADR-044 决策 6 —— 保留不删，作为兜底）。
+
+    顺序：chat_analysis → merge → resegment → preselect【关口1】→ copy
+    → package（1.0 款级口径）→ cleanup → cover → upload_prepare【关口2】
+    """
+    root = str(args.root)
+    config = str(args.config)
+    clips = args.root / "sessions" / session / "clips"
+    package_argv = [
+        "scripts/run_package.py",
+        "--root",
+        root,
+        "--config",
+        config,
+        "--session",
+        session,
+    ]
+    if args.submit:
+        package_argv.append("--submit")
+    if args.max_items and args.max_items > 0:
+        package_argv += ["--max-items", str(args.max_items)]
+
+    cover_argv = ["scripts/run_cover.py", "--root", root, "--session", session]
+    if args.category:
+        cover_argv += ["--category", args.category]
+    if args.max_items and args.max_items > 0:
+        cover_argv += ["--max-items", str(args.max_items)]
+
+    return [
         (
             STEP_CHAT_ANALYSIS,
             [
@@ -528,7 +816,7 @@ def _build_steps(
         ),
         (
             STEP_COVER,
-            ["scripts/run_cover.py", "--root", root, "--session", session],
+            cover_argv,
             "",
             [segments / "copy.json"],
         ),
@@ -603,6 +891,10 @@ def _stop_at_gate(gate: str, args: argparse.Namespace, session: str) -> None:
     if gate == GATE_PRESELECT:
         print(f"   请人工确认预选名单：{args.root}/sessions/{session}/segments/preselect.json")
         print("   确认后重跑：--resume-from copy")
+    elif gate == GATE_MATCH_LABEL:
+        print(f"   请人工标注款号：{args.root}/recut/{session}/match/manual_pending.json")
+        print('   标完重跑：--resume-from match --apply-labels \'{"group01": "款号", ...}\'')
+        print("   （款号由对话层问你得到，**用户不碰文件**）")
     else:
         print("   请在平台上传并点「发布」（放行权在人）")
         print("   发布后回读作品列表，再按需记账（scripts/record_upload.py）")

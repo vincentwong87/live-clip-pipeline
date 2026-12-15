@@ -171,15 +171,13 @@ def main(argv: list[str] | None = None) -> int:
         # ⚠️ **不静默覆盖** —— 只差 replay_id（脱敏 vs 真实）⇒ 保留目标侧，
         # 把差异报出来交人判断。
         print(
-            f"⚠️  {PLAN_FILE}：两边**只差 replay_id**（源脱敏 / 目标真实）"
-            f"⇒ **保留目标侧，不覆盖**"
+            f"⚠️  {PLAN_FILE}：两边**只差 replay_id**（源脱敏 / 目标真实）⇒ **保留目标侧，不覆盖**"
         )
         for key in diffs:
             print(f"     差异：{key}")
     else:
         print(
-            f"❌ {PLAN_FILE}：两边有**实质差异**（不只是 replay_id）"
-            f"⇒ **报错停，不静默覆盖**",
+            f"❌ {PLAN_FILE}：两边有**实质差异**（不只是 replay_id）⇒ **报错停，不静默覆盖**",
             file=sys.stderr,
         )
         for key in diffs:
@@ -190,9 +188,7 @@ def main(argv: list[str] | None = None) -> int:
     analysis = target / "analysis_llm.json"
     if analysis.exists():
         payload = _read_json(analysis)
-        dense = sum(
-            len(seg.get("dense_ranges") or []) for seg in payload.get("segments", [])
-        )
+        dense = sum(len(seg.get("dense_ranges") or []) for seg in payload.get("segments", []))
         print("")
         print(f"📊 回填后校验：{analysis} 解析出 **{dense} 个 dense_ranges**")
 

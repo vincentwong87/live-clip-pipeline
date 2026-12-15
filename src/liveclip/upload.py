@@ -454,9 +454,7 @@ def assign_schedule_slots(
             # 这一单元不可用（被占 / 当天已排满）⇒ 跳到下一个单元
             unit += 1
             continue
-        moment = datetime(
-            day.year, day.month, day.day, slot[0], slot[1], tzinfo=reference.tzinfo
-        )
+        moment = datetime(day.year, day.month, day.day, slot[0], slot[1], tzinfo=reference.tzinfo)
         out.append(moment.isoformat())
         taken.add(key)
         per_day[day] = used_today + 1

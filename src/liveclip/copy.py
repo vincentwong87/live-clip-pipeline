@@ -5,8 +5,8 @@
 | | 1.0（本模块上半段） | 2.0（本模块下半段「2.0 相邻组级」） |
 |---|---|---|
 | 粒度 | **款级**（``style_index``） | **相邻卖点组级**（``style_index`` = 组序号）—— **已改** |
-| 数据源 | ``preselect.json``（款级现成）+ ``analysis.json`` | ``subclips.json``（+ ``transcript.json``）—— **不再读 ``analysis_llm.json``** |
-| 分组依据 | 款边界（``style_boundaries``） | **gap ≤ 30s 聚类**（``style_boundaries`` 已证是幻影） |
+| 数据源 | ``preselect.json``（款级现成）+ ``analysis.json`` | ``analysis_llm.json``（dense 话题单元）+ ``plan.json``（段起点）+ ``transcript.json``（逐句）—— **不读 ``subclips.json``**（ADR-035 决策 8.1：子片段层闸门会被单片段击穿，改 dense 层后零超限） |
+| 分组依据 | 款边界（``style_boundaries``） | **gap ≤ 50s 聚类**（``style_boundaries`` 已证是幻影）+ 成片时长 ≤ 60s（双约束 AND，**宁拆不并**） |
 | 素材 | 开拍 chat 的段级 summary | A-2a 逐句转写（``text_corrected``），**只喂 Top3 卖点 + dense 区间内的句** |
 | 编排 | ``run_copy``（本模块内） | ``liveclip.steps.subcopy``（步骤层） |
 | 术语纠错 | ❌ 无（**gap**） | ✅ 词表层（ADR-027 决策 1/2） |

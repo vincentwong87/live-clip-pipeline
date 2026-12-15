@@ -5,6 +5,19 @@
 ``src/liveclip/``**（红线：等 review 分数合理再正式化成 ``scoring.py``）。
 本文件里的评分规则全是**初值**，阈值/权重/词库都不自己改（prompt §27.3 第 5 条）。
 
+⚠️ **2026-12-15（ADR-044 任务二）已 session 化**，但**仍未正式化**：
+- **session 化**（本轮做）—— 新增 ``--session``，输入读
+  ``data/sessions/<session>/segments/``、质检清单读
+  ``data/recut/<session>/quality_checklist.json``、产出落
+  ``data/recut/<session>/scoring/``；不给 ``--session`` 时保留探针期硬编码
+  默认路径（复现用）。
+- **正式化（未做，红线）** —— RES-030/031/032/033 **每一篇**的「留给后续」
+  都写着「打分函数正式化（``scoring.py``）→ **待分数 review 通过后另行指令**」，
+  RES-033 §5 红线自查第 3 条也确认「打分仍探针、不进生产代码」，
+  **至今无「分数 review 通过」的记录** ⇒ 不擅自搬进 ``src/liveclip/``。
+  ⚠️ **编排层仍调用本探针**（ADR-044 决策 1 的 scoring 环节）⇒ 主链路能跑通，
+  但 ``quality_score.json`` 是**探针产出**，不是正式 step 的产出。
+
 **三层结构**（ADR-036 决策 2）：
 
 1. **前置硬过滤** —— 黑帧/静音/孤组（这里只做**标注**，不改判），
@@ -127,9 +140,7 @@ def score_duration_fit(duration: float, cfg: ScoreConfig) -> float:
     return cfg.duration_overlong_score
 
 
-def score_selling_density(
-    union_count: int, duration: float, cfg: ScoreConfig
-) -> float:
+def score_selling_density(union_count: int, duration: float, cfg: ScoreConfig) -> float:
     """维度 2「卖点密度」= 并集数 ÷ 时长 × 60（个/分）。
 
     ADR-036 决策 3 **第 1 轮校准**：满分线 ``≥3`` → **``≥12 个/分``**。
@@ -147,9 +158,7 @@ def score_selling_density(
     return _lerp(rate, cfg.selling_density_low, cfg.selling_density_full, 2.0, 10.0)
 
 
-def score_topic_entry(
-    first_selling_offset: float | None, cfg: ScoreConfig
-) -> float:
+def score_topic_entry(first_selling_offset: float | None, cfg: ScoreConfig) -> float:
     """维度 3「进题速度」= 第一个卖点出现点（相对组起点秒）。
 
     ADR-036 决策 3：``<5s=10；5–15s 线性；>20s=3``。
@@ -163,14 +172,10 @@ def score_topic_entry(
         return 10.0
     if first_selling_offset > cfg.entry_slow:
         return cfg.entry_slow_score
-    return _lerp(
-        first_selling_offset, cfg.entry_fast, cfg.entry_slow, 10.0, cfg.entry_slow_score
-    )
+    return _lerp(first_selling_offset, cfg.entry_fast, cfg.entry_slow, 10.0, cfg.entry_slow_score)
 
 
-def score_unit_switch(
-    unit_count: int, duration: float, cfg: ScoreConfig
-) -> float:
+def score_unit_switch(unit_count: int, duration: float, cfg: ScoreConfig) -> float:
     """维度 4「单元切换」= 单元数 ÷ 时长 × 60（个/分）。
 
     ADR-036 决策 3 **第 1 轮校准**：满分区间 ``2–4`` → **``3–5 个/分``**。
@@ -280,9 +285,7 @@ def score_topic_completeness(unit_count: int) -> float:
 # ═══════════════════════════════════════════════════════════════════
 
 
-def freshness_factor(
-    days_since_publish: float | None, cfg: ScoreConfig
-) -> float:
+def freshness_factor(days_since_publish: float | None, cfg: ScoreConfig) -> float:
     """同款发布间隔 → 调权系数。
 
     ADR-036 决策 4：``>30 天 ×1.0；15–30 天 ×0.95；7–15 天 ×0.9；<7 天 ×0.8``。
@@ -315,8 +318,7 @@ def _load_units(evidence_dir: Path) -> tuple[list[Any], dict[int, float]]:
     plan = _read_json(evidence_dir / "plan.json")
     analysis = _read_json(evidence_dir / "analysis_llm.json")
     starts = {
-        index + 1: float(seg["start"])
-        for index, seg in enumerate(plan["ledger"]["segments"])
+        index + 1: float(seg["start"]) for index, seg in enumerate(plan["ledger"]["segments"])
     }
     units = parse_dense_units(analysis, segment_starts=starts)
     return units, starts
@@ -454,9 +456,7 @@ def correlation_matrix(
             return 0.0
         mean_a = statistics.fmean(a)
         mean_b = statistics.fmean(b)
-        cov = sum(
-            (x - mean_a) * (y - mean_b) for x, y in zip(a, b, strict=False)
-        )
+        cov = sum((x - mean_a) * (y - mean_b) for x, y in zip(a, b, strict=False))
         var_a = sum((x - mean_a) ** 2 for x in a)
         var_b = sum((y - mean_b) ** 2 for y in b)
         if var_a <= 0 or var_b <= 0:
@@ -467,9 +467,7 @@ def correlation_matrix(
     for key_a in keys:
         matrix[key_a] = {}
         for key_b in keys:
-            matrix[key_a][key_b] = round(
-                pearson(values(key_a), values(key_b)), 3
-            )
+            matrix[key_a][key_b] = round(pearson(values(key_a), values(key_b)), 3)
     return matrix
 
 
@@ -521,6 +519,7 @@ def _pick_baseline(out_dir: Path, explicit: str | None) -> Path | None:
     candidates = sorted(out_dir.glob("quality_score.res*-baseline.json"))
     if not candidates:
         return None
+
     # 文件名形如 quality_score.res032-baseline.json ⇒ 按 resNNN 排序取最大
     def res_key(path: Path) -> int:
         match = re.search(r"res(\d+)", path.name)
@@ -551,9 +550,7 @@ def run(args: argparse.Namespace) -> int:
     max_group_duration = float(params.get("max_group_duration", MAX_GROUP_DURATION))
 
     units, starts = _load_units(evidence_dir)
-    sentences = parse_transcript_sentences(
-        _read_json(evidence_dir / "transcript.json")
-    )
+    sentences = parse_transcript_sentences(_read_json(evidence_dir / "transcript.json"))
     kept_groups, _orphan_groups = _build_groups(
         units,
         starts,
@@ -596,10 +593,17 @@ def run(args: argparse.Namespace) -> int:
         # ── 气口占比：优先读随候选落盘的 meta.json，其次用 checklist 字段 ──
         saved_seconds = float(entry.get("saved_seconds") or 0.0)
         input_duration = float(entry.get("input_duration") or 0.0)
-        meta_path = out_dir / f"group{style_index:02d}_meta.json"
+        # ⚠️ **meta.json 在选片根目录**（``data/recut/<session>/group<NN>_meta.json``
+        # —— recut_candidates 的产出），**不在 scoring/ 子目录** ⇒ 两处都找。
+        # ⚠️ 找不到**不阻断** —— checklist 里已带 ``input_duration`` /
+        # ``saved_seconds``（recut_candidates §25.4 落的），够算气口占比。
         meta: dict[str, Any] = {}
-        if meta_path.exists():
-            meta = _read_json(meta_path)
+        for meta_dir in (out_dir, out_dir.parent):
+            meta_path = meta_dir / f"group{style_index:02d}_meta.json"
+            if meta_path.exists():
+                meta = _read_json(meta_path)
+                break
+        if meta:
             saved_seconds = float(meta.get("saved_s", saved_seconds))
             input_duration = float(meta.get("input_s", input_duration))
         silence_ratio = (saved_seconds / input_duration) if input_duration > 0 else 0.0
@@ -615,9 +619,7 @@ def run(args: argparse.Namespace) -> int:
         strong_ratio = float(match["strong_ratio"])
 
         # ── 进题速度 ─────────────────────────────────────────────────
-        entry_offset = _first_selling_offset(
-            group, units, sentences, group_start
-        )
+        entry_offset = _first_selling_offset(group, units, sentences, group_start)
 
         # ── 八维原始值 ───────────────────────────────────────────────
         density_rate = union_count / duration * 60.0
@@ -660,9 +662,7 @@ def run(args: argparse.Namespace) -> int:
         over_n = duration > max_group_duration
         notes: list[str] = []
         if over_n:
-            notes.append(
-                "该条超时、修完吸附 bug 后会重切，分数不参与最终选片"
-            )
+            notes.append("该条超时、修完吸附 bug 后会重切，分数不参与最终选片")
         if entry.get("verdict") == "⚠️ 需人看":
             notes.append("质检标 ⚠️ 需人看（不自动淘汰）")
 
@@ -681,9 +681,7 @@ def run(args: argparse.Namespace) -> int:
                 "freshness_factor": factor,
                 "days_since_publish": days,
                 "final_score": round(quality * factor, 2),
-                "corrected_points": [
-                    {"raw": raw, "fixed": fixed} for raw, fixed in corrected
-                ],
+                "corrected_points": [{"raw": raw, "fixed": fixed} for raw, fixed in corrected],
                 "strong_hits": match["strong_hits"],
                 "carrier_hits": match["carrier_hits"],
                 "weak_hits": match["weak_hits"],
@@ -792,8 +790,12 @@ def _write_report(
     lines.append(f"| 中位 | {statistics.median(quality):.2f} | {statistics.median(final):.2f} |")
     lines.append(f"| max | {max(quality):.2f} | {max(final):.2f} |")
     lines.append(f"| 均值 | {statistics.fmean(quality):.2f} | {statistics.fmean(final):.2f} |")
-    lines.append(f"| **标准差** | **{statistics.stdev(quality):.2f}** | {statistics.stdev(final):.2f} |")
-    lines.append(f"| **极差（max−min）** | **{max(quality) - min(quality):.2f}** | {max(final) - min(final):.2f} |")
+    lines.append(
+        f"| **标准差** | **{statistics.stdev(quality):.2f}** | {statistics.stdev(final):.2f} |"
+    )
+    lines.append(
+        f"| **极差（max−min）** | **{max(quality) - min(quality):.2f}** | {max(final) - min(final):.2f} |"
+    )
     lines.append("")
 
     # ── vs 基线对比 ──
@@ -878,9 +880,7 @@ def _write_report(
     lines.append(header)
     lines.append("|" + "---|" * (len(dim_keys) + 1))
     for key_a in dim_keys:
-        cells = " | ".join(
-            f"{matrix_scores[key_a][key_b]:.3f}" for key_b in dim_keys
-        )
+        cells = " | ".join(f"{matrix_scores[key_a][key_b]:.3f}" for key_b in dim_keys)
         lines.append(f"| {DIM_LABELS[key_a]} | {cells} |")
     lines.append("")
     lines.append(
@@ -914,9 +914,7 @@ def _write_report(
             ]
             if base_values:
                 base_top = sum(1 for v in base_values if v >= 9.99)
-        delta = (
-            f"{top - base_top:+d}" if base_top is not None else "—"
-        )
+        delta = f"{top - base_top:+d}" if base_top is not None else "—"
         lines.append(
             f"| {DIM_LABELS[key]} | {min(values):.2f} | {statistics.median(values):.2f} | "
             f"{max(values):.2f} | {max(values) - min(values):.2f} | {top}/{len(rows)} | "
@@ -936,9 +934,7 @@ def _write_report(
         f"- 词表：强词 {len(strong_words)} 词（7 子类）/ "
         f"载体词 {len(carrier_words)} 词 / 弱词 {len(weak_words)} 词"
     )
-    lines.append(
-        f"- 全部候选卖点词 **{total_words}** 个次（并集去重后按组累加）"
-    )
+    lines.append(f"- 全部候选卖点词 **{total_words}** 个次（并集去重后按组累加）")
     lines.append("")
     lines.append("| 类别 | 命中数 | 占比 |")
     lines.append("|---|---|---|")
@@ -982,12 +978,8 @@ def _write_report(
                 f"（{total_carrier / total_words * 100:.1f}%） | "
                 f"{f'{total_carrier - bc:+d}' if bc else '拆出'} |"
             )
-            lines.append(
-                f"| 弱词 | {bwk} | {total_weak} | {total_weak - bwk:+d} |"
-            )
-            lines.append(
-                f"| 未命中 | {bu} | {total_unmatched} | {total_unmatched - bu:+d} |"
-            )
+            lines.append(f"| 弱词 | {bwk} | {total_weak} | {total_weak - bwk:+d} |")
+            lines.append(f"| 未命中 | {bu} | {total_unmatched} | {total_unmatched - bu:+d} |")
     lines.append("")
     lines.append("### 未命中的词（四类都没命中）—— 词库覆盖缺口观察")
     lines.append("")
@@ -1042,18 +1034,35 @@ def _print_summary(
 def main() -> int:
     parser = argparse.ArgumentParser(description="选片八维打分 dry-run 探针")
     parser.add_argument(
+        "--root",
+        default="data",
+        type=Path,
+        help="落盘根目录（默认 data）—— 编排层传进来，与其它步骤同口径",
+    )
+    parser.add_argument(
+        "--session",
+        default=None,
+        help=(
+            "场次 ID（如 ``7716544547778398996``）—— **session 化的主入口**："
+            "质检清单读 ``data/recut/<session>/quality_checklist.json``、"
+            "dense 权威源读 ``data/sessions/<session>/segments/``、"
+            "产出落 ``data/recut/<session>/scoring/``。"
+            "⚠️ **不给则走探针期的硬编码默认路径**"
+        ),
+    )
+    parser.add_argument(
         "--checklist",
-        default="data/recut/s25/quality_checklist.json",
+        default=None,
         help="质检清单路径",
     )
     parser.add_argument(
         "--evidence",
-        default="docs/research/evidence/028-s25-full-recut",
+        default=None,
         help="dense 权威源目录",
     )
     parser.add_argument(
         "--out",
-        default="data/recut/s25/scoring",
+        default=None,
         help="产出目录",
     )
     parser.add_argument(
@@ -1080,6 +1089,25 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+
+    # ── session 化（ADR-044 决策 1）─────────────────────────────────
+    # ⚠️ **evidence 目录 = 该场次的 segments 目录**（同结构：
+    # analysis_llm.json + plan.json + transcript.json）
+    if args.session:
+        recut_dir = args.root / "recut" / args.session
+        args.checklist = args.checklist or recut_dir / "quality_checklist.json"
+        args.evidence = args.evidence or (args.root / "sessions" / args.session / "segments")
+        args.out = args.out or (recut_dir / "scoring")
+    else:
+        # ⚠️ **探针期兜底** —— 无 --session 时保留硬编码默认（探针复现用）
+        args.checklist = args.checklist or "data/recut/s25/quality_checklist.json"
+        args.evidence = args.evidence or "docs/research/evidence/028-s25-full-recut"
+        args.out = args.out or "data/recut/s25/scoring"
+        print(
+            "⚠️ 未给 --session —— 走探针期硬编码默认路径（探针复现用）",
+            file=sys.stderr,
+        )
+
     return run(args)
 
 

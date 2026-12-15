@@ -125,8 +125,7 @@ def run(
         report.warning(
             "entrypoint",
             "frames",
-            "未启用帧级信号判定（entrypoint.use_frame_signals=false）"
-            "——「起始帧非废帧」硬约束跳过",
+            "未启用帧级信号判定（entrypoint.use_frame_signals=false）——「起始帧非废帧」硬约束跳过",
         )
 
     weights = HookWeights(

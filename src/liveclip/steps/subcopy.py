@@ -241,9 +241,7 @@ def run(
     if only_styles is not None:
         wanted = set(only_styles)
         before = len(kept_groups)
-        kept_groups = tuple(
-            g for g in kept_groups if g.style_index in wanted
-        )
+        kept_groups = tuple(g for g in kept_groups if g.style_index in wanted)
         if not kept_groups:
             raise HardFailure(
                 f"only_styles={sorted(wanted)} 指定的组**一个都不在可产出的组里**"
@@ -306,9 +304,7 @@ def run(
     # §2 = 错词→正词映射；§4.5 = **禁词表**（只列词，无映射）。
     # ⇒ 绝不能把禁词喂进 `correct_text`（会把「爆款」当错词换掉）。
     # ⚠️ **同一份文档路径**（`cfg.glossary_path`）—— §4.5 与 §2 在同一个 md 里。
-    cover_forbidden = load_cover_forbidden(
-        Path(cfg.glossary_path) if cfg.glossary_path else None
-    )
+    cover_forbidden = load_cover_forbidden(Path(cfg.glossary_path) if cfg.glossary_path else None)
 
     if dry_run:
         # ⚠️ **dry-run 也覆盖封面禁词**（prompt §13.2 第 4 条）——
@@ -466,8 +462,7 @@ def run(
                 report.warning(
                     "subcopy",
                     f"style_{material.style_index}",
-                    f"输出被上限 {cfg.max_tokens} 截断（finish_reason=length）"
-                    " —— 该值偏小",
+                    f"输出被上限 {cfg.max_tokens} 截断（finish_reason=length） —— 该值偏小",
                     finish_reason=usage.finish_reason,
                     max_tokens=cfg.max_tokens,
                     reasoning_effort=cfg.reasoning_effort or "max(默认)",
@@ -512,9 +507,7 @@ def run(
         # ⇒ 只纠错**特有词**（LLM 产出的那一个）。
         fixed_specific = ""
         if generated.specific_tag:
-            fixed_map, tag_hits = apply_term_fixes(
-                {"hashtag": generated.specific_tag}, glossary
-            )
+            fixed_map, tag_hits = apply_term_fixes({"hashtag": generated.specific_tag}, glossary)
             fixed_specific = fixed_map["hashtag"]
             fixes = fixes + tag_hits
         fixed_tags = list(merge_hashtags(fixed_specific, hashtag_base))

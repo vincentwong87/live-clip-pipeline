@@ -81,6 +81,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--only", default=None, help="只处理某一条（台账 key，如 20261207@1153.000）"
     )
     parser.add_argument(
+        "--max-items",
+        default=0,
+        type=int,
+        help=(
+            "**最多处理几条**（成本闸门）—— 真提交 8 豆/条，几十组全提交就是几百豆。"
+            "0 = 不限（生产默认）。编排层验证跑用小值"
+        ),
+    )
+    parser.add_argument(
         "--style-index",
         default=None,
         type=int,
@@ -258,6 +267,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"文案来源 {copy_path}（{len(copy_index)} 条索引）")
 
     print(f"模式：{'DRY-RUN（不提交、不扣费）' if dry_run else '⚠️ 真提交（8 豆/条，不可退）'}")
+    # ⚠️ **条数上限（成本闸门）** —— 真提交是 8 豆/条，几十组一次全提交
+    # 就是几百豆。默认 0 = 不限（生产默认），编排层/验证跑用小值控成本。
+    if args.max_items and args.max_items > 0 and len(items) > args.max_items:
+        print(
+            f"⚠️ 条数上限：只处理前 {args.max_items} 条（共 {len(items)} 条，"
+            f"真提交每条 8 豆 ⇒ 约 {args.max_items * 8} 豆）"
+        )
+        items = items[: args.max_items]
     print(f"待处理 {len(items)} 条 ｜ 输出目录 {out_dir}")
     if dry_run:
         print("（加 --submit 才会真提交）")
@@ -418,7 +435,7 @@ def _load_items_from_recut(
 
     | 字段 | 来源 |
     |---|---|
-    | ``clip`` | ``<recut>/group<NN>_素材.mp4``（选片产物） |
+    | ``clip`` | ``<recut>/trimmed/group<NN>_精剪.mp4``（精剪成片，ADR-044 步骤序）→ 缺失时回落 ``<recut>/group<NN>_素材.mp4``（粗剪素材） |
     | ``ledger_key`` | ``<session>@<start:.3f>`` —— **与 ``run_cover.py`` 同口径** |
     | ``style_index`` | 组号（= ``quality_score.json`` 的 ``group_id``） |
     | ``style_code`` | ``match/match_result.json`` 里 ``confirmed`` 的款号 —— **回绑** |
@@ -455,7 +472,12 @@ def _load_items_from_recut(
         if group_id <= 0:
             continue
         start = float(row.get("start", 0.0) or 0.0)
-        clip = recut_dir / f"group{group_id:02d}_素材.mp4"
+        # ⚠️ **优先用精剪成片**（ADR-044 决策 1 步骤序：trim15+concat 在
+        # package 之前 ⇒ package 的输入应该是精剪后的成片，不是粗剪素材）。
+        # 没有精剪成片才回落到组素材（**不编造**）。
+        clip = recut_dir / "trimmed" / f"group{group_id:02d}_精剪.mp4"
+        if not clip.exists():
+            clip = recut_dir / f"group{group_id:02d}_素材.mp4"
         if not clip.exists():
             print(f"⚠️ 跳过 group{group_id:02d}：组素材不存在 {clip}")
             continue

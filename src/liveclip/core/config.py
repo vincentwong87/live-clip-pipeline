@@ -712,6 +712,43 @@ class TrimConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class Trim15ConcatConfig:
+    """阶段 2 · 形态侧：**组内 Top3 卖点 × 15s 精剪 + concat**（ADR-028 转正）。
+
+    ⚠️ **这是「组素材 → 精剪成片」这一步** —— 输入是
+    ``data/recut/<session>/group<NN>_素材.mp4``（recut_candidates 的产出），
+    输出是 ``data/recut/<session>/trimmed/group<NN>_精剪.mp4``。
+
+    :param enabled: **特性开关**（Q-3）。关掉时步骤直接跳过。
+    :param window_seconds: 单个卖点的**精剪窗口长度**（秒）。
+        ADR-028 决策 1 = **15s**（Top3 × 15s 拼接成 ~45s）。
+    :param max_seconds: 吸附句边界后的**软上限**（秒）—— 超出的部分从尾部砍。
+        ⚠️ **不硬砍到 15s** —— 吸附是为了不切断话，宁可略长。
+    :param top_selling_points: 每组取**几个**卖点做精剪（Top-N）。
+        ⚠️ **与 ``subcopy`` 的 Top-N 同口径**（都是 3）—— 文案覆盖的卖点
+        与成片聚焦的卖点**必须一致**，否则文案说的东西不在成片里。
+    :param group_gap_seconds: 切组的 gap 阈值（秒）。⚠️ **必须与
+        ``subcopy`` / ``recut_candidates`` 完全一致** —— 切组口径不同 ⇒
+        组号错位 ⇒ 精剪到别的组的区间。
+    :param max_group_duration: 单条成片时长上限 N（秒，unit 口径）。
+        ⚠️ **同样必须与 subcopy / recut_candidates 一致**（同上）。
+    :param preset: ffmpeg 编码预设
+    :param crf: ffmpeg 质量参数
+    :param reencode: True = 重编码（GOP 对齐可靠，RES-023 §2.3 实测必须）
+    """
+
+    enabled: bool = True
+    window_seconds: float = 15.0
+    max_seconds: float = 30.0
+    top_selling_points: int = 3
+    group_gap_seconds: float = 50.0
+    max_group_duration: float = 60.0
+    preset: str = "veryfast"
+    crf: int = 20
+    reencode: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class UploadConfig:
     """环节 5：上传准备（ADR-015）。
 

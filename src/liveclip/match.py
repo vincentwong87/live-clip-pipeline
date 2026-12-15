@@ -977,8 +977,7 @@ def call_llm_with_usage(
     if reasoning_effort is not None:
         if reasoning_effort not in REASONING_EFFORTS:
             raise MatchError(
-                f"reasoning_effort={reasoning_effort!r} 非法，"
-                f"可选：{'/'.join(REASONING_EFFORTS)}"
+                f"reasoning_effort={reasoning_effort!r} 非法，可选：{'/'.join(REASONING_EFFORTS)}"
             )
         body["reasoning_effort"] = reasoning_effort
     try:
@@ -1016,9 +1015,7 @@ def call_llm_with_usage(
     # 真跑实测（RES-019 / copy_usage.json）：嵌套路径能取到非零值 ⇒
     # MiniMax-M4 至少这一版是嵌套返回。但**不排除**换模型/换版本后变顶层。
     completion_details = usage_dict.get("completion_tokens_details")
-    completion_details = (
-        completion_details if isinstance(completion_details, dict) else {}
-    )
+    completion_details = completion_details if isinstance(completion_details, dict) else {}
     prompt_details = usage_dict.get("prompt_tokens_details")
     prompt_details = prompt_details if isinstance(prompt_details, dict) else {}
     reasoning_tokens = int(completion_details.get("reasoning_tokens", 0) or 0)

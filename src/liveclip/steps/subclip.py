@@ -225,9 +225,7 @@ def run(
                     "dense_ranges": len(dense_spans),
                     "subclips": len(records),
                     "merged_subclips": sum(1 for r in records if r["merged"]),
-                    "cross_segment_subclips": sum(
-                        1 for r in records if len(r["segment_ids"]) > 1
-                    ),
+                    "cross_segment_subclips": sum(1 for r in records if len(r["segment_ids"]) > 1),
                     "dropped": len(result.dropped),
                     "total_seconds": round(
                         sum(r["duration"] for r in records),
