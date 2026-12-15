@@ -231,6 +231,18 @@ def main(argv: list[str] | None = None) -> int:
         args.root, args.session, args.recut_session
     )
 
+    # ⚠️ **款号从 match_result.json 回绑**（同 package 口径）——
+    # copy.json 的 style_code 是空的（款号是**禁传字段**，模型不接触）。
+    # 不回绑 ⇒ cover 的 sku 恒空 ⇒ `--vision` 全跳（2026-12-15 实测）。
+    matched_skus: dict[int, str] = (
+        _matched_skus(args.root / "recut" / args.recut_session) if args.recut_session else {}
+    )
+    # ⚠️ **封面帧秒数也从 match_result.json 回绑**（match 三合一之一）——
+    # llm 档模型给出 cover_sec；manual 档没有 ⇒ 必须人传 --cover-sec。
+    matched_cover_secs: dict[int, float] = (
+        _matched_cover_secs(args.root / "recut" / args.recut_session) if args.recut_session else {}
+    )
+
     targets: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for _style_index, copy_item in sorted(copies.items()):
         key = f"{args.session}@{float(copy_item.get('start', 0.0)):.3f}"
@@ -251,9 +263,31 @@ def main(argv: list[str] | None = None) -> int:
             # ⚠️ **优先用精剪成片**（ADR-044 步骤序：trim15+concat 在 cover 之前）
             # —— 封面应从**最终成片**抽帧，不是粗剪素材。缺失才回落素材。
             recut_dir = args.root / "recut" / args.recut_session
-            trimmed = recut_dir / "trimmed" / f"group{int(_style_index):02d}_精剪.mp4"
+            trimmed_dir = recut_dir / "trimmed"
+            trimmed = trimmed_dir / f"group{int(_style_index):02d}_精剪.mp4"
             raw_clip = recut_dir / f"group{int(_style_index):02d}_素材.mp4"
-            style["path"] = str(trimmed if trimmed.exists() else raw_clip)
+            if trimmed_dir.exists():
+                # trim15 跑过 ⇒ 只用精剪成片（没有 = 该组被跳过 ⇒ 不出封面）
+                if not trimmed.exists():
+                    continue
+                style["path"] = str(trimmed)
+            else:
+                style["path"] = str(raw_clip)
+        sku_for_style = str(matched_skus.get(_style_index, "") or "") or str(
+            copy_item.get("style_code", "") or ""
+        )
+        style["sku"] = sku_for_style
+        style["cover_sec"] = matched_cover_secs.get(_style_index)
+        # ⚠️ **--vision 下只处理有商品图的条目**（2026-12-15 实测）：
+        # `--vision` 的双图识别以商品图作平面细节来源，没商品图（sku 空 /
+        # 图库无图）⇒ 整条 `_handle_one` 抛错 ⇒ cover 整体退 1。
+        # 而**无 sku 是常态**（match top_n=7，41 组里只有 7 组有 sku）
+        # ⇒ 跳过并提示（**不静默**），不让单条拖垮整条链。
+        if args.vision:
+            _sku = args.sku or sku_for_style
+            if resolve_cover_reference(_sku, args.color) is None:
+                print(f"⚠️ 跳过 {key}：无商品图（sku={_sku or '空'}）—— --vision 需要商品图")
+                continue
         targets.append((key, style, copy_item))
 
     if not targets:
@@ -280,9 +314,9 @@ def main(argv: list[str] | None = None) -> int:
                 cover_override=args.cover,
                 kaipai_session=args.kaipai_session,
                 dry_run=args.dry_run,
-                sku=args.sku,
+                sku=str(style.get("sku", "") or "") or args.sku,
                 color=args.color,
-                cover_sec=args.cover_sec,
+                cover_sec=args.cover_sec if args.cover_sec is not None else style.get("cover_sec"),
                 cfg=cfg,
                 vision=args.vision,
                 torso_frames=args.torso_frames,
@@ -541,6 +575,63 @@ def _resolve_clip(raw_path: str, root: Path) -> Path:
         if option.exists():
             return option
     return options[0]
+
+
+def _matched_cover_secs(recut_dir: Path) -> dict[int, float]:
+    """读匹配结果 → ``{组号: 封面帧秒数}``（match 三合一之一，llm 档产出）。
+
+    ⚠️ 只认 ``cover_sec`` 非空的行（manual 档没有 ⇒ 空 dict ⇒ 必须人传 --cover-sec）。
+    """
+    path = recut_dir / "match" / "match_result.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[int, float] = {}
+    for row in payload.get("groups", []) or []:
+        if not isinstance(row, dict):
+            continue
+        raw = row.get("cover_sec")
+        if raw is None:
+            continue
+        try:
+            out[int(row["group_id"])] = float(raw)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _matched_skus(recut_dir: Path) -> dict[int, str]:
+    """读匹配结果 → ``{组号: 款号}``（**与 ``run_package._matched_skus`` 同口径**）。
+
+    ⚠️ 只认 ``confirmed`` —— ``manual_pending`` / ``no_match`` 都不算归属（**不猜**）。
+    """
+    path = recut_dir / "match" / "match_result.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[int, str] = {}
+    for row in payload.get("groups", []) or []:
+        if not isinstance(row, dict):
+            continue
+        assignment = row.get("assignment") or {}
+        if not isinstance(assignment, dict):
+            continue
+        if assignment.get("status") != "confirmed":
+            continue
+        sku = str(assignment.get("sku", "") or "").strip()
+        if not sku:
+            continue
+        try:
+            out[int(row["group_id"])] = sku
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
 
 
 def _load_copy(path: Path) -> dict[int, dict[str, Any]]:

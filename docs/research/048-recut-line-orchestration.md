@@ -209,9 +209,148 @@ match 步命令带 `--apply-labels '{"group01":"101-25B31"}'`，**不再停款�
 
 ---
 
-## §5. 端到端真跑（llm 档）
+## §5. 端到端真跑（llm 档）—— 踩了 4 个真 bug + 1 个外部约束
 
-见 §6。
+### 5.1 第一次：MiniMax 429（Token Plan 用量上限）
+
+subcopy 跑到一半卡住 22 分钟 0 组完成。独立探测确认：
+
+```
+HTTP 429 {"type":"error","error":{"type":"rate_limit_error",
+"message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)","http_code":"429"}}
+```
+
+⚠️ **subcopy 失败不退出**（`failed += 1; continue`）⇒ 41 组每组 2 次尝试 + 60s 退避
+⇒ 要白等 ~42 分钟才全失败（`copy.json` 只在**成功**时增量落盘 ⇒ 0 成功 = 无文件）。
+⇒ **已停掉**（不是代码 bug，是**外部额度约束**）。额度恢复后重跑成功。
+
+### 5.2 subcopy / scoring / match（llm 档）全部通过 ✅
+
+| 步 | 退出码 | 结果 |
+|---|---|---|
+| subcopy | 0 | **32 条文案**（44 次调用 / 224s / 104,836 token；9 个组校验失败；孤组 2 个丢弃） |
+| scoring | 0 | quality_score.json（41 条候选，Top10 组号 [3,24,25,28,15,17,19,35,12,11]） |
+| match（llm 档） | 0 | **确认 7 组，7/7 `video_description` 非空** ✅（ADR-043 接线验证点） |
+
+match llm 档的款号 + 画面描述（节选）：
+
+| 组 | 款号 | video_description（节选） |
+|---|---|---|
+| 3 | 706-G-3105 | 米白色长袖衬衫式上衣，面料轻薄带柔和光泽，浅杏色/浅金色抽象花卉枝叶纹… |
+| 17 | 101-25C10 | 红色长袖开衫式外套，正面黑色竹枝竹叶纹样印花… |
+| 19 | 101-25C10 | 红色中式上衣，黑色竹枝/竹叶纹样，黑色领口/门襟/袖口… |
+| 15 | 101-25C23 | 黑色长款 A 字/百褶半身裙，缎面光泽，蓝色波浪及植物状纹样… |
+| 28 | 101-ZLC26506/ZLC26505 | 紫粉灰蓝色调短袖上衣+长裤套装，菱形几何格纹… |
+
+⚠️ **发现（待查，非本轮范围）**：`group 24` 与 `group 25` **同为 101-26A35** 都留了
+`confirmed` —— **`_dedup_by_sku` 似乎没把同款去掉**。交 02/后续确认。
+
+### 5.3 🔴 Bug 3：trim15concat 切了**局部素材**（时间轴不一致）⇒ 27/41 组空文件
+
+**现象**：`trim15concat` 退出码 1，日志 `拼接失败（退出码 234）` + ffmpeg 报
+`Output file does not contain any stream`；**27/41 组失败，14 组「成功」但 bytes=261（空容器）**。
+
+**根因**：`group<NN>_素材.mp4` 是「多个 unit **去静音**后 concat」的局部素材
+（实测 group 1 素材 83.1s vs 组区间 31.4s）⇒ **内部时间轴 ≠ 全局时间轴**。
+而 trim15 的窗口是**全局绝对秒**（卖点词 → 句子 → 全局秒）⇒ 拿全局时间去切
+局部素材 ⇒ 越界 ⇒ 切出空文件。
+
+**修法**：切片来源改**源视频** `sessions/<id>/raw/<id>.mp4`（全局时间轴）。
+与 RES-023 的 A/B 口径一致（「原始回放直切 [551.37, 645.21]」）。
+
+**验证**：改后 trim15concat 退出码 0 → 成功 39 / 失败 0 / 跳过 2。
+
+### 5.4 🔴 Bug 4：吸附句首越界 ⇒ 组被整个丢掉（clamp 回退）
+
+**现象**：修完 Bug 3 后，`group 1` / `group 10` 报「精剪窗口 clamp 到组区间后为空 —— 跳过」。
+
+**根因**：`_snap_start` 把窗口起点吸到「上一句句首」，而 transcript 句子粒度很粗
+（实测 37s/句）⇒ 整个窗口落到组外（group 1：snapped 337.05–367.05 全在组区间
+[374.5,405.9] 之前）。**不 clamp 会把别的组的内容剪进成片**（张冠李戴）。
+
+**修法**：clamp × 2 层 ——
+1. snapped 窗口先 clamp 到 `[group.start, group.end]`；
+2. **若整个窗口越界 ⇒ 回落到吸附前的 `source_start/source_end`**（它在组内）再 clamp；
+3. clamp 后 `< 0.5s` 的段丢弃。
+
+### 5.5 🔴 Bug 5：package 回落粗剪素材 ⇒ 开拍报 `Invalid video file`
+
+**现象**：`package` 退出码 1，第一条 `smartedit 失败（退出码 1）`：
+`{"code":1002,"message":"Invalid video file: Expected a real video, not an image or audio file."}`
+
+**根因**：上一版把「没有精剪成片 ⇒ **回落粗剪素材**（83s/80MB）」当兜底 ——
+而粗剪素材被开拍判为非法视频；且「没有精剪成片 = 该组被 trim15 跳过 ⇒ **本来就不该出片**」。
+
+**修法**：`trimmed/` 目录**存在** ⇒ **只用精剪成片**（没有就跳过，**不回落**）；
+`trimmed/` 不存在（没跑过 trim15）⇒ 才回落粗剪素材（1.0 兜底）。
+`run_cover.py` 同改。
+
+**验证**：改后 `@374.500` / `@502.100` 两条**包装成功** ✅。
+
+### 5.6 新增 `--skip-existing`（package 幂等）+ `--wait-timeout` 透传
+
+**问题**：`package` **不幂等**（已出片不会跳过）⇒ 重跑会重复烧 **8 豆/条**；
+且某条 `smartedit` 超时（600s ⇒ 实测 8 分钟/条，第 3 条撞 600s）。
+
+**加**：
+- `run_package.py --skip-existing`：已出片（`_packaged/<ledger_key>.mp4`）不再提交；
+- `run_batch.py --skip-existing` / `--wait-timeout` 透传给 package；
+- `--max-items` 在 `--skip-existing` **之后**截断（跳过已出片再数条数）。
+
+### 5.7 cover 阶段两个 bug（llm 档真跑到 cover 才暴露）
+
+**状态**：package 3 条成片成功（`@374.5` / `@502.1` / `@551.4`）；卡在 cover，**外部 429
+（Token Plan 用量上限）**—— 修复已就位，等额度恢复真跑。
+
+#### 🔴 Bug 6：cover 不回绑款号 / cover_sec ⇒ `--vision` 全跳或硬失败
+
+| 现象 | 根因 |
+|---|---|
+| `cover` 退 1：`❌ @374.500：--vision 需要商品图（sku 在图库有图）` | `run_cover` 的 sku 只来自 CLI `--sku`；**copy.json 的 `style_code` 是空的**（款号是禁传字段）⇒ 没回绑 `match_result.json` ⇒ sku 恒空（同 `run_package._matched_skus` 逻辑，cover 缺） |
+| 回绑 sku 后：`❌ 人台帧位置越界：sec=48.000，片长 46.100s` | 又两个原因（下面 5.8） |
+
+**修法**（`run_cover.py`）：
+- 新增 `_matched_skus(recut_dir)`（与 `run_package._matched_skus` 同口径，只认 `confirmed`）
+- 新增 `_matched_cover_secs(recut_dir)`（读 `match_result.json` 的 `cover_sec`）
+- `--vision` 下**没有商品图的条目 ⇒ 跳过并提示（不静默、不 fail）** —— 无 sku 是常态
+  （match `top_n=7`，41 组里只有 7 组有 sku），单条不能拖垮整条链
+- 有 sku 的 4 条进入 targets，1 条 `cover_sec` 越界（下一条）
+
+#### 🔴 Bug 7：`run_batch` 没给 cover 传 `--mode` ⇒ 覆盖走 manual 却拿 llm 档的秒数
+
+**根因**：`run_cover.py --mode` 默认 `manual`（help 里写「**跟 match 档的 mode 走**」T46）；
+`run_batch` 的 cover_argv **没传 `--mode`** ⇒ 覆盖恒 manual。而 config `match.mode=llm` 时：
+
+| 量 | 坐标系 |
+|---|---|
+| match `cover_sec` | `frame_no_to_sec(cover_frame, frame_interval)` → 相对**粗剪素材** `group<NN>_素材.mp4`（83s，去静音 concat 的局部时间轴） |
+| cover manual 档 `cover_sec` 期望 | 相对**精剪成片** `trimmed/group<NN>_精剪.mp4`（46.1s，全局时间轴切段） |
+
+⇒ match 的 48.0 喂给 46.1s 的精剪成片 ⇒ 越界；**且即便不越界也是张冠李戴**
+（不同时间轴，指向另一段画面）。**与 5.3 的 trim15 是同一类病：时间轴不一致**。
+
+**修法**：`run_batch` 的 cover_argv 加 `--mode <match 档>`（用已有 `_match_mode(config)`），
+**recut 线与 preselect 线都传**。llm 档 ⇒ cover 的 `locate_torso_frame(mode="llm")`
+**对精剪成片自己抽帧**拼网格 → M4 挑人台帧 ⇒ 时间轴自动对齐，**不再用 cover_sec**。
+
+**⚠️ 另记**：`run_cover.py` 的 `dry_run` 在 LLM 调用**之后**才 return ⇒ **llm 档 dry-run 也扣 M4**
+（`locate_torso_frame` + `extract_visual_attrs` 两次调）—— dry-run 不省钱，别指望它试 llm 档。
+
+### 5.8 最终结果（截至 14:16）
+
+| 步 | 结果 |
+|---|---|
+| recut_candidates | ✅ 0（41 组素材 + 质检清单） |
+| subcopy | ✅ 0（32 条文案 / 44 次调用 / 224s） |
+| scoring | ✅ 0（quality_score.json） |
+| match（llm） | ✅ 0（7 组 confirmed，7/7 `video_description` 非空） |
+| trim15concat | ✅ 0（修完后 39 成功 / 0 失败 / 2 跳过） |
+| package | ✅ 0（3 条成片：@374.5 / @502.1 / @551.4） |
+| cover | ⏸ **卡 429**（修完 Bug 6/7 待额度恢复真跑） |
+| upload_prepare【关口2】 | ⏸ 未到 |
+
+**外部阻塞**：MiniMax `HTTP 429 rate_limit_error 已达到 Token Plan 用量上限 (2056)`
+（14:0x 与 14:16 两次实测均 429）。**非代码卡住**，额度恢复后 `--resume-from cover` 续跑。
 
 ---
 

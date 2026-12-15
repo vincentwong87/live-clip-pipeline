@@ -81,6 +81,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--only", default=None, help="只处理某一条（台账 key，如 20261207@1153.000）"
     )
     parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help=(
+            "**幂等跳过**：已出片的条目（_packaged/<ledger_key>.mp4 已存在）不再重复提交。"
+            "⚠️ 默认 False —— 真提交 8 豆/条，重跑不跳过会重复烧豆"
+        ),
+    )
+    parser.add_argument(
         "--max-items",
         default=0,
         type=int,
@@ -265,6 +273,23 @@ def main(argv: list[str] | None = None) -> int:
 
         copy_index = load_copy_index(copy_path)
         print(f"文案来源 {copy_path}（{len(copy_index)} 条索引）")
+
+    # ⚠️ **幂等跳过**（--skip-existing）：已出片的条目不再重复提交（8 豆/条）
+    if args.skip_existing and out_dir.exists():
+        kept_items = []
+        skipped_n = 0
+        for item in items:
+            lk = str(item.get("ledger_key", "") or "")
+            if lk and (out_dir / f"{lk}.mp4").exists():
+                skipped_n += 1
+                continue
+            kept_items.append(item)
+        if skipped_n:
+            print(f"⏭  跳过 {skipped_n} 条已出片（--skip-existing）")
+        items = kept_items
+        if not items:
+            print("全部条目已出片 —— 无需提交")
+            return EXIT_OK
 
     print(f"模式：{'DRY-RUN（不提交、不扣费）' if dry_run else '⚠️ 真提交（8 豆/条，不可退）'}")
     # ⚠️ **条数上限（成本闸门）** —— 真提交是 8 豆/条，几十组一次全提交
@@ -472,15 +497,22 @@ def _load_items_from_recut(
         if group_id <= 0:
             continue
         start = float(row.get("start", 0.0) or 0.0)
-        # ⚠️ **优先用精剪成片**（ADR-044 决策 1 步骤序：trim15+concat 在
-        # package 之前 ⇒ package 的输入应该是精剪后的成片，不是粗剪素材）。
-        # 没有精剪成片才回落到组素材（**不编造**）。
-        clip = recut_dir / "trimmed" / f"group{group_id:02d}_精剪.mp4"
-        if not clip.exists():
+        # ⚠️ **trimmed/ 存在 ⇒ 只用精剪成片**（ADR-044 步骤序：trim15+concat
+        # 在 package 之前）。**没有精剪成片 = 该组被 trim15 跳过 ⇒ 不出片**
+        # （不回落到粗剪素材 —— 实测：回落会让开拍报
+        # "Invalid video file: Expected a real video"，且该组本来就不该出）。
+        trimmed_dir = recut_dir / "trimmed"
+        if trimmed_dir.exists():
+            clip = trimmed_dir / f"group{group_id:02d}_精剪.mp4"
+            if not clip.exists():
+                print(f"⚠️ 跳过 group{group_id:02d}：无精剪成片 {clip}")
+                continue
+        else:
+            # 没跑过 trim15concat ⇒ 回落粗剪素材（1.0 兜底）
             clip = recut_dir / f"group{group_id:02d}_素材.mp4"
-        if not clip.exists():
-            print(f"⚠️ 跳过 group{group_id:02d}：组素材不存在 {clip}")
-            continue
+            if not clip.exists():
+                print(f"⚠️ 跳过 group{group_id:02d}：组素材不存在 {clip}")
+                continue
         # ⚠️ **区间口径自检** —— copy.json 的 start 必须等于打分产物的
         # ``group_range[0]``。不一致说明两份产物不是同一轮口径 ⇒ 不打包
         # （**不猜**）。

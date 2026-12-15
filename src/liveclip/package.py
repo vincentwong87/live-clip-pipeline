@@ -706,11 +706,16 @@ def package_clip(
         )
 
     # ── ① smartedit（这一步开始扣费）──────────────────────────────────
+    # ⚠️ **submit 的 timeout 也用 wait_timeout** —— 实测提交阶段（上传 + 服务端
+    # 开工）也可能超过默认 600s（8 分钟/条：13:38 → 13:46 → 第 3 条撞 600s
+    # 被 `_run_cli` 杀掉 ⇒ 日志「CLI 超时（600.0s）：kaipai smartedit」）。
+    # 只调 --wait-timeout 不覆盖这一步 ⇒ 必须一起传。
     session_id, task_ids = submit_smartedit(
         clip,
         enable_quick_cut=enable_quick_cut,
         lang=lang,
         template_material_id=template_material_id,
+        timeout=wait_timeout,
     )
     # submit_smartedit 在非 dry-run 时保证有 session_id（无则抛错）
     assert session_id is not None

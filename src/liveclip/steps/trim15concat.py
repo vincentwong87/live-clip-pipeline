@@ -13,6 +13,7 @@ data/recut/<id>/group<NN>_素材.mp4               ← recut_candidates 的组�
   │ ④ 切段 + concat → 精剪成片
   ▼
 data/recut/<id>/trimmed/group<NN>_精剪.mp4        ← 精剪成片（package 的输入）
+   ⚠️ **切片来源 = 源视频**（全局时间轴）—— 不是 group<NN>_素材.mp4（局部时间轴）
 data/recut/<id>/trimmed/trim_report.json         ← 每组的窗口/时长留痕
 ```
 
@@ -32,6 +33,7 @@ dense 区间**时，滑出来的三个窗口**两两重叠**（两个完全相�
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -161,6 +163,16 @@ def run(
     out_dir = recut_dir / TRIMMED_DIR_REL
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # ⚠️ **切片来源 = 源视频**（不是 ``group<NN>_素材.mp4``）。
+    # 原因（2026-12-15 实测修）：组素材是「多个 unit 去静音后 concat」的
+    # 局部素材 —— **内部时间轴 ≠ 全局时间轴**（既拼接又裁静音）。
+    # 而 trim15 的窗口是**全局绝对秒**（卖点词 → 句子 → 全局秒）⇒
+    # 拿全局时间去切局部素材 ⇒ 越界 ⇒ 切出 261 字节空 mp4（27/41 组失败）。
+    # ⇒ 按 RES-023 的 A/B 口径，直接从**源视频**按全局时间切。
+    source = ws.raw / f"{ws.session_id}.mp4"
+    if not source.exists():
+        raise HardFailure(f"缺少源视频 {source}。请先跑 download 步骤")
+
     sentence_tuples = _sentences_as_tuples(sentences)
     rows: list[dict[str, Any]] = []
     succeeded = 0
@@ -169,17 +181,8 @@ def run(
 
     for group in kept_groups:
         style_index = group.style_index
-        material = recut_dir / f"group{style_index:02d}_素材.mp4"
+        material = source  # ⚠️ 源视频（全局时间轴）—— 不是局部组素材
         dest = out_dir / f"group{style_index:02d}_精剪.mp4"
-
-        if not material.exists():
-            report.warning(
-                "trim15concat",
-                f"group{style_index:02d}",
-                f"组素材不存在，跳过：{material}",
-            )
-            skipped += 1
-            continue
 
         # ── Top3 卖点（口径同 subcopy）────────────────────────────────
         try:
@@ -213,6 +216,23 @@ def run(
             window_seconds=cfg.window_seconds,
             max_seconds=cfg.max_seconds,
         )
+        # ⚠️ **吸附越界的回落** —— 句子粒度可能很长（实测 37s/句），
+        # `_snap_start` 把起点吸到句首后**整个窗口落到组外**（实测 group 1：
+        # snapped 337.05-367.05 全在组区间 [374.5,405.9] 之前）。
+        # ⇒ 该卖点的窗口整体越界时，**回落到吸附前的 source 窗口**
+        # （source 在组内），而不是把该组整个丢掉。
+        adjusted = []
+        for trim in plan_obj.trims:
+            s, e = trim.start, trim.end
+            if e <= group.start or s >= group.end:
+                s, e = trim.source_start, trim.source_end
+            s = max(s, group.start)
+            e = min(e, group.end)
+            if e - s >= 0.5:
+                adjusted.append(dataclasses.replace(trim, start=s, end=e))
+        if adjusted:
+            plan_obj = dataclasses.replace(plan_obj, trims=tuple(adjusted))
+
         parts = split_trim_ranges(plan_obj.trims, sentence_tuples)
         if not parts:
             report.warning(
@@ -222,6 +242,25 @@ def run(
             )
             skipped += 1
             continue
+
+        # ⚠️ **clamp 到组区间** —— 吸附句首可能回溯到组外（实测：组1 起点
+        # 374.5 被 `_snap_start` 吸到前一句句首 337.05，越出组区间 37s）
+        # ⇒ 不 clamp 就会把**别的组的内容**剪进成片（张冠李戴）。
+        clamped: list[tuple[float, float]] = []
+        for start, end in parts:
+            s = max(start, group.start)
+            e = min(end, group.end)
+            if e - s >= 0.5:  # 太短（被 clamp 截没）就不要了
+                clamped.append((s, e))
+        if not clamped:
+            report.warning(
+                "trim15concat",
+                f"group{style_index:02d}",
+                f"精剪窗口 clamp 到组区间 [{group.start:.1f}, {group.end:.1f}] 后为空 —— 跳过",
+            )
+            skipped += 1
+            continue
+        parts = tuple(clamped)
 
         row = _cut_and_concat(
             material=material,

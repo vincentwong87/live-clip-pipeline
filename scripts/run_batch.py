@@ -161,6 +161,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help=(
+            "**透传 package 的幂等跳过**：已出片的条目不再重复提交（8 豆/条）——"
+            "重跑/续跑时避免重复烧豆"
+        ),
+    )
+    parser.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=None,
+        help="**透传 package 的等待超时**（秒）—— smartedit 排队久时可调大（默认 600）",
+    )
+    parser.add_argument(
         "--max-items",
         default=0,
         type=int,
@@ -564,6 +578,10 @@ def _recut_tail(
         package_argv.append("--submit")
     if args.max_items and args.max_items > 0:
         package_argv += ["--max-items", str(args.max_items)]
+    if getattr(args, "skip_existing", False):
+        package_argv.append("--skip-existing")
+    if getattr(args, "wait_timeout", None):
+        package_argv += ["--wait-timeout", str(args.wait_timeout)]
 
     cover_argv = [
         "scripts/run_cover.py",
@@ -576,6 +594,11 @@ def _recut_tail(
         "--recut-session",
         session,
         "--vision",
+        # ⚠️ **--mode 必须跟 match 档走**（T46 / 2026-12-15 实测）：
+        # 不传 ⇒ cover 默认 manual ⇒ 拿 match（llm 档）按**粗剪素材**帧号
+        # 换算的 cover_sec 去**精剪成片**抽帧 ⇒ 越界/张冠李戴。
+        "--mode",
+        _match_mode(str(args.config)),
     ]
     if args.category:
         cover_argv += ["--category", args.category]
@@ -729,10 +752,15 @@ def _preselect_tail(
         package_argv.append("--submit")
     if args.max_items and args.max_items > 0:
         package_argv += ["--max-items", str(args.max_items)]
+    if getattr(args, "skip_existing", False):
+        package_argv.append("--skip-existing")
+    if getattr(args, "wait_timeout", None):
+        package_argv += ["--wait-timeout", str(args.wait_timeout)]
 
     cover_argv = ["scripts/run_cover.py", "--root", root, "--session", session]
     if args.category:
         cover_argv += ["--category", args.category]
+    cover_argv += ["--mode", _match_mode(str(args.config))]
     if args.max_items and args.max_items > 0:
         cover_argv += ["--max-items", str(args.max_items)]
 

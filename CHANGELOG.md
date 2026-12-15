@@ -5,6 +5,8 @@
 > 单日条目 >8 条 → 合并成功能级描述，不逐文件罗列。
 
 ## 2026-12-15
+- **recut 线真跑修复（RES-048 §5，03）**：面向 llm 档端到端真跑踩到并修掉 5 个 bug —— ① `trim15concat` 切局部素材（`group<NN>_素材.mp4` 去静音 concat 的局部时间轴）⇒ 27/41 组空 mp4，改切**源视频**全局时间轴；② `_snap_start` 吸附句首越界 ⇒ **回落到 source 窗口**再 clamp 到组区间；③ `package`/`cover` 回落粗剪素材被开拍判 `Invalid video file`（code 1002）⇒ `trimmed/` 存在时**只用精剪成片**、被跳过的组不出片；④ `package` 不幂等 + submit 超时写死 600s ⇒ 新增 `--skip-existing` / submit 也用 `wait_timeout`；⑤ `run_cover` 回绑 match 的 sku/cover_sec + `run_batch` 给 cover 传 `--mode`（跟 match 档走，修「粗剪帧号秒数喂精剪成片越界」）。真跑到 package 3 条成片（@374.5/@502.1/@551.4），cover 段被外部 429（Token Plan 用量上限）卡住。
+- **STD-007 补 §3.3「事前少读」（02）**：查 03 会话 `ec7c0810` 定位「又吃 60% 额度」根因——上下文膨胀漏算了第三个来源「工具返回（读文件全文）」，实测读几十个文件全文 33 分钟涨 14 万 token。补硬规则：读文件先 grep/head 定位再 Read 关键行（不回显全文）、02 写 prompt 精确指路（读 X 文件 Y 章节）、大块读取派子代理隔离、**02 调研必产定位**（「不知道看哪儿」是 02 调研没做完，不是任务性质问题）。§0/§5 模板/§6 同步。
 - **2.0 recut 选片线进编排层（ADR-044 / RES-048，03）**：新增 `--line {recut,preselect}`（**默认 recut** = 2.0 主链路；`preselect` = 1.0 兜底线**保留不删**，ADR-044 决策 6），**前半段（download→…→subclip）两条线共用**。后半段 recut 线 = `recut_candidates → subcopy → scoring → match → trim15+concat → package --recut-session → cover --category --vision → upload_prepare`。
   - **match 两档编排**（ADR-044 决策 4）：llm 档一次跑完；manual 档段1 出清单后**停在新增的「款号标注」关口**，人标完 `--resume-from match --apply-labels '<JSON>'` 续跑段2（给了 `--apply-labels` 就不再停该关口）。
   - **新参数**：`--category`（透传 cover）、`--apply-labels`（透传 match）、**`--max-items`**（成本闸门：package 8 豆/条，43 组全提交 = 344 豆 ⇒ 加限条开关，默认 0 = 不限，生产默认不变）。
