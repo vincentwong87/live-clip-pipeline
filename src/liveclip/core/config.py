@@ -439,8 +439,27 @@ class PreselectConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class GroupingConfig:
+    """**切组参数单一来源**（prompt-03-v2-wrapup 任务五 / T68 收尾）。
+
+    配置落 ``config.toml [steps.grouping]``；recut_candidates / subcopy /
+    scoring / trim15concat 都经 :func:`load_step_config` 的注入读同一份值，
+    不再各自带一份默认值（三处不一致 = 组号错位 = 张冠李戴）。
+
+    :param gap_seconds: 相邻话题单元归一组的最大间隔（秒）
+    :param max_group_duration: 单组 unit 时长和上限 N（秒）—— 超时仅展示、
+        不淘汰（prompt-03-v2-wrapup 任务一）
+    :param min_selling_points: 孤组判据：卖点并集少于此数 ⇒ 孤组（硬淘汰）
+    """
+
+    gap_seconds: float = 50.0
+    max_group_duration: float = 60.0
+    min_selling_points: int = 3
+
+
+@dataclass(frozen=True, slots=True)
 class ScoreConfig:
-    """环节 4：选片八维质量分（ADR-036 决策 3，第 1 轮校准）。
+    """环节 4（正式 step ``scoring``）：选片八维质量分（ADR-036 决策 3，第 1 轮校准）。
 
     ⚠️ **本段是「运行参数」的载体，不是词库** —— 词库在
     **STD-005 md 文档**（ADR-037 决策 1「配置方便人改，不方便代码」：
@@ -532,6 +551,10 @@ class ScoreConfig:
     freshness_15_to_30_days: float = 0.95
     freshness_7_to_15_days: float = 0.90
     freshness_under_7_days: float = 0.80
+    # ── 切组参数（由 [steps.grouping] 注入，单一来源 —— 任务五）──────
+    group_gap_seconds: float = 50.0
+    max_group_duration: float = 60.0
+    min_selling_points: int = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -666,6 +689,7 @@ class SubCopyConfig:
     glossary_path: str = "docs/standards/005-fabric-glossary.md"
     group_gap_seconds: float = 50.0
     max_group_duration: float = 60.0
+    min_selling_points: int = 3
     top_selling_points: int = 3
 
 
@@ -743,6 +767,7 @@ class Trim15ConcatConfig:
     top_selling_points: int = 3
     group_gap_seconds: float = 50.0
     max_group_duration: float = 60.0
+    min_selling_points: int = 3
     preset: str = "veryfast"
     crf: int = 20
     reencode: bool = True
@@ -1017,4 +1042,18 @@ def load_step_config(
         top = payload.get("hashtag", {})
         if isinstance(top, dict) and "base" in top:
             raw = {**raw, "hashtag_base": top["base"]}
+    # ⚠️ **切组参数单一来源 = [steps.grouping]**（任务五 / T68）——
+    # 只注入 config_cls 声明了的字段，且**步骤段显式写过则以步骤段为准**
+    # （便于单步临时覆盖；config.toml 已删掉各步骤段里的重复值）。
+    grouping = steps.get("grouping")
+    if step_name != "grouping" and isinstance(grouping, dict):
+        names = {f.name for f in fields(config_cls)}  # type: ignore[arg-type]
+        grouping_fields = {
+            "group_gap_seconds": "gap_seconds",
+            "max_group_duration": "max_group_duration",
+            "min_selling_points": "min_selling_points",
+        }
+        for field_name, grouping_key in grouping_fields.items():
+            if field_name in names and field_name not in raw and grouping_key in grouping:
+                raw = {**raw, field_name: grouping[grouping_key]}
     return _build(config_cls, raw, f"steps.{step_name}")

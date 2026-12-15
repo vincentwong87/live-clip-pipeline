@@ -47,6 +47,7 @@ from liveclip.core.config import (
     LedgerConfig,
     MatchConfig,
     PrescreenConfig,
+    ScoreConfig,
     SegmentConfig,
     SubclipConfig,
     SubCopyConfig,
@@ -146,6 +147,12 @@ def _trim15concat_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepO
     return trim15concat.run(ws, cfg, report)  # type: ignore[arg-type]
 
 
+def _scoring_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import scoring
+
+    return scoring.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
 #: 步骤注册表 —— 唯一注册点
 STEPS: dict[str, StepFn] = {
     "download": _download_run,
@@ -162,6 +169,7 @@ STEPS: dict[str, StepFn] = {
     "cleanup": _cleanup_run,
     "subcopy": _subcopy_run,
     "trim15concat": _trim15concat_run,
+    "scoring": _scoring_run,
 }
 
 
@@ -185,6 +193,7 @@ def step_config_class(step_name: str) -> type[object]:
         "cleanup": CleanupConfig,
         "subcopy": SubCopyConfig,
         "trim15concat": Trim15ConcatConfig,
+        "scoring": ScoreConfig,
     }
     if step_name not in mapping:
         raise KeyError(f"未知步骤：{step_name}（已注册：{', '.join(sorted(STEPS))}）")

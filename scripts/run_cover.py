@@ -60,15 +60,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", default="data", type=Path, help="落盘根目录（默认 data）")
     parser.add_argument("--session", required=True, help="场次 ID（如 20261207）")
     parser.add_argument(
-        "--max-items",
-        default=0,
-        type=int,
-        help=(
-            "**最多处理几条**（成本闸门）—— 封面生成每次调用都扣豆，"
-            "几十组一次全跑就是几十豆。0 = 不限（生产默认）"
-        ),
-    )
-    parser.add_argument(
         "--only",
         default=None,
         help="只处理某一条（台账 key，如 20261207@676.000）；省略则处理全部有文案的款",
@@ -252,6 +243,7 @@ def main(argv: list[str] | None = None) -> int:
         else set()
     )
 
+    packaged_dir = ws.clips / "_packaged"
     targets: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for _style_index, copy_item in sorted(copies.items()):
         key = f"{args.session}@{float(copy_item.get('start', 0.0)):.3f}"
@@ -259,6 +251,12 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if _style_index in dropped_groups:
             print(f"⏭ 跳过 {key}：同款去重已剔除（group{_style_index:02d} 是重复款）")
+            continue
+        # ⚠️ **封面只跟着成片走**（prompt-03-v2-wrapup 任务三 / T68）：
+        # package 已出片（`_packaged/<ledger_key>.mp4` 存在）才做封面，
+        # 不再独立按 sku 过滤 / --max-items 截断 ⇒ 封面口径 ≡ 成片口径。
+        if not (packaged_dir / f"{key}.mp4").exists():
+            print(f"⏭ 跳过 {key}：尚未出片（无 _packaged/{key}.mp4）")
             continue
         visual_description = _visual_description_for(
             descriptions, group_ranges, _style_index, copy_item
@@ -309,12 +307,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_USAGE
 
-    # ⚠️ **条数上限（成本闸门）** —— 封面每次调用都扣豆。
-    if args.max_items and args.max_items > 0 and len(targets) > args.max_items:
-        print(f"⚠️ 条数上限：只处理前 {args.max_items} 条（共 {len(targets)} 条）")
-        targets = targets[: args.max_items]
-
-    failed = 0
+    skipped = 0
     for key, style, copy_item in targets:
         try:
             _handle_one(
@@ -338,12 +331,13 @@ def main(argv: list[str] | None = None) -> int:
                 vision_attrs_path=args.vision_attrs,
             )
         except CoverError as exc:
-            failed += 1
-            print(f"  ❌ {key}：{exc}", file=sys.stderr)
+            # ⚠️ **单条封面失败 = 跳过该组，不拖垮整批**（任务四第 4 点 /
+            # T66 教训：group03 无人台帧曾让整条 batch 停在 cover）。
+            skipped += 1
+            print(f"  ⏭ 跳过 {key}：{exc}", file=sys.stderr)
 
-    if failed:
-        print(f"\n❌ {failed} 条失败")
-        return EXIT_FAILED
+    if skipped:
+        print(f"\n⚠️ 跳过 {skipped} 条（不拖垮整批）")
     print("\n✅ 完成" + ("（dry-run，未调开拍、未扣豆）" if args.dry_run else ""))
     return EXIT_OK
 
@@ -402,6 +396,7 @@ def _handle_one(
 
     work_dir = ws.clips / "_cover" / key
     torso_img: Path | None = None
+    frame_type: str = "人台"
     attrs = None
 
     if vision:
@@ -415,14 +410,13 @@ def _handle_one(
             # 字段框架、品类分派、缺字段硬判都照常走，只是不再调视觉模型。
             attrs = _load_vision_attrs(vision_attrs_path)
             # 人台帧仍留痕（**manual 档 = 零 LLM**，直接取 match 给的秒数）
-            torso_img = (
-                locate_torso_frame(clip, work_dir, mode="manual", cover_sec=cover_sec)
-                if cover_sec is not None
-                else None
-            )
+            if cover_sec is not None:
+                torso_img, frame_type = locate_torso_frame(
+                    clip, work_dir, mode="manual", cover_sec=cover_sec
+                )
         else:
-            # ① 定位人台帧（廓形来源）
-            torso_img = locate_torso_frame(
+            # ① 定位版型参考帧（分层判据：人台首选 → 挂拍/展开次选 → 排除揉皱特写）
+            torso_img, raw_frame_type = locate_torso_frame(
                 clip,
                 work_dir,
                 mode=mode,
@@ -435,15 +429,16 @@ def _handle_one(
             )
             if torso_img is None:
                 raise CoverError(
-                    "定位不到人台帧 —— **不瞎猜**。"
-                    "silhouette（廓形）只能来自人台帧，用错帧出图必然退化成直筒。"
-                    "请人工指定人台帧后重跑"
+                    "定位不到合格帧（人台/挂拍/展开均无，全是揉皱/遮挡/特写）"
+                    " —— **不瞎猜**，跳过该组"
                 )
-            # ② 双图识别
+            frame_type = raw_frame_type or "其他"
+            # ② 双图识别（非人台帧走保守模板，不写「上身效果/袖子」类表述）
             attrs = extract_visual_attrs(
                 product_img,
                 torso_img,
                 category=category or "上装",
+                frame_type=frame_type,
                 model_id=(cfg.vision_model if cfg else "MiniMax-M4"),
                 max_tokens=(cfg.vision_max_tokens if cfg else 8000),
                 reasoning_effort=(cfg.vision_reasoning_effort if cfg else "low"),
@@ -454,10 +449,14 @@ def _handle_one(
                 file=sys.stderr,
             )
         prompt = build_cover_prompt_from_attrs(
-            attrs, lines[0], lines[1], category=category or "上装"
+            attrs,
+            lines[0],
+            lines[1],
+            category=category or "上装",
+            frame_type=frame_type,
         )
         # usage 落盘（ADR-016）
-        _write_vision_usage(work_dir, key, attrs, torso_img)
+        _write_vision_usage(work_dir, key, attrs, torso_img, frame_type)
     else:
         prompt = build_cover_prompt(
             lines,
@@ -481,7 +480,7 @@ def _handle_one(
         )
     print(f"参考图：{'商品图 ' + str(product_img) if product_img else '切片帧（兜底）'}")
     if torso_img is not None:
-        print(f"人台帧：{torso_img}")
+        print(f"参考帧（{frame_type}）：{torso_img}")
     if attrs is not None:
         for field, value in attrs.values.items():
             print(f"  · {field}: {value}")
@@ -552,6 +551,7 @@ def _write_vision_usage(
     key: str,
     attrs: Any,
     torso_img: Path | None,
+    frame_type: str = "人台",
 ) -> Path:
     """把视觉识别结果 + token 用量落盘（ADR-016）。
 
@@ -560,6 +560,7 @@ def _write_vision_usage(
     work_dir.mkdir(parents=True, exist_ok=True)
     payload = attrs.to_dict()
     payload["torso_frame"] = str(torso_img) if torso_img else ""
+    payload["frame_type"] = frame_type
     out = work_dir / "vision_attrs.json"
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return out

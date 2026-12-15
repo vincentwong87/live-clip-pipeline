@@ -420,6 +420,8 @@ scoring 高分的 top N？配合 ADR-036「打分 = 预排序缩量，人只看 
 
 ## §6. 遗留
 
+> ⚠️ 本节是 02 拍板前（15:3x）的记录；第 1/5/6 条的拍板与落地见 **§8**（§6 原文保留作历史依据）。
+
 1. **scoring 正式化** —— 未 review，**红线未解**。当前解法是「探针脚本 session 化后由编排层直接调用」，
    **等 02 拍板**：要么补 review 后落地 `src/liveclip/steps/scoring.py`，
    要么正式接受「探针脚本长期在编排层里」这个形态。
@@ -469,3 +471,58 @@ scoring 高分的 top N？配合 ADR-036「打分 = 预排序缩量，人只看 
 | 27 | `trim15concat.run` | dedup.dropped 组不切精剪；`trim_report.json` 的 `dedup_dropped` 记录组号 |
 | 23 | `trim15concat.py` | 命中判据两级（严格 + 宽松） |
 | 24 | `trim15concat.py` | `split_trim_ranges` 去重叠（无重叠窗口） |
+
+---
+
+## §8. v2-wrapup 任务一~六落地（2026-12-15 16:20–17:00，03）
+
+> 02 拍板：出片候选集 = `match confirmed ∧ dedup kept`，`--max-items` 默认 5 只卡最终剪辑；无人台帧改分层判据；scoring 正式化（先拆筐）；词库缺口走迭代闭环（本轮只落「未命中词清单」）。施工图见 `prompt-03-v2-wrapup.md`。
+
+### 8.1 任务一：技术淘汰拆筐（超时降级展示，故障/孤组留硬淘汰）
+
+- `run_recut_candidates.py`：删「时长 > N ⇒ 淘汰」分支；`duration_over_n` 降为**纯展示字段**（仍写清单与 `mechanical`，不参与 verdict）；黑帧/静音 verdict = `❌ 故障`，孤组 = `❌ 孤组`。
+- `scoring.py`（原 `probe_scoring.py`）：`over_n` 保留展示；删「超时…分数不参与最终选片」note 与降分意图 ⇒ 超时组正常打分。
+- `match._select_groups`：sort 前过滤 `verdict ∈ {❌ 故障, ❌ 孤组}`。
+- **真数据验证（不调 LLM）**：质检清单 43 行 = 37 ✅ / 4 ⚠️需人看 / 2 ❌ 孤组（group 4、39）；10 个超时组（1/10/16/20/24/32/35/36/37/38）`duration_over_n=true` 且**无淘汰 verdict**；`quality_score.json` 41 行无 ❌；超时组 24=91.64（第 2）、35=85.43（第 8）保留分数；`_select_groups` 实测 Top7 = `[3,24,25,28,15,17,19]`（无故障/孤组）；合成用例（故障/孤组 99/98 分 + 可用 97/96 分）只选 `[3,4]` —— 候选不足 top_n 也不回填硬淘汰组。
+
+### 8.2 任务二：scoring 正式化
+
+- 新增 `src/liveclip/steps/scoring.py`（由 `scripts/probe_scoring.py` 原样搬迁：`run(ws, cfg: ScoreConfig, report) -> StepOutcome`；切组参数读 config［§8.5］；`[steps.score]` → `[steps.scoring]`）；注册 `STEPS["scoring"]` + `step_config_class`；`run_batch` 的 scoring 步改调 `scripts/run_step.py scoring`；`scripts/probe_scoring.py` 已删（`git rm`）。**打分初值（权重/阈值/词库）一字未改**（diff 仅管道/配置读取）。
+- 16:50 经 `run_step.py scoring` 真跑：41 组打分 → `quality_score.json`（`step=scoring, probe=false`）+ `scoring_report.md` + `unmatched_words.json`。
+
+### 8.3 任务三：T68 出片口径
+
+- `--max-items` 默认 **0 → 5**（`run_package.py` / `run_batch.py`）；cover 移除 `--max-items`。
+- `run_package._load_items_from_recut`：出片候选 = copy 条目中 `match confirmed ∧ dedup kept`（无 sku / dropped 均跳过）。**本场实得 4 条**：group03（706-G-3105 @551.400）/ 17（101-25C10 @1658.300）/ 24（101-26A35 @2305.400）/ 28（101-ZLC26506/ZLC26505 @2592.300）。⚠️ match confirmed 的 group15 不在 `copy.json`（32/41 组有文案）⇒ 无文案即不出片（口径 = copy ∩ confirmed ∩ kept）。
+- `run_cover.py`：删独立 sku 过滤与 `--max-items`；targets = 「`_packaged/<ledger_key>.mp4` 存在」的 copy 条目（另跳过 dropped）⇒ 封面口径 ≡ 成片口径；单条 `CoverError` 记跳过不拖垮整批（退出码 0）。
+- 旧产物清理（移至 `/tmp/liveclip-stale-20261215/`）：`_packaged/@374.500`、`@502.100`（旧口径无 sku 成片）、`_packaged/@1871.700.cover.jpg`（dropped 组封面）、`trimmed/group19|25_精剪.*`（dropped 组精剪）。
+
+### 8.4 任务四：T66 无人台帧分层判据
+
+- `TORSO_FRAME_PROMPT` 改分层判据：**首选 人台**（穿在人台/模特、完整无遮挡）→ **次选 挂拍/展开**（衣架挂拍整体可见 / 双手展开完整轮廓）→ **排除**揉皱、手遮挡、局部特写（宁可跳过不选）；输出 `帧编号|类型`，全无合格帧输出 `NONE`。
+- `locate_torso_frame` 返回 `(frame, frame_type)`（`TORSO_FRAME_TYPES = 人台/挂拍/展开/其他`；只有编号无类型时保守落「其他」；NONE/空 → `(None,None)`）。
+- 下游：`extract_visual_attrs(..., frame_type=)` 非人台走 `COVER_VISION_PROMPT_NON_TORSO_TEMPLATE`（**不得写「上身效果/收腰显瘦/袖子自然下垂」**）；`build_cover_prompt_from_attrs(..., frame_type=)` 非人台替换第 1 条呈现要求；`vision_attrs.json` 增 `frame_type`；`run_cover` 单条失败跳过（§8.3）。
+- 离线校验：`build_vision_prompt('上装','挂拍')` 含禁写约束；`build_cover_prompt_from_attrs(...,'挂拍')` 无「袖子自然下垂」（人台版有）。**真跑待额度恢复（§8.7）**。
+
+### 8.5 任务五：切组参数收敛 `[steps.grouping]`
+
+- 新增 `GroupingConfig` + `config.toml [steps.grouping]`（`gap_seconds=50.0` / `max_group_duration=60.0` / `min_selling_points=3`）；`load_step_config` 向声明了这些字段的 step（scoring/subcopy/trim15concat）注入（步骤段显式写过则以步骤段为准）；各步骤段重复值已删。
+- `run_recut_candidates.py`：删 `--gap/--max-duration/--min-points`，加 `--config`（读 `[steps.grouping]`）；`run_batch` 透传 `--config`。
+- 离线验证：grouping = subcopy = scoring = trim15concat = `(50.0, 60.0, 3)`；16:50 recut_candidates 落盘 `params` 三值一致。
+
+### 8.6 任务六：未命中词独立落盘
+
+- `scoring` 额外写 `scoring/unmatched_words.json` = `[{word, count}]`（按 count 降序、word 升序）。16:50 实跑：160 个唯一词。报告 §6 仍保留；**未补词**（STD-005 未改）。
+
+### 8.7 任务七：端到端 llm 档验证 —— ⏸ 外部阻塞（MiniMax Token Plan 429）
+
+- 16:5x 再次撞 `HTTP 429 已达到 Token Plan 用量上限 (2056)`；16:56 / 16:58 两次探针（Flash 微请求）仍 429 ⇒ **非代码阻塞**，任务七未跑。
+- 当前 `config.toml [steps.match].mode = "llm"`（保持待跑）；额度恢复后执行：
+  `uv run python scripts/run_batch.py --root data --session 7716544547778398996 --account local-test --submit --category 上装 --max-items 5 --resume-from scoring --skip-existing`
+  （`--resume-from scoring` 走 scoring→match→trim15concat→package→cover 到 upload_prepare【关口2】；`--skip-existing` 复用已出片的 @551.400=group03 省 8 豆；要全量重出则去掉）。
+- 验收点：match Top7 不含故障/孤组（本场无故障组；超时组可进，实测 Top7 同前）；cover 分层判据真跑（group03 应走挂拍次选、不再 `CoverError` 硬失败）；package ≤5（预期 4 条）；cover 只跟随 `_packaged`；走到【关口2】后**恢复 `match.mode = "manual"`**。
+- ⚠️ 待 02 回填：ADR-041 决策 5/6 的「人台帧定位」口径已被分层判据放宽（03 不落 ADR 文档）。
+
+### 8.8 单测（交 04）
+
+见 `prompt-03-v2-wrapup.md`「单测方向」7 组：质检清单拆筐断言 / 超时组正常打分 / `_select_groups` 硬淘汰过滤且不回填 / `run_package --max-items` 默认 5 / cover 跟成片走 / `locate_torso_frame` 分层解析与 `frame_type` 透传 / 切组参数三处同 config 值。

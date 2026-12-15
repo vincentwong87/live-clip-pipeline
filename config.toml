@@ -459,12 +459,13 @@ weight_dur = 0.2
 # 降权不排除（排除是 R5 的活）；配合台账的 selected_count 生效
 weight_repeat = 0.3
 
-[steps.score]
+[steps.scoring]
 # 选片八维质量分（ADR-036 决策 3，**第 1 轮校准** 2026-12-13）+ 新鲜度调权（决策 4）。
+# **正式 step `scoring`**（prompt-03-v2-wrapup 任务二：原 probe_scoring 搬迁，初值未改）。
 #
 # ⚠️ **本段是「运行参数」的载体，不是词库** —— 词库在 **STD-005 md 文档**
 # （ADR-037 决策 1「配置方便人改，不方便代码」：运行参数 → config.toml；知识数据 → md）。
-# ⚠️ **权重合计必须 = 1.0**（探针启动时校验，不对就报错停）。
+# ⚠️ **权重合计必须 = 1.0**（步骤启动时校验，不对就报错停）。
 #
 # ── 八维权重（校准后：节奏 50% > 内容 40% > 时长 10%）────────────────
 weight_duration_fit = 0.10
@@ -560,6 +561,21 @@ reasoning_effort = ""
 # 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
 max_retry = 1
 
+[steps.grouping]
+# **切组参数 —— 单一来源**（prompt-03-v2-wrapup 任务五 / T68）。
+# recut_candidates / subcopy / scoring / trim15concat 全部经 load_step_config
+# 注入读这一段，**不再各自带默认值**（三处不一致 ⇒ 组号错位 ⇒ 张冠李戴）。
+#
+# gap 阈值（秒）：相邻话题单元间隔 ≤ 本值归一组，> 本值断开（**宁拆不并**）。
+# 50.0 = RES-022 定档（稳健整档；否决 30s 偏紧 / 54.5 过拟合）。
+gap_seconds = 50.0
+# 单组 unit 时长和上限 N（秒）。
+# ⚠️ 超时 **不再淘汰**（prompt-03-v2-wrapup 任务一：超时是句子吸附外扩的伪故障，
+#    2.0 已接 trim15 精剪、组 ≠ 成片）—— 仅作为展示字段 duration_over_n。
+max_group_duration = 60.0
+# 孤组判据：组内卖点并集少于此数 ⇒ 孤组（**硬淘汰**，不出片）。
+min_selling_points = 3
+
 [steps.subcopy]
 # 阶段 2 · 文字侧：**相邻卖点组级**文案生成（ADR-016 的 2.0 版 + ADR-027）
 # **纯文本模型调用（MiniMax-M4），0 豆级** —— 不调开拍，不碰浏览器
@@ -622,22 +638,8 @@ glossary_path = "docs/standards/005-fabric-glossary.md"
 # 加时长闸门会被单片段击穿（N=60 仍有 9–17 组超限、最长 127.8s）；
 # 改 dense 层后 **零超限**。
 #
-# **gap 阈值（秒）**：相邻话题单元间隔 ≤ 本值归一组，> 本值断开（**宁拆不并**）。
-# ⚠️ **可配置**（prompt §10）—— 中间态口径，异常时回报 02，不自己拍板。
-# ⚠️ **50.0**（prompt §17 定档）：RES-022 曲线显示 30s 卡在新 gap 分布中位附近
-# （偏紧）⇒ 组被切碎（16→20 组、每条更碎）。50s 是稳健整档
-# （否决 54.5 —— 那是单场跳变点的过拟合，换场即失效）。
-group_gap_seconds = 50.0
-
-# **单条成片时长上限 N（秒，unit 口径 = 组内话题单元时长和）**。
-# ⚠️ **60.0**（ADR-035 决策 8.2 定档，否决 45）：
-# N=60 ⇒ 45 组、**0 个组超限**、成片 max 59.1s、中位 50.0s；
-# N=45 ⇒ 59 组、6 组超限、且有 **6 个话题单元本身 > 45s**（最长 58.0s）
-# ⇒ 45 存在边界问题（单单元超限没法切）。
-# ⚠️ **unit 口径不是区间跨度** —— 成片是硬切拼接，组内单元之间的闲聊间隙
-# **不算入**成片时长；用跨度会提前封组（实测 47 组 vs 正确的 45 组）。
-# ⚠️ **可配置**（prompt §10）
-max_group_duration = 60.0
+# ⚠️ **切组三参数（gap / max_group_duration / min_selling_points）统一在
+# [steps.grouping]** —— 本段不再重复写（任务五收敛）。
 
 # ── Top-N 卖点（prompt §12.3 / §9 L4 降耗）────────────────────────
 # 每组只喂几个卖点给 LLM（权重 = 该词在组内各子片段 selling_points 里的
@@ -659,9 +661,8 @@ rate_limit_backoff_seconds = 60.0
 [steps.trim15concat]
 # 阶段 2 · 形态侧：**组内 Top3 卖点 × 15s 精剪 + concat**（ADR-028 转正 / ADR-044）
 #
-# ⚠️ **切组参数必须与 [steps.subcopy] / recut_candidates 完全一致** ——
-# 切组口径不同 ⇒ 组号错位 ⇒ **精剪到别的组的区间**（张冠李戴）。
-# 下面三个值与 subcopy 段同源同值，改一处必须改三处。
+# ⚠️ **切组参数（gap / max_group_duration / min_selling_points）统一在
+# [steps.grouping]** —— 本段不再重复写（任务五收敛；注入由 load_step_config 完成）。
 
 # 单个卖点的精剪窗口长度（秒）。ADR-028 决策 1 = 15s（Top3 × 15s ≈ 45s 成片）
 window_seconds = 15.0
@@ -674,12 +675,6 @@ max_seconds = 30.0
 # ⚠️ **必须与 subcopy 的 top_selling_points 同口径** —— 文案覆盖的卖点
 # 与成片聚焦的卖点必须一致，否则文案说的东西不在成片里。
 top_selling_points = 3
-
-# 切组 gap 阈值（秒）—— 与 [steps.subcopy] group_gap_seconds 一致
-group_gap_seconds = 50.0
-
-# 单条成片时长上限 N（秒，unit 口径）—— 与 [steps.subcopy] max_group_duration 一致
-max_group_duration = 60.0
 
 # ffmpeg 编码。⚠️ **reencode 必须 true** —— RES-023 §2.3 实测：concat
 # 靠 GOP 对齐，copy 模式会在段边界花屏/丢帧。

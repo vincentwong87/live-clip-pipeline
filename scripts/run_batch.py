@@ -176,11 +176,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-items",
-        default=0,
+        default=5,
         type=int,
         help=(
-            "**每条产线最多出几条**（成本闸门）—— package 真提交 8 豆/条、"
-            "封面每次调用也扣豆。0 = 不限（生产默认）。**验证跑必传小值**"
+            "**最多出几条最终剪辑**（成本闸门，默认 5 —— prompt-03-v2-wrapup 任务三）——"
+            "只透传给 package（8 豆/条），不截过程步骤；cover 跟成片走、不受它截断。"
+            "0 = 不限"
         ),
     )
     parser.add_argument(
@@ -576,8 +577,7 @@ def _recut_tail(
     ]
     if args.submit:
         package_argv.append("--submit")
-    if args.max_items and args.max_items > 0:
-        package_argv += ["--max-items", str(args.max_items)]
+    package_argv += ["--max-items", str(args.max_items)]
     if getattr(args, "skip_existing", False):
         package_argv.append("--skip-existing")
     if getattr(args, "wait_timeout", None):
@@ -602,8 +602,7 @@ def _recut_tail(
     ]
     if args.category:
         cover_argv += ["--category", args.category]
-    if args.max_items and args.max_items > 0:
-        cover_argv += ["--max-items", str(args.max_items)]
+    # ⚠️ cover 不再吃 --max-items（跟成片走 —— 任务三）
     # ⚠️ **不给 --category ⇒ run_cover.py 自己硬失败**（品类必填，T47）——
     # 编排层**不代猜品类**（ADR-044 决策 5：品类来源 = 人传）。
 
@@ -631,6 +630,8 @@ def _recut_tail(
                 "scripts/run_recut_candidates.py",
                 "--root",
                 root,
+                "--config",
+                config,
                 "--session",
                 session,
             ],
@@ -663,9 +664,12 @@ def _recut_tail(
         (
             STEP_SCORING,
             [
-                "scripts/probe_scoring.py",
+                "scripts/run_step.py",
+                "scoring",
                 "--root",
                 root,
+                "--config",
+                config,
                 "--session",
                 session,
             ],
@@ -750,8 +754,7 @@ def _preselect_tail(
     ]
     if args.submit:
         package_argv.append("--submit")
-    if args.max_items and args.max_items > 0:
-        package_argv += ["--max-items", str(args.max_items)]
+    package_argv += ["--max-items", str(args.max_items)]
     if getattr(args, "skip_existing", False):
         package_argv.append("--skip-existing")
     if getattr(args, "wait_timeout", None):
@@ -761,8 +764,6 @@ def _preselect_tail(
     if args.category:
         cover_argv += ["--category", args.category]
     cover_argv += ["--mode", _match_mode(str(args.config))]
-    if args.max_items and args.max_items > 0:
-        cover_argv += ["--max-items", str(args.max_items)]
 
     return [
         (

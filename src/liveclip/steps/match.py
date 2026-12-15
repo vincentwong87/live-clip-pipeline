@@ -657,6 +657,12 @@ def _select_groups(
     - ``only_styles`` 给了 ⇒ **只跑这几组**（组号 = ``group_id``）
     - 否则 ⇒ 按 ``final_score`` 降序取 **Top N**（``cfg.top_n``，默认 7）
 
+    ⚠️ **先过滤硬淘汰组**（prompt-03-v2-wrapup 任务一）：verdict ∈
+    ``{"❌ 故障", "❌ 孤组"}`` 的组**直接剔除**（sort 之前 filter），
+    候选不足 ``top_n`` 时**也不硬取**硬淘汰组。
+    ⚠️ **不过滤超时组** —— 超时已降级为展示字段 ``duration_over_n``，
+    不再有淘汰 verdict，正常参与排序（密集超时组能排前，稀疏超时自然沉底）。
+
     Top N 留缓冲（7 而非 5）是为 ADR-038 §4 决策 2 的「同款去重后置」留余量 ——
     同一款可能占掉多个组位。
     """
@@ -669,9 +675,13 @@ def _select_groups(
     if not isinstance(scores, list):
         raise HardFailure(f"打分产物结构异常（缺 scores 数组）: {scoring_path}")
 
+    hard_eliminated = {"❌ 故障", "❌ 孤组"}
     groups: list[dict[str, Any]] = []
     for row in scores:
         if not isinstance(row, dict) or "group_id" not in row:
+            continue
+        verdict = str(row.get("verdict", "") or "").strip()
+        if verdict in hard_eliminated:
             continue
         groups.append(row)
 

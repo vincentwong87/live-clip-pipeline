@@ -522,17 +522,48 @@ COVER_VISION_PROMPT_TEMPLATE = """这是同一件中式女装的两张图：
 {json_skeleton}
 """
 
+#: **非人台帧（挂拍/展开）的识别 prompt 变体**（prompt-03-v2-wrapup 任务四）。
+#: ⚠️ 图B 不是「穿在身上」的画面 ⇒ 不得写「上身效果 / 袖子自然下垂」这类
+#: 只对穿着轮廓成立的表述（挂拍/展开帧写了就是张冠李戴）；silhouette 只按
+#: 可见轮廓给保守近似。
+COVER_VISION_PROMPT_NON_TORSO_TEMPLATE = """这是同一件中式女装的两张图：
+- 图A 是商品图（挂衣架拍的平面图）：颜色、门襟、闭合方式、领型等平面细节清晰，但挂衣架状态看不出立体廓形。
+- 图B 是同一件衣服在直播中的「{frame_type}」展示画面（衣服**未被穿着**，只是挂起/展开状态）：只能看到挂起/展开状态下衣服外轮廓的宽窄变化，不能推断穿着在身上的效果。
 
-def build_vision_prompt(category: str) -> str:
-    """按品类渲染识别 prompt（**字段清单随品类变**）。
+请结合两张图提取具体视觉属性。**字段来源分工（严格）**：
+- silhouette（廓形/版型）—— 只看图B，只按画面可见的肩/腰/下摆宽窄变化做保守描述（挂拍/展开状态近似）；
+  **不得写「上身效果」「收腰显瘦」「袖子自然下垂」这类只有穿在身上才成立的表述**；
+- 其余所有字段（{other_fields}）—— 只看图A，完全忽略图B。
+
+【识别总要求 —— 通用】
+1. 只描述确实看到的，不推测不脑补；
+2. 每个字段给具体可核对描述，禁「一般/常见/普通」模糊词；
+3. 警惕「常见形态」先验：图里衣服实际是什么就写什么，不要套「直筒」「对襟」这种默认形态；
+4. 拿不准写「看不清」；
+5. **只输出下列字段，不要增删字段名**。
+
+只输出 JSON 对象，字段：
+{json_skeleton}
+"""
+
+
+def build_vision_prompt(category: str, frame_type: str = "人台") -> str:
+    """按品类渲染识别 prompt（**字段清单随品类变**；非人台帧走专用模板）。
 
     :param category: ``上装`` / ``连体`` / ``下装``
+    :param frame_type: 参考帧类型（``人台`` / ``挂拍`` / ``展开`` / ``其他``）
     :raises CoverError: 品类非法
     """
     fields = fields_for_category(category)
     others = [f for f in fields if f != "silhouette"]
     skeleton = "\n".join(f'  "{f}": "{field_description(f, category)}",' for f in fields)
-    return COVER_VISION_PROMPT_TEMPLATE.format(
+    if frame_type == "人台":
+        return COVER_VISION_PROMPT_TEMPLATE.format(
+            other_fields=" / ".join(others),
+            json_skeleton="{\n" + skeleton + "\n}",
+        )
+    return COVER_VISION_PROMPT_NON_TORSO_TEMPLATE.format(
+        frame_type=frame_type or "挂拍",
         other_fields=" / ".join(others),
         json_skeleton="{\n" + skeleton + "\n}",
     )
@@ -684,6 +715,7 @@ def extract_visual_attrs(
     torso_img: Path,
     *,
     category: str = "上装",
+    frame_type: str = "人台",
     model_id: str = "MiniMax-M4",
     max_tokens: int = 8000,
     reasoning_effort: str = "low",
@@ -716,17 +748,18 @@ def extract_visual_attrs(
     from liveclip.match import MatchError, _b64_image, call_llm_with_usage
 
     fields = fields_for_category(category)
-    prompt = build_vision_prompt(category)
+    prompt = build_vision_prompt(category, frame_type)
 
     for path, name in ((product_img, "商品图"), (torso_img, "人台帧")):
         if not path.exists():
             raise CoverError(f"{name}不存在：{path}")
 
+    frame_label = "直播人台帧" if frame_type == "人台" else f"直播展示帧（{frame_type}）"
     parts: list[dict[str, Any]] = [
         {"type": "text", "text": prompt},
         {"type": "text", "text": "【图A 商品图】"},
         {"type": "image_url", "image_url": {"url": _b64_image(product_img)}},
-        {"type": "text", "text": "【图B 直播人台帧】"},
+        {"type": "text", "text": f"【图B {frame_label}】"},
         {"type": "image_url", "image_url": {"url": _b64_image(torso_img)}},
     ]
     try:
@@ -823,6 +856,7 @@ def build_cover_prompt_from_attrs(
     subtitle: str,
     *,
     category: str = "上装",
+    frame_type: str = "人台",
 ) -> str:
     """把视觉识别结果**逐项填进**详细 prompt（ADR-041 决策 3 + T47 品类分派）。
 
@@ -857,6 +891,14 @@ def build_cover_prompt_from_attrs(
 
     filled = {key: (str(values.get(key, "")).strip() or "（未识别）") for key in fields}
     template = build_cover_prompt_template(category)
+    # ⚠️ **非人台帧不写「上身效果 / 袖子自然下垂」类表述**（prompt-03-v2-wrapup
+    # 任务四第 3 点）—— 那些只对「穿在身上的轮廓」成立，挂拍/展开帧写了就是
+    # 张冠李戴。仅替换这一句呈现要求，其余版式/保真清单不变。
+    if frame_type != "人台":
+        template = template.replace(
+            "1. 把衣服穿在无头人台（人体模型架）上，肩部撑开、袖子自然下垂，完整展示上身效果；",
+            "1. 把衣服穿在无头人台（人体模型架）上，肩部撑开、完整呈现服装整体轮廓；",
+        )
     return template.format(
         title=title,
         subtitle=subtitle,
@@ -870,21 +912,35 @@ def build_cover_prompt_from_attrs(
 #: 不问别的（问多了模型会开始答非所问）。
 TORSO_FRAME_PROMPT = """下面是同一段直播切片抽出的若干帧，每帧左上角有编号（F1、F2…）。
 
-请只回答一个问题：**哪一帧是「这件衣服完整穿在人台/模特身上、衣服展示得最完整、被遮挡最少」的帧？**
+请按**分层判据**选出最适合作为「服装版型参考」的一帧，并给出它的类型。
 
-判据（逐条检查）：
+【首选：人台】衣服完整穿在人台/模特身上：
 1. 画面里能明显看到**一件完整的衣服**（不是空人台、不是花艺/背景特写、不是主播脸部特写）；
-2. 衣服**穿在**人台或模特身上（不是挂着、不是平铺）；
-3. 上身部分（领口、门襟、盘扣、袖子、下摆）**尽量都露出来**，没有被主播的手或身体挡住；
+2. 衣服**穿在**人台或模特身上；
+3. 领口、门襟、盘扣、袖子、下摆尽量都露出来，没有被主播的手或身体挡住；
 4. 画面里只有这一件衣服（没有别的款混进来）。
 
-只输出那个编号本身（例如 ``F5``），不要任何解释。如果**没有任何一帧**满足上述条件，输出 ``NONE``。
+【次选：挂拍 / 展开】如果没有「穿在人台/模特身上」的帧，可以退而选：
+- **挂拍**：衣架挂拍、衣服整体可见、有自然轮廓（无遮挡）；
+- **展开**：主播双手把衣服展开、完整展示版型轮廓的帧。
+次选同样要求「一件完整衣服、无遮挡、无别的款」。
+
+【排除 —— 不得选】揉皱、主播手/身体遮挡、局部特写（袖口/领口/面料特写）——
+这类帧不能判廓形，**宁可跳过也不选**。
+
+只输出一行，不要任何解释：``帧编号|类型``
+类型只能是：人台 / 挂拍 / 展开
+例如：``F3|人台`` 或 ``F5|挂拍``
+如果**没有任何一帧**满足首选或次选（全是揉皱特写等），只输出 ``NONE``。
 
 可用编号：{labels}
 """
 
 #: 定位不到时的哨兵值（模型回「没有合格帧」）。
 _TORSO_NONE = "NONE"
+
+#: 帧类型枚举（prompt-03-v2-wrapup 任务四）。
+TORSO_FRAME_TYPES = ("人台", "挂拍", "展开", "其他")
 
 
 def locate_torso_frame(
@@ -899,8 +955,11 @@ def locate_torso_frame(
     reasoning_effort: str = "low",
     cols: int | None = None,
     cell: int = 300,
-) -> Path | None:
-    """定位「衣服完整穿在人台、遮挡少」的帧（ADR-041 决策 2 的数据源）。
+) -> tuple[Path | None, str | None]:
+    """定位「服装版型参考帧」（ADR-041 决策 2 + prompt-03-v2-wrapup 任务四分层判据）。
+
+    返回 ``(frame, frame_type)``：``frame_type ∈ {人台, 挂拍, 展开, 其他}``；
+    找不到任何合格帧时返回 ``(None, None)``。
 
     **「谁挑」跟 mode 走**（T46 / ADR-038 决策 6 的延续）：
 
@@ -935,7 +994,7 @@ def locate_torso_frame(
     :param cover_sec: **manual 档的人指认秒数**（``match_result.json`` 的
         ``cover_sec``）；``llm`` 档忽略
     :param frame_count: llm 档抽几帧候选
-    :return: 人台帧路径；**挑不出时返回 ``None``**
+    :return: ``(参考帧路径, frame_type)``；**没有任何合格帧时返回 ``(None, None)``**
     :raises CoverError: 视频探测失败 / 抽帧失败 / LLM 调用失败
     """
     from liveclip.core.ffmpeg import FfmpegError
@@ -987,11 +1046,12 @@ def locate_torso_frame(
                 )
             except FfmpegError as exc:
                 raise CoverError(f"抽帧失败（{cover_sec:.3f}s）：{exc}") from exc
-        return out if out.exists() else None
+        # manual 档由人指认的帧默认按「人台」语义消费（保持既有文案口径）
+        return (out, "人台") if out.exists() else (None, None)
 
     # ── llm 档：M4 挑 ──────────────────────────────────────────────────
     if frame_count <= 0:
-        return None
+        return (None, None)
 
     # 等间隔采样点（铺满全片，避免最后一帧越界）
     step = info.duration_seconds / frame_count
@@ -1023,7 +1083,7 @@ def locate_torso_frame(
             frames.append(out)
 
     if not frames:
-        return None
+        return (None, None)
 
     # 带编号的网格 —— **编号是模型回答的坐标系**，必须清晰可见
     grid = build_frame_grid(frames, work_dir / "torso_grid.jpg", cols=cols, cell=cell)
@@ -1043,20 +1103,29 @@ def locate_torso_frame(
     except MatchError as exc:
         raise CoverError(f"人台帧定位失败：{exc}") from exc
 
-    answer = raw.strip().upper().replace("图", "").replace("帧", "").strip()
-    # 容忍模型回「F5」「第5帧」这类变体
+    text = raw.strip()
+    # 「NONE」或空输出 ⇒ 没有合格帧（宁可跳过，不瞎猜）
+    if not text or _TORSO_NONE in text.upper():
+        return (None, None)
+    # frame_type：按枚举找（人台优先；模型只回编号时默认「其他」= 保守非人台）
+    frame_type: str | None = None
+    for candidate in TORSO_FRAME_TYPES:
+        if candidate in text:
+            frame_type = candidate
+            break
+    # 容忍模型回「F5|人台」「第5帧」这类变体
     digits = ""
-    for ch in answer:
+    for ch in text:
         if ch.isdigit():
             digits += ch
         elif digits:
             break
     if not digits:
-        return None
+        return (None, None)
     index = int(digits) - 1
     if index < 0 or index >= len(frames):
-        return None
-    return frames[index]
+        return (None, None)
+    return frames[index], frame_type or "其他"
 
 
 def _b64_image_local(path: Path) -> str:

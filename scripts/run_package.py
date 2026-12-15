@@ -91,11 +91,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-items",
-        default=0,
+        default=5,
         type=int,
         help=(
-            "**最多处理几条**（成本闸门）—— 真提交 8 豆/条，几十组全提交就是几百豆。"
-            "0 = 不限（生产默认）。编排层验证跑用小值"
+            "**最多出几条最终剪辑**（成本闸门，默认 5 —— prompt-03-v2-wrapup 任务三）。"
+            "真提交 8 豆/条；只截最终出片，不作用过程步骤。0 = 不限"
         ),
     )
     parser.add_argument(
@@ -529,6 +529,11 @@ def _load_items_from_recut(
             )
             continue
         sku = skus.get(group_id, "")
+        # ⚠️ **出片候选集 = match confirmed ∧ dedup kept**（prompt-03-v2-wrapup 任务三 /
+        # T68）：没有 confirmed 款号（含被同款去重丢弃的组）⇒ 不出片。
+        if not sku:
+            print(f"⏭ 跳过 group{group_id:02d}：不在出片候选集（match 无 confirmed 款号）")
+            continue
         out.append(
             {
                 "clip": str(clip),

@@ -1,67 +1,65 @@
-#!/usr/bin/env python3
-"""选片八维打分 **dry-run 探针**（prompt §27.2 第 2 条，ADR-036 决策 3/4/5）。
+"""步骤：选片八维质量分 + 新鲜度调权（ADR-036 决策 3/4，**正式 step**）。
 
-⚠️ **本文件是探针，不是生产实现** —— 打分函数**刻意不落在
-``src/liveclip/``**（红线：等 review 分数合理再正式化成 ``scoring.py``）。
-本文件里的评分规则全是**初值**，阈值/权重/词库都不自己改（prompt §27.3 第 5 条）。
+> prompt-03-v2-wrapup 任务二：把 ``scripts/probe_scoring.py`` 的探针逻辑
+> **原样搬迁**进 ``src/liveclip/steps/scoring.py``（session 化已在 ADR-044 完成）。
+> **红线：打分函数初值（阈值/权重/词库）一个字未改** —— 只做「探针 → 正式 step」
+> 的搬迁；权重/满分线仍从 ``config.toml [steps.scoring]`` 读，词库仍在 STD-005。
 
-⚠️ **2026-12-15（ADR-044 任务二）已 session 化**，但**仍未正式化**：
-- **session 化**（本轮做）—— 新增 ``--session``，输入读
-  ``data/sessions/<session>/segments/``、质检清单读
-  ``data/recut/<session>/quality_checklist.json``、产出落
-  ``data/recut/<session>/scoring/``；不给 ``--session`` 时保留探针期硬编码
-  默认路径（复现用）。
-- **正式化（未做，红线）** —— RES-030/031/032/033 **每一篇**的「留给后续」
-  都写着「打分函数正式化（``scoring.py``）→ **待分数 review 通过后另行指令**」，
-  RES-033 §5 红线自查第 3 条也确认「打分仍探针、不进生产代码」，
-  **至今无「分数 review 通过」的记录** ⇒ 不擅自搬进 ``src/liveclip/``。
-  ⚠️ **编排层仍调用本探针**（ADR-044 决策 1 的 scoring 环节）⇒ 主链路能跑通，
-  但 ``quality_score.json`` 是**探针产出**，不是正式 step 的产出。
+**输入**（场次内聚路径，由 :class:`Workspace` 推导）::
+
+    data/recut/<session>/quality_checklist.json   ← recut_candidates 产出
+    data/sessions/<session>/segments/              ← plan.json / analysis_llm.json / transcript.json
+    data/ledger/upload.jsonl                       ← 同款发布历史（调权层，可缺）
+
+**输出**::
+
+    data/recut/<session>/scoring/quality_score.json   ← match 的选组输入
+    data/recut/<session>/scoring/scoring_report.md    ← 分布报告
+    data/recut/<session>/scoring/unmatched_words.json ← 未命中词清单（迭代闭环输入）
 
 **三层结构**（ADR-036 决策 2）：
 
-1. **前置硬过滤** —— 黑帧/静音/孤组（这里只做**标注**，不改判），
-   不进分；
+1. **前置硬过滤** —— 黑帧/静音（❌ 故障）/ 孤组（❌ 孤组）由质检清单标注，
+   不进分；match 取 Top N 前会剔除这两类；
 2. **八维质量分**（0–100）—— 本文件的主体；
 3. **选片调权** —— 同款发布间隔系数，**独立层**，不混进质量分。
 
-**最终选片分 = 质量分 × 调权系数**。
+⚠️ **超时组（``over_n=true``）正常参与打分**（prompt-03-v2-wrapup 任务一）——
+超时只是展示字段，不再带任何降分意图。
 
 **0 豆 0 LLM**：纯计算 + 已落盘数据。
-
-用法::
-
-    .venv/bin/python scripts/probe_scoring.py
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import re
 import statistics
-import sys
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "src"))
-
-from liveclip.copy import (  # noqa: E402
+from liveclip.copy import (
     group_dense_units_into_adjacent_groups,
     parse_dense_units,
     parse_transcript_sentences,
     split_orphan_groups,
 )
-from liveclip.core.config import ScoreConfig, load_step_config  # noqa: E402
-from liveclip.glossary import (  # noqa: E402
+from liveclip.core.config import ScoreConfig
+from liveclip.core.errors import HardFailure
+from liveclip.core.outcome import StepOutcome
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
+from liveclip.glossary import (
     correct_text,
     load_carrier_words,
     load_strong_selling_points,
     load_weak_selling_points,
     match_selling_points,
 )
+
+__all__ = ["run"]
 
 # ═══════════════════════════════════════════════════════════════════
 # 常量（ADR-036 决策 3/4/5 的初值 —— ⚠️ 全是初值，不自己调）
@@ -330,6 +328,7 @@ def _build_groups(
     *,
     gap_seconds: float,
     max_group_duration: float,
+    min_selling_points: int,
 ) -> tuple[list[Any], list[Any]]:
     """切组 + 孤组切分（**复用生产函数**，不另造轮子）。"""
     groups = group_dense_units_into_adjacent_groups(
@@ -338,7 +337,7 @@ def _build_groups(
         max_group_duration=max_group_duration,
         segment_starts=starts,
     )
-    kept, orphans = split_orphan_groups(groups, min_selling_points=3)
+    kept, orphans = split_orphan_groups(groups, min_selling_points=min_selling_points)
     return list(kept), list(orphans)
 
 
@@ -476,13 +475,11 @@ def correlation_matrix(
 # ═══════════════════════════════════════════════════════════════════
 
 
-def _load_score_config(path: Path) -> tuple[ScoreConfig, dict[str, float]]:
-    """从 ``config.toml [steps.score]`` 读打分参数。
+def _weights_from_cfg(cfg: ScoreConfig) -> dict[str, float]:
+    """从 :class:`ScoreConfig` 取八维权重（config 由 run_step 已读好）。
 
-    :return: ``(配置对象, 权重映射)``
-    :raises SystemExit: 权重合计 ≠ 1.0（**报错停** —— 权重漂了分数没意义）
+    :raises HardFailure: 权重合计 ≠ 1.0（**报错停** —— 权重漂了分数没意义）
     """
-    cfg = load_step_config(path, "score", ScoreConfig)
     weights = {
         "duration_fit": cfg.weight_duration_fit,
         "selling_density": cfg.weight_selling_density,
@@ -495,11 +492,11 @@ def _load_score_config(path: Path) -> tuple[ScoreConfig, dict[str, float]]:
     }
     total = sum(weights.values())
     if abs(total - 1.0) > 1e-6:
-        raise SystemExit(
-            f"config.toml [steps.score] 的八维权重合计 = {total:.6f}（应为 1.0）"
+        raise HardFailure(
+            f"config.toml [steps.scoring] 的八维权重合计 = {total:.6f}（应为 1.0）"
             " —— 报错停，不打分（权重漂了分数没意义）"
         )
-    return cfg, weights
+    return weights
 
 
 def _pick_baseline(out_dir: Path, explicit: str | None) -> Path | None:
@@ -536,18 +533,27 @@ def _baseline_label(path: Path | None) -> str:
     return f"RES-{match.group(1)}" if match else path.name
 
 
-def run(args: argparse.Namespace) -> int:
-    checklist_path = Path(args.checklist)
-    evidence_dir = Path(args.evidence)
-    out_dir = Path(args.out)
+def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
+    """跑一遍选片打分（正式 step 契约：Workspace / ScoreConfig / ReportWriter）。"""
+    del report  # 本步骤不产 warning（纯计算，结果全在报告 md 里）
+    checklist_path = ws.recut / "quality_checklist.json"
+    evidence_dir = ws.segments
+    out_dir = ws.recut / "scoring"
+    if not checklist_path.exists():
+        raise HardFailure(
+            f"缺少质检清单 {checklist_path} —— 请先跑 recut_candidates 步骤"
+        )
+    if not evidence_dir.exists():
+        raise HardFailure(f"缺少场次分段目录 {evidence_dir}")
 
     # ⚠️ **参数从 config 读**（ADR-037 决策 4）—— 代码里不存权重/满分线
-    cfg, weights = _load_score_config(Path(args.config))
+    weights = _weights_from_cfg(cfg)
+    gap_seconds = cfg.group_gap_seconds
+    max_group_duration = cfg.max_group_duration
+    min_selling_points = cfg.min_selling_points
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
 
     checklist = _read_json(checklist_path)
-    params = checklist.get("params", {})
-    gap_seconds = float(params.get("gap_seconds", 50.0))
-    max_group_duration = float(params.get("max_group_duration", MAX_GROUP_DURATION))
 
     units, starts = _load_units(evidence_dir)
     sentences = parse_transcript_sentences(_read_json(evidence_dir / "transcript.json"))
@@ -556,10 +562,11 @@ def run(args: argparse.Namespace) -> int:
         starts,
         gap_seconds=gap_seconds,
         max_group_duration=max_group_duration,
+        min_selling_points=min_selling_points,
     )
     group_by_style = {g.style_index: g for g in kept_groups}
 
-    upload_history, ledger_note = _load_upload_history(Path(args.ledger_dir))
+    upload_history, ledger_note = _load_upload_history(ws.ledger)
     strong_words = load_strong_selling_points()
     carrier_words = load_carrier_words()
     weak_words = load_weak_selling_points()
@@ -656,15 +663,21 @@ def run(args: argparse.Namespace) -> int:
         days = None
         if sku and sku in upload_history:
             latest = max(upload_history[sku])
-            days = _days_since(latest, args.now)
+            days = _days_since(latest, now)
         factor = freshness_factor(days, cfg)
 
         over_n = duration > max_group_duration
         notes: list[str] = []
         if over_n:
-            notes.append("该条超时、修完吸附 bug 后会重切，分数不参与最终选片")
+            # ⚠️ **超时仅展示、正常参与打分**（prompt-03-v2-wrapup 任务一）
+            notes.append(
+                f"该条超时（> N={max_group_duration:g}s）—— 仅展示字段，"
+                "不淘汰、正常参与打分（2.0 组≠成片）"
+            )
         if entry.get("verdict") == "⚠️ 需人看":
             notes.append("质检标 ⚠️ 需人看（不自动淘汰）")
+        if entry.get("verdict") in ("❌ 故障", "❌ 孤组"):
+            notes.append(f"质检硬淘汰（{entry.get('verdict')}）—— match 选组时剔除")
 
         rows.append(
             {
@@ -698,9 +711,11 @@ def run(args: argparse.Namespace) -> int:
     score_path.write_text(
         json.dumps(
             {
-                "generated_at": args.now,
-                "probe": True,
-                "note": "探针版八维打分；阈值/权重/词库全是初值（ADR-036 / prompt §27.3 第 5 条）",
+                "generated_at": now,
+                "step": "scoring",
+                "probe": False,
+                "note": "正式 step（原 probe_scoring 搬迁，初值未改）；阈值/权重/词库全是初值"
+                "（ADR-036 / prompt §27.3 第 5 条）",
                 "params": {
                     "gap_seconds": gap_seconds,
                     "max_group_duration": max_group_duration,
@@ -718,13 +733,14 @@ def run(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
 
-    baseline_path = _pick_baseline(out_dir, args.baseline)
+    baseline_path = _pick_baseline(out_dir, None)
     baseline = None
     if baseline_path is not None and baseline_path.exists():
         baseline = _read_json(baseline_path)
 
+    report_path = out_dir / "scoring_report.md"
     _write_report(
-        out_dir / "scoring_report.md",
+        report_path,
         rows,
         ledger_note,
         max_group_duration,
@@ -735,10 +751,39 @@ def run(args: argparse.Namespace) -> int:
         baseline,
         _baseline_label(baseline_path),
     )
+
+    # ── 未命中词清单独立落盘（prompt-03-v2-wrapup 任务六）────────────
+    # 迭代闭环输入：review → 补 STD-005 词表。**本轮不补词**。
+    unmatched_counts: dict[str, int] = {}
+    for row in rows:
+        for word in row.get("unmatched_words", []) or []:
+            key = str(word)
+            unmatched_counts[key] = unmatched_counts.get(key, 0) + 1
+    unmatched_words = [
+        {"word": word, "count": count}
+        for word, count in sorted(
+            unmatched_counts.items(), key=lambda kv: (-kv[1], kv[0])
+        )
+    ]
+    unmatched_path = out_dir / "unmatched_words.json"
+    unmatched_path.write_text(
+        json.dumps(unmatched_words, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
     _print_summary(rows, ledger_note, max_group_duration, weights)
     print(f"\n质量分落盘 → {score_path}")
-    print(f"分布报告 → {out_dir / 'scoring_report.md'}")
-    return 0
+    print(f"分布报告 → {report_path}")
+    print(f"未命中词落盘 → {unmatched_path}（{len(unmatched_words)} 个唯一词）")
+    return StepOutcome(
+        status="ok",
+        exit_code=0,
+        artifacts=(score_path, report_path, unmatched_path),
+        message=(
+            f"打分完成：{len(rows)} 组｜质量分 → {score_path.name}｜"
+            f"未命中词 {len(unmatched_words)} 个"
+        ),
+    )
 
 
 def _sku_for_group(evidence_dir: Path, group_start: float) -> str:
@@ -1008,7 +1053,7 @@ def _print_summary(
     final = [r["final_score"] for r in rows]
     over = [r["group_id"] for r in rows if r["over_n"]]
 
-    print("═══ 选片八维打分 dry-run（探针）═══")
+    print("═══ 选片八维打分（scoring step）═══")
     print(f"候选 {len(rows)} 条（超时 {len(over)} 条：{over}）")
     print(f"调权：{ledger_note}")
     print("")
@@ -1029,87 +1074,3 @@ def _print_summary(
         "   「卖点密度」vs「卖点丰富度」相关系数 = "
         f"{matrix['selling_density']['selling_richness']:.3f}（原始值口径）"
     )
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="选片八维打分 dry-run 探针")
-    parser.add_argument(
-        "--root",
-        default="data",
-        type=Path,
-        help="落盘根目录（默认 data）—— 编排层传进来，与其它步骤同口径",
-    )
-    parser.add_argument(
-        "--session",
-        default=None,
-        help=(
-            "场次 ID（如 ``7716544547778398996``）—— **session 化的主入口**："
-            "质检清单读 ``data/recut/<session>/quality_checklist.json``、"
-            "dense 权威源读 ``data/sessions/<session>/segments/``、"
-            "产出落 ``data/recut/<session>/scoring/``。"
-            "⚠️ **不给则走探针期的硬编码默认路径**"
-        ),
-    )
-    parser.add_argument(
-        "--checklist",
-        default=None,
-        help="质检清单路径",
-    )
-    parser.add_argument(
-        "--evidence",
-        default=None,
-        help="dense 权威源目录",
-    )
-    parser.add_argument(
-        "--out",
-        default=None,
-        help="产出目录",
-    )
-    parser.add_argument(
-        "--ledger-dir",
-        default="data/ledger",
-        help="账本目录（upload.jsonl 在这里）",
-    )
-    parser.add_argument(
-        "--config",
-        default="config.toml",
-        help="config.toml 路径（打分参数在 [steps.score] 段）",
-    )
-    parser.add_argument(
-        "--now",
-        default="2026-12-13T12:21:00+08:00",
-        help="计算发布间隔用的「现在」时间（ISO 8601）",
-    )
-    parser.add_argument(
-        "--baseline",
-        default=None,
-        help=(
-            "基线快照路径（json）。默认取 --out 下最新的 "
-            "quality_score.res*-baseline.json（轮次会漂，写死会对比陈旧快照）"
-        ),
-    )
-    args = parser.parse_args()
-
-    # ── session 化（ADR-044 决策 1）─────────────────────────────────
-    # ⚠️ **evidence 目录 = 该场次的 segments 目录**（同结构：
-    # analysis_llm.json + plan.json + transcript.json）
-    if args.session:
-        recut_dir = args.root / "recut" / args.session
-        args.checklist = args.checklist or recut_dir / "quality_checklist.json"
-        args.evidence = args.evidence or (args.root / "sessions" / args.session / "segments")
-        args.out = args.out or (recut_dir / "scoring")
-    else:
-        # ⚠️ **探针期兜底** —— 无 --session 时保留硬编码默认（探针复现用）
-        args.checklist = args.checklist or "data/recut/s25/quality_checklist.json"
-        args.evidence = args.evidence or "docs/research/evidence/028-s25-full-recut"
-        args.out = args.out or "data/recut/s25/scoring"
-        print(
-            "⚠️ 未给 --session —— 走探针期硬编码默认路径（探针复现用）",
-            file=sys.stderr,
-        )
-
-    return run(args)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

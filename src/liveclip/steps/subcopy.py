@@ -199,7 +199,7 @@ def run(
     # ⚠️ **孤组不产出文案 / 不产出成片**，但**必须落盘**（不静默丢）。
     kept_groups, orphan_groups = split_orphan_groups(
         groups,
-        min_selling_points=cfg.top_selling_points,
+        min_selling_points=cfg.min_selling_points,
     )
     if orphan_groups:
         for orphan in orphan_groups:
@@ -221,16 +221,16 @@ def run(
             "subcopy",
             "orphans",
             f"**{len(orphan_groups)} 个孤组被丢弃**（卖点并集 < "
-            f"{cfg.top_selling_points}）—— 不出成片，清单见 "
+            f"{cfg.min_selling_points}）—— 不出成片，清单见 "
             f"{ORPHAN_NAME}（人工复核可见）",
             orphan_count=len(orphan_groups),
             orphan_indices=[o.style_index for o in orphan_groups],
-            min_selling_points=cfg.top_selling_points,
+            min_selling_points=cfg.min_selling_points,
         )
     if not kept_groups:
         raise HardFailure(
             f"聚类后 {len(groups)} 个组**全部是孤组**（卖点并集 < "
-            f"{cfg.top_selling_points}）—— 无可产出的文案"
+            f"{cfg.min_selling_points}）—— 无可产出的文案"
         )
 
     # ── 只跑选中的组（§25 决策 3 / prompt §31.2）────────────────────
@@ -691,7 +691,7 @@ def _write_orphans(
     path.write_text(
         json.dumps(
             {
-                "min_selling_points": cfg.top_selling_points,
+                "min_selling_points": cfg.min_selling_points,
                 "group_gap_seconds": cfg.group_gap_seconds,
                 "max_group_duration": cfg.max_group_duration,
                 "kept_group_count": len(kept),

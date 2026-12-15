@@ -158,7 +158,7 @@ def run(
         raise HardFailure("dense 话题单元聚类后没有相邻组 —— 无可精剪内容")
 
     kept_groups, orphan_groups = split_orphan_groups(
-        groups, min_selling_points=cfg.top_selling_points
+        groups, min_selling_points=cfg.min_selling_points
     )
 
     # ── 同款去重剔除（ADR-038 §4 决策 2）──────────────────────────────
@@ -306,6 +306,7 @@ def run(
                 "failed": failed,
                 "skipped": skipped,
                 "orphan_groups": [o.style_index for o in orphan_groups],
+                "min_selling_points": cfg.min_selling_points,
                 "dedup_dropped": dedup_skipped,
                 "rows": rows,
             },

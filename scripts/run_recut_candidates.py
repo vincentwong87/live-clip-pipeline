@@ -14,13 +14,18 @@ analysis_llm.json + plan.json + transcript.json
 候选素材 mp4（43 条）+ 质检清单 json（每条一档）
 ```
 
-**质检三档**（§25.4）：
+**质检分档**（§25.4；2026-12-15 拆筐 —— prompt-03-v2-wrapup 任务一）：
 
 | 档 | 判据 |
 |---|---|
-| ❌ 技术淘汰 | 成片时长 > N / 孤组 / 黑帧·静音故障 |
+| ❌ 故障 | 黑帧 / 静音故障（吸附后无可用单元也归此档）—— **硬淘汰** |
+| ❌ 孤组 | 卖点并集不足（< min_selling_points）—— **硬淘汰** |
 | ⚠️ 需人看 | 命中换款词 / 封面禁词 / 单元数 > 5 / 去气口省时 = 0 |
 | ✅ 自动放行 | 以上全不命中 |
+
+⚠️ **「成片时长 > N」不再淘汰**（拆筐）：超时来自句子吸附外扩，且 2.0 已接
+trim15 精剪后「组 ≠ 成片」⇒ 超时只作**展示字段** ``duration_over_n``（仍标
+「超 60s」供人看），**不进淘汰 verdict**、正常参与打分/匹配。
 
 ⚠️ **只分档 + 标注，不自动淘汰、不自动改** —— 放行条件定义权在人
 （ADR-035 决策 8.4）。
@@ -57,7 +62,7 @@ from liveclip.copy import (  # noqa: E402
     scan_cover_forbidden,
     split_orphan_groups,
 )
-from liveclip.core.config import TrimConfig, load_step_config  # noqa: E402
+from liveclip.core.config import GroupingConfig, TrimConfig, load_step_config  # noqa: E402
 from liveclip.glossary import load_cover_forbidden, load_style_switch_words  # noqa: E402
 from liveclip.subclip import SentenceSpan  # noqa: E402
 from liveclip.trim_silence import (  # noqa: E402
@@ -238,11 +243,22 @@ def main() -> int:
     ap.add_argument("--source", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--work", type=Path, default=None)
-    ap.add_argument("--gap", type=float, default=50.0)
-    ap.add_argument("--max-duration", type=float, default=60.0)
-    ap.add_argument("--min-points", type=int, default=3)
+    ap.add_argument(
+        "--config",
+        default="config.toml",
+        help="config.toml 路径（切组参数读 [steps.grouping] —— 单一来源，任务五）",
+    )
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
+
+    # ── 切组参数：**只读 config.toml [steps.grouping]**（任务五收敛）──
+    cfg_path = Path(args.config)
+    if not cfg_path.is_absolute() and not cfg_path.exists():
+        cfg_path = REPO / cfg_path
+    gcfg = load_step_config(cfg_path, "grouping", GroupingConfig)
+    gap_seconds = gcfg.gap_seconds
+    max_group_duration = gcfg.max_group_duration
+    min_selling_points = gcfg.min_selling_points
 
     # ── session 化：路径按场次推导（ADR-044 决策 1）───────────────────
     # ⚠️ **源视频** = ``data/sessions/<session>/raw/<session>.mp4``（run_batch
@@ -297,30 +313,31 @@ def main() -> int:
     units = parse_dense_units(analysis, segment_starts=seg_starts)
     groups = group_dense_units_into_adjacent_groups(
         units,
-        gap_seconds=args.gap,
-        max_group_duration=args.max_duration,
+        gap_seconds=gap_seconds,
+        max_group_duration=max_group_duration,
         segment_starts=seg_starts,
     )
-    kept, orphans = split_orphan_groups(groups, min_selling_points=args.min_points)
+    kept, orphans = split_orphan_groups(groups, min_selling_points=min_selling_points)
 
     print("═══ §25.3 全量重切候选素材 ═══")
     print(
         f"dense 话题单元 {len(units)} → 组 {len(groups)} → 保留 {len(kept)} / 孤组 {len(orphans)}"
     )
     print(
-        f"参数：gap={args.gap:g}s  N={args.max_duration:g}s  crf={tcfg.crf}  preset={tcfg.preset}"
+        f"参数：gap={gap_seconds:g}s  N={max_group_duration:g}s "
+        f"min_points={min_selling_points}  crf={tcfg.crf}  preset={tcfg.preset}"
     )
     print(f"源视频：{args.source}\n")
 
     by_index = {unit.index: unit for unit in units}
     checklist: list[dict[str, Any]] = []
 
-    # ── ③ 孤组：直接进质检清单（❌ 技术淘汰）──────────────────────
+    # ── ③ 孤组：直接进质检清单（❌ 孤组 —— 硬淘汰）──────────────
     for orphan in orphans:
         checklist.append(
             {
                 "group": orphan.style_index,
-                "verdict": "❌ 技术淘汰",
+                "verdict": "❌ 孤组",
                 "reasons": ["孤组（卖点并集不足）"],
                 "orphan": True,
                 "group_range": [round(orphan.start, 1), round(orphan.end, 1)],
@@ -367,7 +384,7 @@ def main() -> int:
         }
 
         if not snapped:
-            record["verdict"] = "❌ 技术淘汰"
+            record["verdict"] = "❌ 故障"
             record["reasons"] = ["吸附后无可用单元（全部过短）"]
             record["candidate_path"] = None
             checklist.append(record)
@@ -425,16 +442,19 @@ def main() -> int:
             }
         )
 
-        # ── §25.4 机械判据 ─────────────────────────────────────
+        # ── §25.4 机械判据（2026-12-15 拆筐：超时仅展示，不淘汰）──
         reasons: list[str] = []
         verdict = "✅ 自动放行"
+        duration_over_n = meta["output_s"] > max_group_duration
 
-        # ❌ 技术淘汰 1：成片时长 > N
-        if meta["output_s"] > args.max_duration:
-            reasons.append(f"成片时长 {meta['output_s']:.1f}s > N({args.max_duration:g}s)")
-            verdict = "❌ 技术淘汰"
+        # ⚠️ 超时 **仅展示**（不判淘汰、不改 verdict）—— 组 ≠ 成片
+        if duration_over_n:
+            reasons.append(
+                f"成片时长 {meta['output_s']:.1f}s > N({max_group_duration:g}s)"
+                "（仅展示，不淘汰）"
+            )
 
-        # ❌ 技术淘汰 2：黑帧 / 静音故障
+        # ❌ 故障：黑帧 / 静音故障（硬淘汰）
         blacks = detect_black_frames(dest)
         silences = detect_long_silences(dest, noise_db=params.noise_db)
         silence_ratio = (
@@ -444,10 +464,10 @@ def main() -> int:
         )
         if blacks:
             reasons.append(f"黑帧 {len(blacks)} 段（≥0.5s）")
-            verdict = "❌ 技术淘汰"
+            verdict = "❌ 故障"
         if silence_ratio >= 0.5:
             reasons.append(f"静音占比 {silence_ratio * 100:.0f}%（≥50%）")
-            verdict = "❌ 技术淘汰"
+            verdict = "❌ 故障"
 
         # ⚠️ 需人看 1：换款词
         joined_points = " ".join(group.selling_points)
@@ -458,29 +478,32 @@ def main() -> int:
 
         # ⚠️ 需人看 3：单元数 > 5
         # ⚠️ 需人看 4：去气口省时 = 0
+        # 硬淘汰（❌ 故障 / ❌ 孤组）不被「需人看」覆盖
         if group.unit_count > 5:
             reasons.append(f"单元数 {group.unit_count} > 5")
-            verdict = "⚠️ 需人看" if verdict != "❌ 技术淘汰" else verdict
+            verdict = "⚠️ 需人看" if verdict not in ("❌ 故障", "❌ 孤组") else verdict
         if meta["saved_s"] <= 0:
             reasons.append("去气口省时 = 0")
-            verdict = "⚠️ 需人看" if verdict != "❌ 技术淘汰" else verdict
+            verdict = "⚠️ 需人看" if verdict not in ("❌ 故障", "❌ 孤组") else verdict
         if switch_hits:
             reasons.append(f"命中换款词 {'、'.join(switch_hits)}")
-            verdict = "⚠️ 需人看" if verdict != "❌ 技术淘汰" else verdict
+            verdict = "⚠️ 需人看" if verdict not in ("❌ 故障", "❌ 孤组") else verdict
         if cover_hits:
             reasons.append(f"命中封面禁词 {'、'.join(cover_hits)}")
-            verdict = "⚠️ 需人看" if verdict != "❌ 技术淘汰" else verdict
+            verdict = "⚠️ 需人看" if verdict not in ("❌ 故障", "❌ 孤组") else verdict
 
         record.update(
             {
                 "verdict": verdict,
                 "reasons": reasons,
+                # 超时 = 纯展示字段（不淘汰；prompt-03-v2-wrapup 任务一）
+                "duration_over_n": duration_over_n,
                 "black_segments": len(blacks),
                 "silence_ratio": round(silence_ratio, 3),
                 "style_switch_hits": switch_hits,
                 "cover_forbidden_hits": cover_hits,
                 "mechanical": {
-                    "duration_over_n": meta["output_s"] > args.max_duration,
+                    "duration_over_n": duration_over_n,
                     "black_frames": len(blacks),
                     "silence_ratio": round(silence_ratio, 3),
                     "unit_count_over_5": group.unit_count > 5,
@@ -505,9 +528,9 @@ def main() -> int:
     payload = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "params": {
-            "gap_seconds": args.gap,
-            "max_group_duration": args.max_duration,
-            "min_selling_points": args.min_points,
+            "gap_seconds": gap_seconds,
+            "max_group_duration": max_group_duration,
+            "min_selling_points": min_selling_points,
             "trim": {
                 "noise_db": params.noise_db,
                 "min_silence_dur": params.min_silence_dur,
