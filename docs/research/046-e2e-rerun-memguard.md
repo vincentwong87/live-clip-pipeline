@@ -318,4 +318,5 @@ REAL_EXIT=0
 **LLM 估的款时间窗会把不同时刻的衣服混进一个 style 记录** ⇒ `color_and_style`
 描述的是**另一个时刻的衣服**。
 
-**这直接喂给 match 的 LLM 做款号视觉匹配** ⇒ 描述错 ⇒ 款号可能回绑错。
+~~**这直接喂给 match 的 LLM 做款号视觉匹配** ⇒ 描述错 ⇒ 款号可能回绑错。~~
+**（上句结论作废，2026-12-15 查证修正）**：match 做的是「帧 vs 飞书图库」**纯视觉匹配，不读 `color_and_style`** ⇒ 描述错**不会**导致款号回绑错。它实际污染的是 cover / copy / subtitle 三处**文本生成**（封面文案、标题描述、字幕）。已由 [ADR-043](../adr/043-visual-description-authority.md) 定案：画面描述权威来源改为 match 的 `video_description`（与帧对齐、已产出但此前未接线），`color_and_style` 降级为内部对照证据。

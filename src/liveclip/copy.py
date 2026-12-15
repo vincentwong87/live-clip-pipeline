@@ -54,6 +54,12 @@ from liveclip.core.config import CopyConfig
 from liveclip.core.errors import HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
+from liveclip.core.visual_description import (
+    MATCH_RESULT_REL,
+    load_group_ranges,
+    load_visual_descriptions,
+    resolve_by_time,
+)
 from liveclip.core.workspace import Workspace
 from liveclip.glossary import Glossary, default_glossary, load_cover_forbidden
 from liveclip.match import LLMUsage
@@ -194,11 +200,16 @@ class StyleCopyInput:
     """一款的**生成素材**（送 LLM 的内容，已脱敏）。
 
     ⚠️ **不含款号**（ADR-016 决策 5）—— 只有 ``style_index``。
+
+    ⚠️ **画面描述字段是 ``visual_description``**（ADR-043 决策 1）——
+    权威来源 = match 的 ``video_description``。⚠️ **它可以是空串**
+    （match 没跑 / manual 档 / 无匹配）⇒ 决策 3 兜底：只写 ``fabric_term``
+    + 卖点，**颜色款式不强写**，**不退回** chat 的 ``color_and_style``。
     """
 
     style_index: int
     fabric_term: str
-    color_and_style: str
+    visual_description: str
     style_start: float
     style_end: float
     dense_range: tuple[float, float] | None
@@ -722,7 +733,11 @@ def build_prompt(
         "【款式】",
         f"款式序号：{item.style_index}",
         f"面料：{item.fabric_term or '（分析未给出正词）'}",
-        f"颜色与款式：{item.color_and_style or '（分析未给出描述）'}",
+        # ⚠️ **画面描述 = match 的 video_description**（ADR-043 决策 1）。
+        # ⚠️ **空 ⇒ 不写这一行**（决策 3）—— 不写「（分析未给出描述）」这种
+        # 误导性占位（会让模型以为「有描述但没写出来」），更**不退回**
+        # chat 的 color_and_style（那是另一个时刻的衣服）。
+        *([f"画面描述：{item.visual_description}"] if item.visual_description.strip() else []),
         f"款式区间：{item.style_start:.0f}-{item.style_end:.0f} 秒",
         f"卖点密集区间：{dense_text}",
         "",
@@ -813,20 +828,32 @@ def build_payloads(
     analysis: CopyAnalysis,
     styles: Sequence[CopyStyle],
     selected: Sequence[int],
+    *,
+    visual_descriptions: Mapping[int, str] | None = None,
 ) -> list[StyleCopyInput]:
     """组装待生成款的素材（**已脱敏**）。
 
     :param analysis: 内容分析（提供事实分段）
     :param styles: 款级属性列表
     :param selected: 入选的 ``style_index`` 列表
+    :param visual_descriptions: ``{style_index: 画面描述}`` —— **来自 match 的
+        ``video_description``**（ADR-043 决策 1 的权威来源）。
+        ``None`` ⇒ 没有 match 结果 ⇒ 全部落到决策 3 兜底。
     :return: 每个入选款一个 :class:`StyleCopyInput`
 
     ⚠️ **只取该款区间内的事实**（含边界重叠）—— 素材越界，模型越容易串款。
     ⚠️ **含价格 / 成本 / 供应商的素材整段剔除**（spec §4.1）—— 见
     :data:`_FACT_FORBIDDEN_PATTERNS`。
+
+    ⚠️ **画面描述取 ``video_description``，不是 ``color_and_style``**
+    （ADR-043 决策 1）：``color_and_style`` 是 chat 在**段级（300–400s）**尺度
+    估的（RES-046 §4.8 实测 3/5 张冠李戴），而 ``video_description`` 是 match
+    **看帧**产出的、与画面严格对齐。⚠️ **取不到就是取不到**（决策 3）——
+    **绝不退回 ``color_and_style``**，颜色款式不强写。
     """
     wanted = set(selected)
     by_index = {style.style_index: style for style in styles}
+    descriptions = visual_descriptions or {}
     out: list[StyleCopyInput] = []
 
     for index in sorted(wanted):
@@ -843,7 +870,9 @@ def build_payloads(
             StyleCopyInput(
                 style_index=style.style_index,
                 fabric_term=style.fabric_term,
-                color_and_style=style.color_and_style,
+                # ⚠️ **权威来源 = match 的 video_description**（ADR-043 决策 1）。
+                # ⚠️ **空就是空**（决策 3）—— 不退回 chat 的 color_and_style。
+                visual_description=str(descriptions.get(index, "") or ""),
                 style_start=style.start,
                 style_end=style.end,
                 dense_range=style.dense_range,
@@ -1336,11 +1365,49 @@ def run_copy(
         language_source=language_source,
     )
 
-    payloads = build_payloads(analysis, analysis.styles, selected)
+    # ── 画面描述的权威来源 = match 的 video_description（ADR-043 决策 1）──
+    # ⚠️ **match 没跑 / manual 档 ⇒ 全部为空** ⇒ 决策 3 兜底（只写面料+卖点）。
+    # ⚠️ **绝不退回 chat 的 color_and_style**（张冠李戴，比没有更糟）。
+    visual_descriptions = _load_visual_descriptions_for_session(ws, analysis.styles)
+    usable = sum(1 for text in visual_descriptions.values() if text.strip())
+    report.warning(
+        "copy",
+        session,
+        (
+            f"画面描述来源 = match video_description"
+            f"（{usable}/{len(visual_descriptions)} 组有描述）"
+            if visual_descriptions
+            else "画面描述来源 = match video_description（**无 match 结果 ⇒ 降级为只写面料+卖点**）"
+        ),
+        visual_description_groups=len(visual_descriptions),
+        visual_description_usable=usable,
+    )
+
+    payloads = build_payloads(
+        analysis,
+        analysis.styles,
+        selected,
+        visual_descriptions=visual_descriptions,
+    )
     if not payloads:
         raise HardFailure(f"入选款 {selected} 在 {analysis_path.name} 里找不到对应款式")
 
     if dry_run:
+        # ⚠️ **dry-run 预览画面描述来源**（ADR-043 验证方式）——
+        # 每款打印「来源 = video_description，值 = X」或「空 → 降级」。
+        print("\n═══ 画面描述预览（ADR-043 · 权威来源 = match video_description）═══")
+        for draft in payloads:
+            description = draft.visual_description.strip()
+            if description:
+                print(
+                    f"  款 {draft.style_index:>2} ｜ 画面描述来源 = video_description，值 = {description}"
+                )
+            else:
+                print(
+                    f"  款 {draft.style_index:>2} ｜ video_description 空 → 降级为只写 "
+                    f"fabric_term + 卖点（面料：{draft.fabric_term or '（无）'}）"
+                )
+        print("═══ 预览结束 ═══\n")
         for draft in payloads:
             print(
                 f"[dry-run] 款式 {draft.style_index} ｜ {draft.fabric_term} ｜ "
@@ -1565,6 +1632,35 @@ def _ledger_key_by_index(preselect_path: Path) -> dict[int, str]:
     return out
 
 
+def _load_visual_descriptions_for_session(
+    ws: Workspace,
+    styles: Sequence[CopyStyle],
+) -> dict[int, str]:
+    """读 match 的画面描述 → ``{款序号: 画面描述}``（1.0 链路按**时间区间**对齐）。
+
+    ⚠️ **1.0 必须按时间对齐**（ADR-043 决策 2 的实现要点）：1.0 的
+    ``style_index`` 来自 ``analysis.json`` 的款序号（chat 分析产出），
+    而 match 的 ``group_id`` 来自选片打分产物的组号 —— **两套编号不同源**，
+    按序号对齐就是张冠李戴（正是本 ADR 要根治的病）。
+
+    ⚠️ **match 没跑 ⇒ 返回空 dict** ⇒ 决策 3 兜底（只写面料 + 卖点）。
+    """
+    recut_dir = ws.recut
+    descriptions = load_visual_descriptions(recut_dir / MATCH_RESULT_REL)
+    if not descriptions:
+        return {}
+    group_ranges = load_group_ranges(recut_dir)
+    if not group_ranges:
+        return {}
+
+    out: dict[int, str] = {}
+    for style in styles:
+        text = resolve_by_time(descriptions, group_ranges, style.start, style.end)
+        if text:
+            out[style.style_index] = text
+    return out
+
+
 def _ledger_skus(ledger_path: Path) -> dict[str, str]:
     """台账 → ``{台账key: 款号}``。
 
@@ -1679,7 +1775,6 @@ STYLE_PROMPT_TEMPLATE = """你是跨境女装短视频的文案写手（东南�
 # | ``analysis._source`` 语言标记 | 转写文本本身判定 | ADR-016 决策 3b 四级链复用 |
 #
 # 本段全部是**纯函数**（零 IO、零网络）—— IO 与 MiniMax 调用在步骤层。
-
 
 
 @dataclass(frozen=True, slots=True)
@@ -2015,9 +2110,11 @@ def parse_subclip_spans(payload: Mapping[str, Any]) -> tuple[SubClipSpan, ...]:
             # ⚠️ **兜底**：没有 dense 归属时，子片段自身区间就是「dense 区间」。
             # （否则 L3 会把该子片段的素材全过滤掉 ⇒ 该组直接消失。）
             dense_spans = (
-                DenseSpan(start=start, end=end, selling_points=tuple(
-                    str(p) for p in points if str(p).strip()
-                )),
+                DenseSpan(
+                    start=start,
+                    end=end,
+                    selling_points=tuple(str(p) for p in points if str(p).strip()),
+                ),
             )
         out.append(
             SubClipSpan(
@@ -2448,7 +2545,6 @@ def _dominant_segments(
             home = span.segment_ids[0] if span.segment_ids else span.segment_id
         out[span.index] = home
     return out
-
 
 
 def parse_transcript_sentences(payload: Mapping[str, Any]) -> tuple[MaterialSentence, ...]:
@@ -2913,8 +3009,7 @@ def build_style_prompt(
         point_lines = []
         for ref in material.point_refs:
             point_lines.append(
-                f"- {ref.word}（{ref.start:.1f}-{ref.end:.1f} 秒"
-                f"，主播讲了 {ref.weight} 次）"
+                f"- {ref.word}（{ref.start:.1f}-{ref.end:.1f} 秒，主播讲了 {ref.weight} 次）"
             )
         points_block = "\n".join(point_lines)
     else:
@@ -3050,8 +3145,7 @@ def check_style_copy(
             return False, f"basis 缺 claim（{basis.start:.0f}-{basis.end:.0f}s）"
         if not _basis_matches_material(basis, material, tolerance):
             return False, (
-                f"basis 时间 {basis.start:.0f}-{basis.end:.0f}s 在素材里找不到对应句"
-                "（不许编区间）"
+                f"basis 时间 {basis.start:.0f}-{basis.end:.0f}s 在素材里找不到对应句（不许编区间）"
             )
 
     if not item.title.strip():

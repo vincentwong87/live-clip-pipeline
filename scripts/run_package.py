@@ -33,6 +33,13 @@ from typing import Any
 
 from liveclip.core.config import ConfigError, PackageConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.visual_description import (
+    MATCH_RESULT_REL,
+    load_group_ranges,
+    load_visual_descriptions,
+    resolve_by_index,
+    resolve_by_time,
+)
 from liveclip.core.workspace import Workspace
 from liveclip.package import TitleOverlay, extract_frames, package_many
 
@@ -204,6 +211,16 @@ def main(argv: list[str] | None = None) -> int:
         if not items:
             print(f"参数错误：清单里没有第 {args.style_index} 款", file=sys.stderr)
             return EXIT_USAGE
+
+    # ── 画面描述 = match 的 video_description（ADR-043 决策 1）──────────
+    # ⚠️ **候选目录**：选片目录名（--recut-session）+ 场次 ID（match 落盘处）
+    # —— 谁有 match 结果用谁。
+    recut_dirs = [args.root / "recut" / args.session]
+    if args.recut_session:
+        recut_dirs.insert(0, args.root / "recut" / args.recut_session)
+    items = _attach_visual_descriptions(items, recut_dirs)
+    _apply_visual_description_as_subtitle(items)
+    _print_visual_description_preview(items)
 
     if args.sku:
         for item in items:
@@ -489,6 +506,96 @@ def _group_ranges(recut_dir: Path) -> dict[int, float]:
     return out
 
 
+def _print_visual_description_preview(items: list[dict[str, object]]) -> None:
+    """**dry-run 预览**：每款的画面描述来源与取值（ADR-043 验证方式）。
+
+    打印两种状态之一：
+    - 「画面描述来源 = video_description，值 = X」
+    - 「video_description 空 → 降级为只写 fabric_term + 卖点」
+    """
+    print("\n═══ 画面描述预览（ADR-043 · 权威来源 = match video_description）═══")
+    if not items:
+        print("（没有条目）")
+        return
+    for item in items:
+        style_index = int(item.get("style_index", 0) or 0)
+        text = str(item.get("visual_description", "") or "")
+        title = str(item.get("title", "") or "")
+        if text.strip():
+            print(f"  款 {style_index:>2} ｜ 画面描述来源 = video_description，值 = {text}")
+        else:
+            print(
+                f"  款 {style_index:>2} ｜ video_description 空 → 降级为只写 "
+                f"fabric_term + 卖点（面料：{title or '（无）'}）"
+            )
+    print("═══ 预览结束 ═══\n")
+
+
+def _visual_descriptions(
+    recut_dirs: list[Path],
+) -> tuple[dict[int, Any], dict[int, tuple[float, float]]]:
+    """读 match 的画面描述 + 打分产物的组区间。
+
+    ⚠️ **多个候选目录** —— 2.0 的选片目录名（``--recut-session``）与场次 ID
+    可能不同，而 match 的结果落在 ``data/recut/<session>/match/`` ⇒
+    **逐个找，谁有 match 结果用谁**。
+
+    :return: ``(画面描述表, 组区间表)``；都没有 ⇒ ``({}, {})``
+    """
+    for recut_dir in recut_dirs:
+        descriptions = load_visual_descriptions(recut_dir / MATCH_RESULT_REL)
+        if descriptions:
+            return descriptions, load_group_ranges(recut_dir)
+    return {}, {}
+
+
+def _attach_visual_descriptions(
+    items: list[dict[str, object]],
+    recut_dirs: list[Path],
+) -> list[dict[str, object]]:
+    """给每条填 ``visual_description``（ADR-043 决策 1 的权威来源）。
+
+    ⚠️ **对齐口径**：
+    - **2.0 组级条目**（``--recut-session``）⇒ ``style_index`` **==** match 的
+      ``group_id``（``liveclip.steps.subcopy`` 的组号注释已确认）⇒ **按组号**取。
+    - **1.0 预选条目** ⇒ 款序号与组号**不同源** ⇒ **按时间区间**取。
+
+    ⚠️ **空就是空**（决策 3）—— **不退回** ``color_and_style``。
+    """
+    descriptions, group_ranges = _visual_descriptions(recut_dirs)
+    if not descriptions:
+        return items
+
+    for item in items:
+        style_index = int(item.get("style_index", 0) or 0)
+        text = ""
+        if style_index > 0:
+            text = resolve_by_index(descriptions, style_index)
+        if not text:
+            start = item.get("start")
+            end = item.get("end")
+            if start is not None and end is not None and group_ranges:
+                text = resolve_by_time(
+                    descriptions,
+                    group_ranges,
+                    float(start),
+                    float(end),
+                )
+        item["visual_description"] = text
+    return items
+
+
+def _apply_visual_description_as_subtitle(items: list[dict[str, object]]) -> None:
+    """把画面描述落到**字幕**（ADR-043 决策 2 的第三处消费方）。
+
+    ⚠️ **只写 match 的画面描述** —— **不退回** ``color_and_style``（决策 3）。
+    ⚠️ 空 ⇒ **字幕留空**（不烧「（未识别）」之类的占位）。
+    """
+    for item in items:
+        text = str(item.get("visual_description", "") or "")
+        item["subtitle"] = text
+
+
 def _matched_skus(recut_dir: Path) -> dict[int, str]:
     """读匹配结果 → ``{组号: 款号}``。
 
@@ -545,7 +652,13 @@ def _load_items_from_dense(dense_path: Path) -> list[dict[str, object]] | None:
                 "clip": clip_path,
                 "ledger_key": f"{payload.get('session', '')}@{float(item['start']):.3f}",
                 "title": str(item.get("fabric_term", "") or ""),
-                "subtitle": str(item.get("color_and_style", "") or ""),
+                # ⚠️ **画面描述 = match 的 video_description**（ADR-043 决策 1）。
+                # ⚠️ **这里不写 color_and_style** —— 它是 chat 的段级描述，
+                # 会张冠李戴（RES-046 §4.8）。⚠️ **空就是空**（决策 3），
+                # **不退回** color_and_style ⇒ 字幕留空。
+                "subtitle": "",
+                "start": float(item.get("start", 0.0) or 0.0),
+                "end": float(item.get("end", 0.0) or 0.0),
                 "style_index": int(item.get("index", 0)),
                 "style_code": str(item.get("style_code", "") or ""),
             }
@@ -574,7 +687,12 @@ def _load_items(preselect_path: Path) -> list[dict[str, object]] | None:
                 # ⚠️ 款属性都在 ``segment`` 里（不是 selected 顶层）——
                 # 取错层级会让 title/subtitle 全空。
                 "title": str(seg.get("fabric_term", "") or ""),
-                "subtitle": str(seg.get("color_and_style", "") or ""),
+                # ⚠️ **画面描述 = match 的 video_description**（ADR-043 决策 1）。
+                # ⚠️ **这里不写 color_and_style** —— 它是 chat 的段级描述，
+                # 会张冠李戴（RES-046 §4.8）。⚠️ **空就是空**（决策 3）。
+                "subtitle": "",
+                "start": float(seg.get("start", 0.0) or 0.0),
+                "end": float(seg.get("end", 0.0) or 0.0),
                 # ⚠️ **必须带 style_index** —— ``package_many`` 用它查文案索引
                 # （``copy_index[str(style_index)]``）；漏了 ⇒ 文案查不到 ⇒
                 # 成片 meta 的 title/description/hashtags 全空。

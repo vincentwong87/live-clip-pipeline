@@ -33,6 +33,13 @@ from typing import Any
 
 from liveclip.core.config import CoverConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.visual_description import (
+    MATCH_RESULT_REL,
+    load_group_ranges,
+    load_visual_descriptions,
+    resolve_by_index,
+    resolve_by_time,
+)
 from liveclip.core.workspace import Workspace
 from liveclip.cover import (
     CoverError,
@@ -207,16 +214,27 @@ def main(argv: list[str] | None = None) -> int:
 
     # ⚠️ **2.0 已无 ``dense.json``**（`backfill_session_segments.py` 明说不读旧版文件）
     # ⇒ 款级清单直接用 ``copy.json``（每条自带 start/end/title/hashtags）。
+    # ⚠️ **画面描述 = match 的 video_description**（ADR-043 决策 1）。
+    # ⚠️ **copy.json 里本来就没有 color_and_style 字段**（CopyItem/StyleCopy
+    # 的 to_dict 都不含它）⇒ 旧代码 ``copy_item.get("color_and_style")``
+    # **恒为空串** ⇒ 封面的画面描述其实一直是空的。现在补上真来源。
+    descriptions, group_ranges = _load_visual_descriptions(
+        args.root, args.session, args.recut_session
+    )
+
     targets: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for _style_index, copy_item in sorted(copies.items()):
         key = f"{args.session}@{float(copy_item.get('start', 0.0)):.3f}"
         if args.only and key != args.only:
             continue
+        visual_description = _visual_description_for(
+            descriptions, group_ranges, _style_index, copy_item
+        )
         # 切片路径：优先选片产物 ``group<NN>_素材.mp4``，否则回落到全片
         style: dict[str, Any] = {
             "path": str(copy_item.get("path", "")),
             "fabric_term": str(copy_item.get("fabric_term", "")),
-            "color_and_style": str(copy_item.get("color_and_style", "")),
+            "visual_description": visual_description,
             "group_id": copy_item.get("group_id"),
             "style_index": _style_index,
         }
@@ -381,13 +399,23 @@ def _handle_one(
         prompt = build_cover_prompt(
             lines,
             fabric_term=str(style.get("fabric_term", "")),
-            color_and_style=str(style.get("color_and_style", "")),
+            # ⚠️ **画面描述 = match 的 video_description**（ADR-043 决策 1）。
+            # ⚠️ **不传 color_and_style** —— 红线 3：不退回 chat 的段级描述。
+            visual_description=str(style.get("visual_description", "")),
             product_reference=product_img is not None,
         )
 
     print(f"\n═══ {key} ═══")
     print(f"输入切片：{clip}")
     print(f"两行文案：{lines[0]} / {lines[1]}")
+    # ⚠️ **dry-run 预览画面描述来源**（ADR-043 验证方式）
+    _description = str(style.get("visual_description", "") or "").strip()
+    if _description:
+        print(f"画面描述来源 = video_description，值 = {_description}")
+    else:
+        print(
+            f"video_description 空 → 降级为只写 fabric_term + 卖点（面料：{style.get('fabric_term', '') or '（无）'}）"
+        )
     print(f"参考图：{'商品图 ' + str(product_img) if product_img else '切片帧（兜底）'}")
     if torso_img is not None:
         print(f"人台帧：{torso_img}")
@@ -512,6 +540,53 @@ def _load_copy(path: Path) -> dict[int, dict[str, Any]]:
             continue
         out[int(index)] = item
     return out
+
+
+def _load_visual_descriptions(
+    root: Path,
+    session: str,
+    recut_session: str | None,
+) -> tuple[dict[int, Any], dict[int, tuple[float, float]]]:
+    """读 match 的画面描述 + 打分产物的组区间（ADR-043）。
+
+    ⚠️ **候选目录**：选片目录名（``--recut-session``）+ 场次 ID（match 落盘处）
+    —— 谁有 match 结果用谁。
+
+    :return: ``(画面描述表, 组区间表)``；都没有 ⇒ ``({}, {})``
+    """
+    candidates = [root / "recut" / session]
+    if recut_session:
+        candidates.insert(0, root / "recut" / recut_session)
+    for recut_dir in candidates:
+        descriptions = load_visual_descriptions(recut_dir / MATCH_RESULT_REL)
+        if descriptions:
+            return descriptions, load_group_ranges(recut_dir)
+    return {}, {}
+
+
+def _visual_description_for(
+    descriptions: dict[int, Any],
+    group_ranges: dict[int, tuple[float, float]],
+    style_index: int,
+    copy_item: dict[str, Any],
+) -> str:
+    """取某款的画面描述 —— **空就是空**（ADR-043 决策 3）。
+
+    ⚠️ **对齐口径**：
+    - **2.0 组级**（``--recut-session``）⇒ ``style_index`` **==** match 的
+      ``group_id`` ⇒ **按组号**取。
+    - **1.0 预选** ⇒ 款序号与组号**不同源** ⇒ **按时间区间**取。
+    """
+    if style_index > 0:
+        text = resolve_by_index(descriptions, style_index)
+        if text:
+            return text
+    if group_ranges:
+        start = copy_item.get("start")
+        end = copy_item.get("end")
+        if start is not None and end is not None:
+            return resolve_by_time(descriptions, group_ranges, float(start), float(end))
+    return ""
 
 
 if __name__ == "__main__":

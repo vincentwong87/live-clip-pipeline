@@ -298,7 +298,6 @@ def generate_cover_copy(
     return (main_title, subtitle)
 
 
-
 def _parse_cover_copy(raw: str) -> dict[str, str]:
     """解析钩子生成的 JSON 输出（容忍 ```json 包裹）。"""
     text = raw.strip()
@@ -328,7 +327,7 @@ def _parse_cover_copy(raw: str) -> dict[str, str]:
 #: 两种模式：**商品图参考**（有「第一眼保真清单」）/ 切片帧参考（无清单）。
 COVER_PROMPT_TEMPLATE = """这是一条{fabric_term}短视频里截取的一帧画面。请为它生成一张竖版短视频封面图（9:16）。
 
-【视频内容】主播展示一条{fabric_term}，{color_and_style}。
+【视频内容】主播展示一条{fabric_term}{visual_description}。
 
 {reference_block}【画面要求】
 1. 主体是这条{fabric_term}，完整保留版型与面料质感；
@@ -486,6 +485,7 @@ def field_description(field: str, category: str = "") -> str:
     override = _CATEGORY_FIELD_DESC_OVERRIDES.get((category or "").strip(), {})
     return override.get(field, COVER_VISION_FIELD_DESCRIPTIONS.get(field, field))
 
+
 #: **字段来源分工**（方案级核心，ADR-041 决策 2）。
 #:
 #: | 字段 | 数据源 | 为什么 |
@@ -531,9 +531,7 @@ def build_vision_prompt(category: str) -> str:
     """
     fields = fields_for_category(category)
     others = [f for f in fields if f != "silhouette"]
-    skeleton = "\n".join(
-        f'  "{f}": "{field_description(f, category)}",' for f in fields
-    )
+    skeleton = "\n".join(f'  "{f}": "{field_description(f, category)}",' for f in fields)
     return COVER_VISION_PROMPT_TEMPLATE.format(
         other_fields=" / ".join(others),
         json_skeleton="{\n" + skeleton + "\n}",
@@ -815,12 +813,8 @@ def build_cover_prompt_template(category: str) -> str:
     :raises CoverError: 品类非法
     """
     fields = fields_for_category(category)
-    lines = [
-        f"{i}. {_FIDELITY_LINE_TEMPLATES[field]}" for i, field in enumerate(fields, start=1)
-    ]
-    return COVER_PROMPT_FROM_ATTRS_TEMPLATE.replace(
-        "{fidelity_list}", "\n".join(lines)
-    )
+    lines = [f"{i}. {_FIDELITY_LINE_TEMPLATES[field]}" for i, field in enumerate(fields, start=1)]
+    return COVER_PROMPT_FROM_ATTRS_TEMPLATE.replace("{fidelity_list}", "\n".join(lines))
 
 
 def build_cover_prompt_from_attrs(
@@ -1107,18 +1101,25 @@ def build_cover_prompt(
     lines: tuple[str, str],
     *,
     fabric_term: str,
-    color_and_style: str,
+    visual_description: str = "",
+    color_and_style: str = "",
     product_reference: bool = False,
 ) -> str:
     """拼装提示词全文（**两行**）。
 
     :param lines: :func:`cover_lines` 的二元组 ``(主标题, 副标题)``
+    :param visual_description: **画面描述** —— **权威来源 = match 的
+        ``video_description``**（ADR-043 决策 1）。空 ⇒ **不写画面描述**，
+        只写面料（决策 3 兜底）。
+    :param color_and_style: **已废弃**（ADR-043）—— chat 的段级描述，会张冠李戴。
+        ⚠️ **仅当 ``visual_description`` 为空且显式传了它时才用**（兼容旧调用）；
+        ⚠️ **默认不用**（红线 3：不退回 ``color_and_style``）。
     :param product_reference: **True = 参考图是 sku 商品图** ⇒ 加「第一眼大结构」
         保真清单（ADR-040 决策 3）；**False = 切片帧** ⇒ 不加清单
     :raises CoverError: 文案缺失或文案命中合规红线（**停，不改写**）
 
     ⚠️ **只扫文案，不扫提示词全文** —— 提示词模板里的
-    「第一行（主标题…）」「第二行」是**版式说明**，会被绝对化词表
+    「第一行（主标题…）」是**版式说明**，会被绝对化词表
     （``第一`` / ``最好``）误命中。合规红线约束的是**对外可见的文案内容**，
     模板本身是本项目写死的固定文本。
     """
@@ -1130,9 +1131,17 @@ def build_cover_prompt(
     if hits:
         raise CoverError("封面文案命中合规红线（**不静默改写**，需人决定）：" + "、".join(hits))
 
+    # ⚠️ **画面描述 = match 的 video_description**（ADR-043 决策 1）。
+    # ⚠️ **空 ⇒ 不写这一段**（决策 3 兜底）—— **不退回** chat 的
+    # ``color_and_style``（那是另一个时刻的衣服，比没有更糟）。
+    description = visual_description.strip()
+    if not description:
+        description = color_and_style.strip()
+    description_block = f"，{description}" if description else ""
+
     return COVER_PROMPT_TEMPLATE.format(
         fabric_term=fabric_term or "服装",
-        color_and_style=color_and_style or "细节可见",
+        visual_description=description_block,
         reference_block=COVER_FIDELITY_BLOCK if product_reference else "",
         title=title,
         subtitle=subtitle,
