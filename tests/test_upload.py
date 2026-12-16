@@ -140,3 +140,45 @@ def test_partial_success_is_visible() -> None:
     assert len(ledger.succeeded()) == 1
     assert len(ledger.failed()) == 1
     assert ledger.succeeded()[0].style_code == "A001"
+
+
+def test_scheduled_at_in_to_dict() -> None:
+    """ADR-042 决策 9：to_dict 必须输出 scheduled_at 键（有值透出、无值空串）。"""
+    with_value = UploadRecord(
+        style_code="A001",
+        source_sha256="d" * 64,
+        account="acct",
+        status=UploadStatus.PENDING,
+        scheduled_at="2026-12-17T19:30:00+08:00",
+    )
+    assert with_value.to_dict()["scheduled_at"] == "2026-12-17T19:30:00+08:00"
+
+    without = _record("A001", "d" * 64, UploadStatus.PENDING)
+    payload = without.to_dict()
+    assert "scheduled_at" in payload
+    assert payload["scheduled_at"] == ""
+
+
+def test_from_dict_old_ledger_without_scheduled_at_is_empty() -> None:
+    """老账本没有 scheduled_at 键 → 读成空串，不抛异常。"""
+    old_payload = {
+        "style_code": "A001",
+        "source_sha256": "d" * 64,
+        "account": "acct",
+        "status": "pending",
+    }
+    record = UploadRecord.from_dict(old_payload)
+    assert record.scheduled_at == ""
+
+
+def test_from_dict_new_ledger_reads_scheduled_at() -> None:
+    """新账本带 scheduled_at → 正确读回原值。"""
+    payload = {
+        "style_code": "A001",
+        "source_sha256": "d" * 64,
+        "account": "acct",
+        "status": "pending",
+        "scheduled_at": "2026-12-17T19:30:00+08:00",
+    }
+    record = UploadRecord.from_dict(payload)
+    assert record.scheduled_at == "2026-12-17T19:30:00+08:00"

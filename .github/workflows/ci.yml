@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    # git flow：开发全在 feature/*，main 只进不出。
-    # feature 分支 push 必须触发 CI，否则门禁形同虚设。
-    branches: ['main', 'feature/**']
+    # git flow：开发在 feature/*；2.0 在 release/V2.0 开发；main 只进不出。
+    # feature 与 release 分支 push 都必须触发 CI，否则门禁形同虚设。
+    branches: ['main', 'feature/**', 'release/**']
   pull_request:
   workflow_dispatch:
 
