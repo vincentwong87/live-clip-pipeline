@@ -458,12 +458,17 @@ COVER_VISION_FIELD_GROUPS: dict[str, tuple[str, ...]] = {
 #: | ``上装`` | 通用4 + 上身4 | 8 |
 #: | ``连体`` | 通用4 + 上身4 + ``length``/``waist`` | 10 |
 #: | ``下装`` | 通用4 + ``length``/``waist``/``leg`` | 7 |
-COVER_VISION_CATEGORIES: tuple[str, ...] = ("上装", "连体", "下装")
+#: | ``套装`` | 通用4 + 上身4 + 下身3（common+upper+lower） | 11 |
+#:   ⚠️ 「套装」= 上衣+下装两件套（2026-12-16 02 拍板，ADR-041 决策 2）。
+#:   字段组天然不重叠 ⇒ **不需新字段、只加组合**；外搭套装（旗袍+外套，两件都占
+#:   上身字段）**不判套装**，按主件（内搭连体）判（不做 pieces[]，留 3.0）。
+COVER_VISION_CATEGORIES: tuple[str, ...] = ("上装", "连体", "下装", "套装")
 
 _CATEGORY_GROUPS: dict[str, tuple[str, ...]] = {
     "上装": ("common", "upper"),
     "连体": ("common", "upper", "length", "waist"),
     "下装": ("common", "length", "waist", "leg"),
+    "套装": ("common", "upper", "lower"),
 }
 
 
@@ -473,7 +478,7 @@ def fields_for_category(category: str) -> tuple[str, ...]:
     ⚠️ **不拿「领型」去问一条裤子** —— 分派后只问适用字段，
     避免模型对不适用字段瞎编（T47）。
 
-    :param category: ``上装`` / ``连体`` / ``下装``
+    :param category: ``上装`` / ``连体`` / ``下装`` / ``套装``
     :raises CoverError: 品类非法
     """
     key = (category or "").strip()
@@ -514,6 +519,12 @@ _CATEGORY_FIELD_DESC_OVERRIDES: dict[str, dict[str, str]] = {
         "hem": "裙摆/裤脚形状（开叉？收口？波浪？平直？）",
         "silhouette": "廓形/版型：腰→下摆/裤脚的宽窄变化（阔腿？直筒？A字？），只看图B",
     },
+    # 套装 = 两件套 ⇒ 单件口径会混淆：颜色/廓形/下摆都要分上衣与下装写
+    "套装": {
+        "color": "两件主色，上衣色 + 下装色（分开写，如「上衣米白、下装藏青」）",
+        "silhouette": "整套整体廓形：上衣肩→腰→下摆 + 下装腰→下摆/裤脚的宽窄变化，只看图B",
+        "hem": "上衣下摆 + 下装裤脚/裙摆（分开写）",
+    },
 }
 
 
@@ -535,8 +546,12 @@ COVER_VISION_SILHOUETTE_SOURCE = "torso"
 
 #: **品类自判（任务八）** —— 画面语义 hint 关键词表（软提示，不额外调 LLM）。
 #: 顺序 = 优先级：「连衣」含「裙」字样，必须先判「连体」再判「下装」。
+#: ⚠️ **套装必须排在「下装」之前**：否则画面描述「上衣+裤」会被「裤」字
+#: 先命中判成下装（本档要防的核心）。「连体」仍排最前（「连衣」含「裙」，
+#: 且外搭套装如「旗袍+外套」按主件判连体，不判套装）。
 _CATEGORY_HINT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("连体", ("连衣", "旗袍", "连体")),
+    ("套装", ("套装", "两件套", "上下装", "上衣加", "上衣+", "连衣裙加")),
     ("下装", ("裤", "半身裙", "裙", "下装")),
     (
         "上装",
@@ -588,7 +603,7 @@ def _normalize_category(raw: object) -> str:
 
 
 def _category_fields_block() -> str:
-    """三档字段清单全列（每档适用字段 + 字段口径说明）。"""
+    """全档字段清单（四档：每档适用字段 + 字段口径说明）。"""
     blocks: list[str] = []
     for cat in COVER_VISION_CATEGORIES:
         fields = fields_for_category(cat)
@@ -598,7 +613,7 @@ def _category_fields_block() -> str:
 
 
 def _json_skel_block() -> str:
-    """三档 JSON 骨架（每档只列该品类适用字段）。"""
+    """全档 JSON 骨架（四档：每档只列该品类适用字段）。"""
     lines: list[str] = []
     for cat in COVER_VISION_CATEGORIES:
         fields = fields_for_category(cat)
@@ -607,25 +622,34 @@ def _json_skel_block() -> str:
     return "\n".join(lines)
 
 
-#: **双图视觉识别 prompt 模板**（品类自适应版，任务八 —— 三档全列 + M4 自判 category）。
+#: **双图视觉识别 prompt 模板**（品类自适应版，任务八/任务十 —— 四档全列 + M4 自判 category）。
 #:
 #: ⚠️ **不给某个字段单独写判定步骤** —— 02 实测：给「门襟」单独加判定步骤后，
 #: 模型对**别的**字段也开始套先验；通用版反而更稳。
 #:
 #: ⚠️ **品类不再由外部传入** —— M4 在一次双图识别调用里先判 ``category``
-#: （上装/连体/下装），再按自判品类只输出适用字段（不拿「领型」问一条裤子）。
+#: （上装/连体/下装/套装），再按自判品类只输出适用字段（不拿「领型」问一条裤子）。
 COVER_VISION_PROMPT_TEMPLATE = """这是同一件中式女装的两张图：
 - 图A 是商品图（挂衣架拍的平面图）：颜色、门襟、闭合方式、领型等平面细节清晰，但挂衣架状态看不出立体廓形。
 - 图B 是同一件衣服穿在人台上的直播画面：能看出穿上身之后的立体廓形（收腰、伞摆、直筒等）。
 
-第一步：结合两张图（以图B 的实物形态为主）判断这件服装的品类 category，只能是 上装 / 连体 / 下装 之一：
+第一步：结合两张图（以图B 的实物形态为主）判断这件服装的品类 category，只能是 上装 / 连体 / 下装 / 套装 之一：
 - 上装：衬衫、上衣、开衫、外套、卫衣、马甲等上身穿着的服装；
 - 连体：连衣裙、旗袍、连体裤等一体式服装；
-- 下装：裤子、半身裙、裙裤等下身穿着的服装。
+- 下装：裤子、半身裙、裙裤等下身穿着的服装；
+- 套装：**上衣 + 下装** 两件套（上下装套装，如「上衣+裤」「上衣+裙」），两件是配套的一整套。
+  ⚠️ **外搭套装边界**：若两件**都占上身字段**（如「旗袍+外套」「连衣裙+开衫」），
+  **不判套装**，判「连体」（按内搭主件判），外套细节由画面语义描述兜底。
 {category_hint}
 第二步：按你判定的 category，只按该品类的适用字段清单提取视觉属性。
 
-【三档字段清单（全列 —— 只输出你所判品类那一档）】
+**套装档字段归属**（仅判 category="套装" 时）：
+- 上身字段（collar/placket/sleeve/fastening）写**上衣**；
+- 下身字段（length/waist/leg）写**下装**；
+- color 写「上装主色 + 下装主色」（两件分开写）；
+- silhouette 写**整套整体廓形**（套装卖点就是一套的版型）。
+
+【四档字段清单（全列 —— 只输出你所判品类那一档）】
 {category_fields_block}
 
 **字段来源分工（严格）**：
@@ -638,9 +662,10 @@ COVER_VISION_PROMPT_TEMPLATE = """这是同一件中式女装的两张图：
 3. 警惕「常见形态」先验：图里衣服实际是什么就写什么，不要套「直筒」「对襟」这种默认形态；
 4. 拿不准写「看不清」；
 5. **先写 category，再只输出该品类适用字段** —— 不要输出其它品类的字段
-   （如判下装时不写 collar/placket/sleeve/fastening；判上装时不写 length/waist/leg）。
+   （如判下装时不写 collar/placket/sleeve/fastening；判上装时不写 length/waist/leg；
+   判套装时 11 个字段全输出：上身 4 字段写上衣、下身 3 字段写下装、color/hem 两件分开写）。
 
-只输出 JSON 对象，第一个键必须是 "category"（上装/连体/下装 三选一），按所判品类只输出该档字段：
+只输出 JSON 对象，第一个键必须是 "category"（上装/连体/下装/套装 四选一），按所判品类只输出该档字段：
 {json_skel_block}
 """
 
@@ -652,14 +677,23 @@ COVER_VISION_PROMPT_NON_TORSO_TEMPLATE = """这是同一件中式女装的两张
 - 图A 是商品图（挂衣架拍的平面图）：颜色、门襟、闭合方式、领型等平面细节清晰，但挂衣架状态看不出立体廓形。
 - 图B 是同一件衣服在直播中的「{frame_type}」展示画面（衣服**未被穿着**，只是挂起/展开状态）：只能看到挂起/展开状态下衣服外轮廓的宽窄变化，不能推断穿着在身上的效果。
 
-第一步：结合两张图（以图B 的实物形态为主）判断这件服装的品类 category，只能是 上装 / 连体 / 下装 之一：
+第一步：结合两张图（以图B 的实物形态为主）判断这件服装的品类 category，只能是 上装 / 连体 / 下装 / 套装 之一：
 - 上装：衬衫、上衣、开衫、外套、卫衣、马甲等上身穿着的服装；
 - 连体：连衣裙、旗袍、连体裤等一体式服装；
-- 下装：裤子、半身裙、裙裤等下身穿着的服装。
+- 下装：裤子、半身裙、裙裤等下身穿着的服装；
+- 套装：**上衣 + 下装** 两件套（上下装套装，如「上衣+裤」「上衣+裙」），两件是配套的一整套。
+  ⚠️ **外搭套装边界**：若两件**都占上身字段**（如「旗袍+外套」「连衣裙+开衫」），
+  **不判套装**，判「连体」（按内搭主件判），外套细节由画面语义描述兜底。
 {category_hint}
 第二步：按你判定的 category，只按该品类的适用字段清单提取视觉属性。
 
-【三档字段清单（全列 —— 只输出你所判品类那一档）】
+**套装档字段归属**（仅判 category="套装" 时）：
+- 上身字段（collar/placket/sleeve/fastening）写**上衣**；
+- 下身字段（length/waist/leg）写**下装**；
+- color 写「上装主色 + 下装主色」（两件分开写）；
+- silhouette 写**整套整体廓形**（套装卖点就是一套的版型）。
+
+【四档字段清单（全列 —— 只输出你所判品类那一档）】
 {category_fields_block}
 
 **字段来源分工（严格）**：
@@ -673,18 +707,19 @@ COVER_VISION_PROMPT_NON_TORSO_TEMPLATE = """这是同一件中式女装的两张
 3. 警惕「常见形态」先验：图里衣服实际是什么就写什么，不要套「直筒」「对襟」这种默认形态；
 4. 拿不准写「看不清」；
 5. **先写 category，再只输出该品类适用字段** —— 不要输出其它品类的字段
-   （如判下装时不写 collar/placket/sleeve/fastening；判上装时不写 length/waist/leg）。
+   （如判下装时不写 collar/placket/sleeve/fastening；判上装时不写 length/waist/leg；
+   判套装时 11 个字段全输出：上身 4 字段写上衣、下身 3 字段写下装、color/hem 两件分开写）。
 
-只输出 JSON 对象，第一个键必须是 "category"（上装/连体/下装 三选一），按所判品类只输出该档字段：
+只输出 JSON 对象，第一个键必须是 "category"（上装/连体/下装/套装 四选一），按所判品类只输出该档字段：
 {json_skel_block}
 """
 
 
 def build_vision_prompt(frame_type: str = "人台", *, category_hint: str = "") -> str:
-    """渲染识别 prompt（**三档全列 + M4 自判品类**；非人台帧走专用模板）。
+    """渲染识别 prompt（**四档全列 + M4 自判品类**；非人台帧走专用模板）。
 
     :param frame_type: 参考帧类型（``人台`` / ``挂拍`` / ``展开`` / ``其他``）
-    :param category_hint: 画面语义预判 hint（软提示；``上装/连体/下装`` 或空）
+    :param category_hint: 画面语义预判 hint（软提示；``上装/连体/下装/套装`` 或空）
     """
     hint = category_hint if category_hint in COVER_VISION_CATEGORIES else ""
     hint_line = (
@@ -1024,7 +1059,7 @@ def build_cover_prompt_template(category: str) -> str:
     ⚠️ **用 ``replace`` 而不是 ``format``** —— 保真清单里的 ``{color}``
     等字段占位符必须**原样保留**给最后一步填值，``format`` 会当场炸掉。
 
-    :param category: ``上装`` / ``连体`` / ``下装``
+    :param category: ``上装`` / ``连体`` / ``下装`` / ``套装``
     :raises CoverError: 品类非法
     """
     fields = fields_for_category(category)
@@ -1045,7 +1080,7 @@ def build_cover_prompt_from_attrs(
     :param attrs: :func:`extract_visual_attrs` 的结果（或等价的字段 dict）
     :param title: 主标题（钩子）
     :param subtitle: 副标题
-    :param category: 品类档位（``上装``/``连体``/``下装``）—— 缺省取
+    :param category: 品类档位（``上装``/``连体``/``下装``/``套装``）—— 缺省取
         ``attrs.category``（M4 自判）；自判为空/非法时按 ``上装`` 兜底
     :raises CoverError: 文案缺失 / 文案命中合规红线 / 关键字段缺失 / 品类非法
     """
@@ -1079,9 +1114,26 @@ def build_cover_prompt_from_attrs(
     # ⚠️ **非人台帧不写「上身效果 / 袖子自然下垂」类表述**（prompt-03-v2-wrapup
     # 任务四第 3 点）—— 那些只对「穿在身上的轮廓」成立，挂拍/展开帧写了就是
     # 张冠李戴。仅替换这一句呈现要求，其余版式/保真清单不变。
-    if frame_type != "人台":
+    default_present_line = (
+        "1. 把衣服穿在无头人台（人体模型架）上，肩部撑开、袖子自然下垂，完整展示上身效果；"
+    )
+    if category == "套装":
+        # 套装档（任务十）：画半身 = 丢一件，必须整套上下半身完整呈现
+        if frame_type != "人台":
+            template = template.replace(
+                default_present_line,
+                "1. 把上衣+下装完整一套穿在无头人台（人体模型架）上，肩部撑开，"
+                "上下半身都完整呈现（上衣与下装缺一不可），不能只画半身；",
+            )
+        else:
+            template = template.replace(
+                default_present_line,
+                "1. 把上衣+下装完整一套穿在无头人台（人体模型架）上，肩部撑开、袖子自然下垂，"
+                "上下半身都完整呈现（上衣与下装缺一不可），不能只画半身；",
+            )
+    elif frame_type != "人台":
         template = template.replace(
-            "1. 把衣服穿在无头人台（人体模型架）上，肩部撑开、袖子自然下垂，完整展示上身效果；",
+            default_present_line,
             "1. 把衣服穿在无头人台（人体模型架）上，肩部撑开、完整呈现服装整体轮廓；",
         )
     return template.format(

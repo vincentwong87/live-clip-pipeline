@@ -608,3 +608,24 @@ scoring 高分的 top N？配合 ADR-036「打分 = 预排序缩量，人只看 
 3. **cover_sec / cover_frame**：
    - `parse_visual_response` / `_to_record` 输出的 `cover_sec` 恒为 `None`（不再由 cover_frame 换算）；`pick_frame` 不再接受 `cover_frame`（无路径把帧号换算成秒去 cover 抽帧）；resume mode 不一致（及 `params.mode` 缺失）⇒ `_check_resume_match_mode` 返回报错，resume-from match 无 labels 放行。
    - `resolve_cover_reference` 对含 `/` 的款号（`101-ZLC26506/ZLC26505`）能经 `index.json` 解析到 `101-ZLC26506_ZLC26505.jpg`；普通 sku 与不存在 sku 行为不变。
+
+### 8.12 任务十：套装第 4 档（品类自适应补档）—— ✅ 离线 + M4 真调用验证通过（2026-12-16，03）
+
+**实现（仅 `src/liveclip/cover.py`，消费端/字段结构不动）**
+- `COVER_VISION_CATEGORIES` 加 `"套装"`；`_CATEGORY_GROUPS["套装"] = ("common","upper","lower")` ⇒ `fields_for_category("套装")` 返回 11 字段（顺序 = color/silhouette/fabric_texture/hem/collar/placket/sleeve/fastening/length/waist/leg）；`_category_fields_block()` / `_json_skel_block()` 自动四档全列。
+- 识别 prompt（人台 + 非人台两个模板同步改）：category 四选一；加套装判定（上衣+下装两件套）+ 外搭套装边界（两件都占上身字段如旗袍+外套 ⇒ 不判套装、判连体主件）；加套装字段归属（上身 4 字段写上衣、下身 3 字段写下装、color 写两件主色分开、silhouette 写整套整体廓形）；总要求第 5 条补套装 11 字段全输出说明。
+- `_CATEGORY_FIELD_DESC_OVERRIDES["套装"]`：`color`（两件主色，上衣色+下装色）、`silhouette`（整套整体廓形，图B）、`hem`（上衣下摆+下装裤脚/裙摆分开写）。
+- `_CATEGORY_HINT_KEYWORDS`：`套装` 元组 `("套装","两件套","上下装","上衣加","上衣+","连衣裙加")` 放在 **连体之后、下装之前**（防「上衣+裤」被「裤」字先判下装；「连体」仍最前，外搭如「旗袍+外套」「连衣裙加外套」hint 落连体）。
+- `build_cover_prompt_from_attrs`：`category=="套装"` 时呈现要求替换为「把上衣+下装完整一套穿在无头人台（人体模型架）上，…上下半身都完整呈现（上衣与下装缺一不可），不能只画半身」（人台/非人台两分支；单件三档文案不变）。
+
+**验证**
+- 离线：`fields_for_category` 四档 8/10/7/11；非法品类仍 `CoverError`；字段块/骨架含 `【套装（11 字段）】`、`"category":"套装"`；`_normalize_category("套装")=="套装"`、未知→空；hint 用例：`上衣+长裤套装→套装`、`上衣加半裙→套装`、`上衣+裤→套装`、`连衣裙加外套→连体`、`旗袍+外套→连体`、`香云纱裤→下装`、`衬衫→上装`；真实 match_result 首句 hint：group28→**套装**、group24/25→下装、group3/17→上装、group15→下装；套装 cover prompt 含 11 条保真清单（领型/门襟/袖子/闭合+长度/腰型/裤腿）与「完整一套…不能只画半身」；上装/下装/连体 prompt 不受影响。
+- **M4 真调用（不跑开拍、不扣开拍豆）**：
+  - group28（`101-ZLC26506_ZLC26505.jpg` + 成片抽帧 `f_005.jpg`，hint=套装）⇒ `category="套装"`、11 字段全出、`issues/missing/vague` 全空；字段内容分件正确：color「上衣雾蓝灰底…；下装同为雾蓝灰底…」、silhouette 上衣盒形+下装阔腿整体、hem 上衣圆弧下摆+下装裤脚平直、collar/placket/sleeve/fastening 描述上衣、length/waist/leg 描述下装。usage 10,501 token。
+  - 回归：group03（上装/挂拍）⇒ `上装` 8 字段；group24（下装/挂拍）⇒ `下装` 7 字段；连体组本轮 match 候选无样本，仅离线验证（连体 10 字段/提示词未改、连衣裙/旗袍 hint 仍落连体）。
+- 未重跑 cover 生成封面（避免扣开拍豆）；group28 现有 03:xx 封面仍是旧「下装」口径产物，下次正常跑 cover 时会按「套装」重新生成。
+
+**单测方向（交 04）**
+- `fields_for_category("套装")` = 11 字段（common+upper+lower 顺序、去重）；非法仍 `CoverError`。
+- `_normalize_category` 认「套装」；`_category_fields_block` / `_json_skel_block` 含四档；两套识别 prompt 都含套装判定/外搭边界/四选一；hint 优先级（上衣+裤→套装、旗袍+外套→连体、裤→下装）。
+- 套装字段口径覆盖（color/silhouette/hem）；`build_cover_prompt_from_attrs` 套装呈现要求含「完整一套/不能只画半身」且单件档文案不变。
