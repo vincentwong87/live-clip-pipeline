@@ -39,6 +39,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,8 +47,8 @@ from typing import Any
 __all__ = [
     "StubEnv",
     "build_stub_env",
-    "write_sitecustomize",
     "run_batch_cli",
+    "write_sitecustomize",
 ]
 
 #: 站点自定制脚本体（由 :func:`write_sitecustomize` 写出）
@@ -60,28 +61,57 @@ _SITECUSTOMIZE_TEMPLATE = '''\
 
 import os
 
-if os.environ.get("LIVE_CLIP_SMOKE_STUB") == "1":
-    _patch_cover()
+
+def _write_real_jpeg(dest):
+    """用 lavfi 合成一张真 JPEG（占位字节会被 ffmpeg 拒绝）。"""
+    import subprocess
+
+    from liveclip.core.ffmpeg import ffmpeg_binary
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            ffmpeg_binary(),
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x320:d=1",
+            "-frames:v",
+            "1",
+            str(dest),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0 or not dest.exists():
+        dest.write_bytes(b"\\xff\\xd8\\xff\\xe0stub-cover-jpeg")
 
 
 def _patch_cover():
     """把 cover 的全部外部依赖换成假实现。"""
+    from pathlib import Path
+
     import liveclip.cover as cov
 
     def _fake_visual_attrs(*args, **kwargs):
-        class _Attrs:
-            missing = []
-            vague = []
-            category_issues = []
-            category = "上装"
-            values = {
+        """返回**真** VisualAttrs —— build_cover_prompt_from_attrs 会 isinstance 检查。"""
+        return cov.VisualAttrs(
+            {
                 "category": "上装",
                 "silhouette": "宽松直筒",
                 "color": "象牙白",
                 "material": "香云纱",
                 "pattern": "暗纹提花",
-            }
-        return _Attrs()
+            },
+            category="上装",
+        )
 
     def _fake_locate_torso_frame(*args, **kwargs):
         work_dir = kwargs.get("work_dir")
@@ -94,20 +124,116 @@ def _patch_cover():
         return dest, "人台"
 
     def _fake_generate_cover(frame, prompt, dest, **kwargs):
+        """产出**真 JPEG**（不是占位字节）。
+
+        ⚠️ 下游 upload_prepare 会把它**烧进成片**（burn step）⇒ 占位字节
+        会让 ffmpeg 报「No JPEG data found」⇒ 条目停线。
+        """
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"\\xff\\xd8\\xff\\xe0stub-cover-jpeg")
+        _write_real_jpeg(dest)
         return dest
 
     def _fake_generate_cover_copy(title, basis=None, **kwargs):
         return (str(title or "钩子"), "副钩子")
 
+    def _fake_resolve_cover_reference(sku, color=None, *, gallery_dir=None):
+        """商品图解析 —— 指向 smoke 的临时款图库。
+
+        ⚠️ **为什么要打桩**：``cover.GALLERY_DIR`` 是**模块级硬编码常量**
+        ``Path("data/cache/feishu_img")``（相对 cwd，不相对 ``--root``），
+        不打桩就会去读**真实**款图库目录 ⇒ 污染真实数据 + 用例不确定。
+        """
+        base = Path(os.environ.get("LIVE_CLIP_SMOKE_GALLERY", ""))
+        if not base or not base.exists():
+            return None
+        candidate = base / f"{sku}.jpg"
+        return candidate if candidate.exists() else None
+
     cov.extract_visual_attrs = _fake_visual_attrs
     cov.locate_torso_frame = _fake_locate_torso_frame
     cov.generate_cover = _fake_generate_cover
     cov.generate_cover_copy = _fake_generate_cover_copy
+    cov.resolve_cover_reference = _fake_resolve_cover_reference
     if hasattr(cov, "generate_cover_copy_batch"):
         cov.generate_cover_copy_batch = lambda *a, **k: [("钩子", "副钩子")]
+
+
+def _patch_package():
+    """把 package 的开拍 smartedit 换成假实现。
+
+    ⚠️ **必须打桩，否则真烧豆**：``package --submit`` 会调
+    ``kaipai smartedit``（开拍平台，8 豆/条，不可退）。实测真调会打到
+    平台（504 Gateway Time-out）—— 这是真网络请求，只是恰好没成功。
+    """
+    from pathlib import Path
+
+    import liveclip.package as pkg
+
+    def _fake_submit_smartedit(*args, **kwargs):
+        return ("smoke-session-id", ["smoke-task-id"])
+
+    def _fake_smartedit_args(*args, **kwargs):
+        return ["smartedit", "--stub"]
+
+    def _fake_wait_for_artifact(session_id, task_ids, **kwargs):
+        """立即返回假 URL —— 真实实现会轮询到 wait_timeout（默认 600s）。"""
+        return "https://stub.invalid/smoke-artifact.mp4"
+
+    def _fake_download_artifact(url, out_dir, **kwargs):
+        """产出**真实可解码**的 mp4（不是 24 字节占位）。
+
+        ⚠️ 下游 ``_finalize_package`` 会拷贝/叠加/探测它 ⇒ 占位字节会让
+        ffmpeg 后续步骤失败。��源视频经 ffmpeg 转封装（不重编码，快）。
+        """
+        dest = Path(out_dir) / "stub-smartedit.mp4"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        src = os.environ.get("LIVE_CLIP_SMOKE_SOURCE", "")
+        if src and Path(src).exists():
+            import subprocess
+
+            from liveclip.core.ffmpeg import ffmpeg_binary
+
+            proc = subprocess.run(
+                [
+                    ffmpeg_binary(),
+                    "-hide_banner",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    src,
+                    "-c",
+                    "copy",
+                    str(dest),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+            if proc.returncode == 0 and dest.exists():
+                return dest
+        # 兜底：至少写个合法 mp4 头
+        dest.write_bytes(b"\\x00\\x00\\x00\\x18ftypmp42stub-mp4")
+        return dest
+
+    pkg.submit_smartedit = _fake_submit_smartedit
+    pkg.smartedit_args = _fake_smartedit_args
+    pkg.wait_for_artifact = _fake_wait_for_artifact
+    if hasattr(pkg, "download_artifact"):
+        pkg.download_artifact = _fake_download_artifact
+
+
+if os.environ.get("LIVE_CLIP_SMOKE_STUB") == "1":
+    for _patcher in (_patch_cover, _patch_package):
+        try:
+            _patcher()
+        except Exception:  # 打桩失败不该让子进程直接崩 —— 让测试自己断言
+            import traceback
+
+            traceback.print_exc()
 '''
 
 
@@ -117,10 +243,12 @@ class StubEnv:
 
     :param env: 传给子进程的完整环境变量（含 PYTHONPATH / 打桩开关）
     :param stub_dir: 存放 sitecustomize.py 的目录
+    :param kaipai_calls: kaipai 拦截日志路径（存在 = 有漏网调用）
     """
 
     env: dict[str, str]
     stub_dir: Path
+    kaipai_calls: Path
 
 
 def write_sitecustomize(stub_dir: Path) -> Path:
@@ -134,7 +262,14 @@ def write_sitecustomize(stub_dir: Path) -> Path:
     return target
 
 
-def build_stub_env(base_env: dict[str, str] | None = None) -> StubEnv:
+def build_stub_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    gallery_dir: Path | None = None,
+    source_video: Path | None = None,
+    trap_kaipai: bool = True,
+    stub_dir: Path | None = None,
+) -> StubEnv:
     """构造带打桩的环境变量。
 
     打桩通过两层保证「子进程不碰网络」：
@@ -143,18 +278,49 @@ def build_stub_env(base_env: dict[str, str] | None = None) -> StubEnv:
     2. ``NO_PROXY`` / ``HTTP_PROXY`` 指向不可达地址 ⇒ 万一有漏网的
        HTTP 调用，也不会真连出去（只会在几秒内失败，不会烧豆）。
     """
-    stub_dir = Path(os.environ.get("LIVE_CLIP_SMOKE_STUB_DIR", "/tmp/liveclip-smoke-stub"))
+    # ⚠️ **目录由调用方给**（一般是「一个用例一个目录」）。
+    # 共用目录会让上一个用例的拦截日志污染下一个用例的断言
+    # （实测踩过：负向验证脚本留的日志让 6 个用例全 ERROR）。
+    if stub_dir is None:
+        stub_dir = Path(tempfile.mkdtemp(prefix="liveclip-smoke-"))
     write_sitecustomize(stub_dir)
 
     env = dict(base_env if base_env is not None else os.environ)
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{stub_dir}{os.pathsep}{existing_pp}" if existing_pp else str(stub_dir)
     env["LIVE_CLIP_SMOKE_STUB"] = "1"
+    if gallery_dir is not None:
+        env["LIVE_CLIP_SMOKE_GALLERY"] = str(gallery_dir)
+    if source_video is not None:
+        # 开拍成片的替身：源视频转封装（package 下游要真的能解码）
+        env["LIVE_CLIP_SMOKE_SOURCE"] = str(source_video)
+    if trap_kaipai:
+        # ⚠️ **进程级硬防线** —— ``kaipai`` 真在 PATH 上（/Users/vincent/.workbuddy/binaries/...）
+        # ⇒ 任何漏网的函数级打桩都会**真烧豆**（8 豆/条，不可退）。
+        # 把 PATH 首位换成「留痕并失败」的假命令 ⇒ 漏网调用立刻暴露。
+        trap_dir = stub_dir / "trapbin"
+        trap_dir.mkdir(parents=True, exist_ok=True)
+        trap = trap_dir / "kaipai"
+        trap.write_text(
+            "#!/bin/sh\n"
+            f"echo \"kaipai called: $*\" >> '{stub_dir / 'kaipai_calls.log'}'\n"
+            "exit 97\n",
+            encoding="utf-8",
+        )
+        trap.chmod(0o755)
+        calls_log = stub_dir / "kaipai_calls.log"
+        if calls_log.exists():
+            calls_log.unlink()
+        env["PATH"] = f"{trap_dir}{os.pathsep}{env.get('PATH', '')}"
     # 网络兜底：任何漏网的 HTTP 都打不出去
     env["HTTP_PROXY"] = "http://127.0.0.1:9"
     env["HTTPS_PROXY"] = "http://127.0.0.1:9"
     env["NO_PROXY"] = ""
-    return StubEnv(env=env, stub_dir=stub_dir)
+    return StubEnv(
+        env=env,
+        stub_dir=stub_dir,
+        kaipai_calls=stub_dir / "kaipai_calls.log",
+    )
 
 
 def run_batch_cli(
