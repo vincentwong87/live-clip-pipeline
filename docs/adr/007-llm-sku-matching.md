@@ -69,7 +69,7 @@ Prompt 关键设计：
 
 > ⚠️ **决策 3 的「三态 off/llm/embedding」已于 2026-12-14 被 [ADR-038](038-llm-visual-one-shot.md) 决策 6 取代**：
 > `off` 档取消（款号在当前流程必填，「款号空」是非法状态），改为 `manual`（人送开拍前标注款号，零 LLM）。
-> 当前 = `manual`（默认）/ `llm` / `embedding`（未来兜底占位）。
+> 当前 = `manual`（默认）/ `llm` / `embedding`（未来兜底占位）。⚠️ **2026-12-16 再改**：生产默认档 `manual`→`llm`（ADR-044 决策 3 supersede），manual 降为兜底。
 > 「可开关、运行时可改、关闭零副作用」这个核心不变 —— 只是「关闭」的语义从「off 款号空」改为「manual 人给款号」。
 
 ### 4. 款图本地优先缓存，缺失才拉飞书

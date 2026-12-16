@@ -1,311 +1,161 @@
 # 002 — 直播切片流水线 2.0 实施计划
 
-**状态**：2.0 方案骨架（2026-12-10 首版，自顶而下对齐中）
-**日期**：2026-12-10
+**状态**：2.0 主链路已闭环（2026-12-16），本文档对齐最终实现
+**日期**：2026-12-16（首版 2026-12-10）
 **本文件讲 how**。what/why 见 [spec.md](spec.md)；决策论证见 [docs/adr](../../docs/README.md)；未决项台账见 [docs/README.md](../../docs/README.md)。
 
 ---
 
 ## 1. 目标与范围
 
-**做什么**：五个阶段，**对外一次发布**，内部按依赖推进。
+**做什么**：2.0 主链路 = **前半段共用 + 后半段 recut 选片线**（[ADR-044](../../docs/adr/044-main-pipeline-recut-line.md) 决策 1）。
 
-**不做什么**（Non-Goals）：
+**不做什么**（Non-Goals，2026-12-16 范围收敛，详见 spec §8.1）：
 
 | 不做 | 去向 |
 |---|---|
-| 内容能力建设（开拍提示词优化、MiniMax 生成素材/成片） | 3.0 |
-| 封面本地生成 | spec §9.1.1 已降级可选项 |
+| 多款合集成片 | 3.0（spec §3.1.1 / §8.1） |
+| 多账号差异化版本（= 表达层模板化） | 3.0（spec §6.3 / §8.1） |
+| 效果数据回流 + 分析角色 + 模板化（D-3） | 3.0（spec §4.1.1 / §8.1） |
+| 封面本地生成 | spec §9.1.1 已降级可选项（沿用开拍出图） |
 | 带货销量进效果数据 | spec §2.2.2 已排除 |
 
-**验收标准**：见 spec §4.1.1（D-1 / D-2 / D-3）。**形态侧是「探索型交付」**——判据 = 可复用资产（合集结构模板 + 差异化规则）沉淀，不是量化效果，**不进 D-1/D-2/D-3**。
+**验收标准**：spec §4.1.1 —— **D-1（成本/消耗下降）+ D-2（人工关口 ≤2）两条**；D-3 移 3.0。「多账号跑通」（account 字段全链路就绪，只差验证）留 2.0，不随差异化解移走。
 
-## 2. 业务架构（阶段划分与依赖）
+## 2. 业务架构（主链路）
 
-### 2.1 五阶段 + 出片后分叉
+### 2.1 完整主链路
 
 ```
-阶段0 底座+测量
-   │
-   ▼
-阶段1 素材侧（预筛→ASR+LLM→切入点）
-   │
-   ▼
-阶段2 文字侧（字幕+校验+文案）  → 出片
-   │
-   ├───────────────┬───────────────────────┐
-   ▼               ▼                       ▼
-阶段3 形态侧      阶段4·线1 削人工         阶段4·线2 数据闭环
-(合集/多账号)    (排序/质检/基线)         (回流→分析→模板化)
-                 └── 不依赖数据，可早做 ──┘   └── 依赖数据积累，后置 ──┘
+前半段（两条线共用）：
+download → segment → cut → prescreen → asr → analyze
+  （产出 transcript.json / analysis_llm.json / plan.json / frame_signals.json）
+
+后半段（recut 选片线，2.0 主链路）：
+subclip（续切 → subclips.json，ADR-035）
+→ recut_candidates（重切候选素材 group<NN>_素材.mp4 + 质检清单，0 LLM）
+→ subcopy（聚类分组 + 组级文案 copy.json，gap≤50，RES-022）
+→ scoring（八维打分 quality_score.json，ADR-036）
+→ match（款号 + 封面帧 + video_description，默认 llm 档，ADR-038）
+→ trim15 + concat（15s 精剪成片，RES-023）
+→ package --recut-session（打包成片 + copy.json 文案 + match 款号）
+→ cover（封面，category 由 M4 自判，ADR-041）
+→ upload_prepare【关口 GATE_PUBLISH】
 ```
 
-### 2.2 阶段职责
+**preselect 线保留为 1.0 兜底**（`--line preselect`），不删 —— 两条线并存是「绞杀者约束」（§3.5）的预期状态，1.0 线下线单独评估（[ADR-044](../../docs/adr/044-main-pipeline-recut-line.md) 决策 6）。
 
-| 阶段 | 输入 | 输出 | 完成判据 |
-|---|---|---|---|
-| 0 底座+测量 | 1.0 现状 + 历史回放样本 | 场次隔离重构完成 + Q40/Q41 选型结论 | 全量测试绿、旧数据迁移无损；选型结论落 ADR |
-| 1 素材侧 | 场次化回放 | 预筛后候选段 + 分段/款边界/卖点密集 + 切入点 | 一场真实回放自动产出，人工评估「不漏好片段、不塞垃圾」 |
-| 2 文字侧 | 候选段 + A-2 转写 | 字幕 + 封面/文案 + 校验结果 | 术语命中率 100%（硬门槛，非抽检） |
-| 3 形态侧 | 成片 + 账本 | 合集 + 差异化版本 + 重复判定 | 出一版合集 + 一版差异化，沉淀可复用资产 |
-| 4 闭环侧 | 批量出片 + 效果数据 | 排序/质检放行 + 分析规则/模板 | 线1 达 D-2；线2 达 D-3 |
+### 2.2 环节职责表
 
-### 2.3 三个关键依赖（决定顺序）
-
-1. **阶段 0 是全部的前置**：Q40/Q41 不测完，A-2 的通道没法选型；场次隔离不重构，批量能力建在旧结构上返工。
-2. **1→2→3 线性**：先出候选（1），再配文字（2），表达就绪才做形态（3）。
-3. **出片后分叉**：阶段 2 结束即有成片。**形态（3）不依赖数据可立即做**；**闭环线 2（回流/分析/模板化）必须等批量出片 + 数据积累**。
+| 环节 | 输入 | 输出 | 性质 | 详见 |
+|---|---|---|---|---|
+| 预筛 prescreen | 粗切段 + 帧信号 | 淘汰清单 + frame_signals.json | 零成本本地信号，**兜底闸门**（淘汰率 0.0% 是健康态） | [ADR-032](../../docs/adr/032-prescreen-role-and-granularity.md) |
+| ASR asr | 音频 | transcript.json（句级时间戳 + 词表层校正） | 本地 SenseVoice，转写一次复用四处 | [ADR-031](../../docs/adr/031-asr-selection-sensevoice.md) |
+| 理解 analyze | 段转写 + 卖点命中线索 | analysis_llm.json（dense_ranges 话题单元） | 逐段调 LLM，款号不进 LLM | [ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md) |
+| 续切 subclip | dense_ranges | subclips.json（子片段） | 切点吸附句边界，dense 之外不产出 | [ADR-035](../../docs/adr/035-subclip-splitting-and-dense-verdict.md) |
+| 候选 recut_candidates | subclips.json | 组素材 mp4 + 质检清单 | 0 LLM，重切 + 质检三档 | [ADR-044](../../docs/adr/044-main-pipeline-recut-line.md) |
+| 文案 subcopy | analysis_llm.json（dense） | copy.json（组级文案） | 相邻卖点组级，术语词表层纠错 | [ADR-016](../../docs/adr/016-copy-generation.md) / [ADR-027](../../docs/adr/027-terminology-check-two-layers.md) |
+| 打分 scoring | 组区间 + 词库 | quality_score.json（八维） | 打分排序取代闸门淘汰 | [ADR-036](../../docs/adr/036-scoring-ranking-instead-of-gate.md) |
+| 匹配 match | quality_score.json（Top N 组） | match_result.json（款号 + cover_sec + video_description） | **默认 llm 档**（M4 三合一）；manual 兜底 | [ADR-038](../../docs/adr/038-llm-visual-one-shot.md) / [ADR-044](../../docs/adr/044-main-pipeline-recut-line.md) 决策 3 |
+| 精剪 trim15+concat | 组素材 + Top3 卖点 | 精剪成片 trimmed/group<NN>_精剪.mp4 | 15s 滑窗精剪 + concat，命中判据两级 + 去重叠 | [RES-023](../../docs/research/023-trim15-ab-comparison.md) |
+| 包装 package | 精剪成片 + 文案 + 款号 | _packaged/ 成片 | 开拍 smartedit（8 豆/条），`--recut-session` | [ADR-012](../../docs/adr/012-kaipai-default-edit-route.md) |
+| 封面 cover | 商品图 + 人台帧 + 文案 | .cover.jpg | 双图视觉识别，category M4 自判 | [ADR-040](../../docs/adr/040-cover-product-image-first-eye-fidelity-hook.md) / [ADR-041](../../docs/adr/041-cover-dual-image-vision-attrs.md) |
+| 上传 upload_prepare | 成片 + 封面 + 文案 | 发布表单 + 账本 | recheck 默认停在点发布前；AI 质检自动放行（gate） | [ADR-042](../../docs/adr/042-upload-mode-auto-recheck.md) |
 
 ## 3. 技术架构（模块边界）
 
 ### 3.1 分层（沿用 1.0，不变）
 
-CLI 薄壳（`scripts/*.py`）→ 步骤层（`src/liveclip/steps/`）→ 原语层（`src/liveclip/*.py`）→ 横切（config/workspace/errors/report）。2.0 新增能力全部落在**原语层**，经步骤层编排，**不新增分层**。详见 001 plan §3.1。
+CLI 薄壳（`scripts/*.py`）→ 步骤层（`src/liveclip/steps/`）→ 原语层（`src/liveclip/*.py`）→ 横切（config/workspace/errors/report）。2.0 新增能力全部落在**原语层 + 步骤层**，不新增分层。详见 001 plan §3.1。
 
-### 3.2 1.0 已有模块（复用不改）
+### 3.2 2.0 新增/改造模块（均已落地）
 
-`feishu / download / gap / cut / frames / l1 / package / cover / burn / audit / upload / ledger / core/*` 完整边界见 001 plan §3.3，**2.0 直接继承，不重述**。
-
-### 3.3 2.0 新增模块（文件名归 03，此处只定边界）
-
-| 模块（能力） | 只做 | 明确不做 | 依据 |
-|---|---|---|---|
-| **本地预筛** | 零成本信号（运动量/空镜/段时长/款边界重叠）淘汰明显无效段；**淘汰留痕 + 允许强制保留** | 不调模型、不调云端、不做价值判断（价值判断在上游选品，§2.3） | spec §9.3 A-1 |
-| **ASR 转写** | 音频→文本，**一次转写复用四处**（口播理解/句边界/文案引原话/hashtag） | 不做理解、不判款、不生成 | spec §9.3 A-2 |
-| **LLM 理解** | 口播信号 + A-1 帧信号合并，判「这段值不值得继续」；分段/款边界/卖点密集 | **款号归属仍走飞书图库匹配（ADR-007），不塞款号进 LLM** | spec §9.3 A-2 / §9.4 |
-| **切入点选择** | dense 区间头几秒选「最适合当开头」的帧与句 | 不做切割、不做分段 | spec §9.3 A-3 |
-| ~~字幕本地化~~ | **划掉** —— 中文字幕开拍全对（RES-004），英文属阶段 3 多账号 | — | 用户 2026-12-12 定 |
-| **术语校验** | 生成后比对 STD-005，**错即拦**（已知错词自动纠错，未知词/合规红线硬停） | **不引入 RAG**（确定性映射，非开放检索） | spec §9.3 A-4 |
-
-### 3.3.1 A-2a 转写落盘契约（03 定，02 未改动）
-
-**产出**：`data/sessions/<id>/segments/transcript.json`（**落盘一次、四处只读**）。
-
-| 字段 | 含义 |
-|---|---|
-| `sentences[].start` / `.end` | **句级**起止秒（由逐字时间戳按句末标点合并而来） |
-| `sentences[].text` | 原始文本（未校正） |
-| `sentences[].text_corrected` | **STD-005 词表层**校正后文本（ADR-027 第一层） |
-| `text` / `text_corrected` | 全场文本（校正前 / 后） |
-| `summary.canonical_hits` / `.wrong_hits` | 机械标注的正词命中数 / 残留错词数（**只标不判**） |
-
-⚠️ **SenseVoice 推理不是确定性的** —— `funasr/models/sense_voice/model.py:844`
-有一句 `if torch.rand(1) > 0.2`（20% 概率丢弃 LID embedding）⇒ 同一音频
-两次转写可能差 1–2 字。⇒ **必须固定随机种子**（`[steps.asr] seed`，默认 42）。
-
-**验收口径**（与 ADR-031 实测逐字对齐）：**共享模型 + seed 42 + 与 ADR-031
-脚本同序 ⇒ 4 样本校正后正词命中 25 / 残留错词 0**。
-⚠️ 换口径数字会变（每文件前重置 seed ⇒ 28），但**那不是更准**
-（多命中的是 `绞罗`/`香云` 这类子串）。详见 [RES-012](../../docs/research/012-asr-nondeterminism-and-hotword.md)。
-
-### 3.3.2 A-2b LLM 理解落盘契约
-
-**产出**：`data/sessions/<id>/segments/analysis_llm.json`（逐段一个对象）。
-
-> ⚠️ 文件名带 `_llm` 后缀：1.0 的 `merge_chat_analysis.py` 已占用 `segments/analysis.json`
-> （resegment 消费后者），同名会被覆盖 ⇒ A-2b 另起名，两条通道互不干扰。
-
-**调用粒度 = 逐段调 LLM（每个粗切段一次），不整场调**。输入 = 段转写（`text_corrected`）+ 卖点词命中线索（粗层）。**款号不进 LLM**（走 match，ADR-007）。
-
-| 字段 | 含义 |
-|---|---|
-| `dense_ranges[]` | 话题单元（精层），`start/end/selling_points[]`（**唯一输出**；**一个 dense = 一个话题/信息点**，见 ADR-035 成片形态升级） |
-
-> ⚠️ **瘦契约（2026-12-12 用户已接受）**：原 7 字段（`verdict`/`verdict_reason`/`speech_good`/`visual_trigger`/`sub_segments`/`style_boundaries`/`dense_ranges`）收敛为 1 字段（只留 `dense_ranges`）。6 字段下游不消费 + RES-014 已证段级无区分度，白烧 output + reasoning token。帧信号输入（`signals`）随之从 prompt 删除（只服务 `visual_trigger`）。论证见 [ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md) 瘦契约修订。
-
-> ⚠️ **`selling_points` 多维化（2026-12-13 用户拍板）**：卖点词从「只标面料/工艺」扩到「面料/做工/版型/上身效果/功能/搭配」六维，prompt 加「不要只标面料一类」+ 多维示例。论证见 [ADR-016](../../docs/adr/016-copy-generation.md) 决策 2 修订；根因见 [RES-023](../../docs/research/023-trim15-ab-comparison.md) §3.4。
-
-> 完整论证（逐段 vs 整场、两维度只作触发不作评分、代价/最可能错的地方）：[ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md)。
-
-### 3.4 语义调整（1.0 已有，2.0 改语义，非替换）
-
-| 模块 | 1.0 | 2.0 |
+| 模块 | 落点 | 一句话职责 |
 |---|---|---|
-| `copy.py` 文案 | 模板化文案 | **LLM 自由生成（保留灵性）+ 事后术语校验纠错**（不做工程化模板，模板化留给阶段 4 数据驱动） |
-| `match.py` 款匹配 | 款匹配 | **保留** —— A-2b 的 LLM 理解**不替代**它，款号归属仍走飞书图库（ADR-007） |
+| 本地预筛 | `src/liveclip/prescreen.py` + `lowinfo.py` | 零成本信号兜底闸门，淘汰留痕 + 强制保留 |
+| ASR 转写 | `src/liveclip/asr.py` | 音频→文本，落盘一次四处只读 |
+| LLM 理解 | `src/liveclip/steps/analyze.py` | 逐段调 LLM，产出 dense_ranges |
+| 续切 | `src/liveclip/subclip.py` | 按 dense 精切，切点吸附句边界 |
+| 打分 | `src/liveclip/steps/scoring.py` | 八维质量分（正式 step，ADR-036） |
+| 匹配 | `src/liveclip/match.py` | llm/manual 两档，三合一（款号+封面帧+画面描述） |
+| 精剪 | `src/liveclip/trim15.py` + `concat.py` | 15s 滑窗精剪 + ffmpeg concat |
+| 画面描述权威 | `src/liveclip/core/visual_description.py` | 唯一入口：读 match video_description |
+| 封面双图 | `src/liveclip/cover.py` | 双图识别 + 11 字段三组 + 品类自判 |
+| 自动放行 | `src/liveclip/steps/…`（gate 判据） | AI 质检自动放行条件关口（D-2） |
 
-### 3.5 绞杀者约束（Q-2，强制）
+### 3.3 绞杀者约束（强制）
 
-开拍 `chat`/`smartedit` 被本地 ASR+LLM / 字幕替换时，必须是**并行替换**，不是推倒重来：新实现先并行跑通，旧实现逐步下线。每个新能力（A-1~A-4）可独立开关（Q-3），不绑发布。详见 spec §6.5。
-
-### 3.6 关键接口签名
-
-> 待阶段 0 完成 Q40/Q41 选型、以及各阶段拆到 03 时再定。当前只锁定两条已定契约：
-
-- **账本 value 扩 video_id**（§5.1）—— 数据契约，见 ADR-008（待补）。
-- **ASR 转写复用四处的接口边界**—— 转写结果落盘一次，四处消费只读，不重复跑 ASR（spec §9.3 A-2）。
+开拍 `chat`/`smartedit` 被本地 ASR+LLM / 字幕替换时，必须**并行替换**，不是推倒重来：新实现先并行跑通，旧实现逐步下线。每个新能力可独立开关（`config.toml` 各 `[steps.*].enabled`），不绑发布。详见 spec §6.5。
 
 ## 4. 技术栈选型
 
 | 用途 | 选型 | 状态 |
 |---|---|---|
-| ASR 通道 | **FunASR SenseVoice-Small**（本地，接入 = funasr 路线） | ✅ **已定**（ADR-031 模型 / ADR-033 接入方式 supersede ADR-011 决策 4 的 llama.cpp） |
-| LLM 内容理解通道 | 云端 LLM（MiniMax）文本 + A-1 帧信号字段；**不喂整段视频给 M4** | ✅ **已定**（ADR-031，Q40 实测：视频输入不划算） |
-| 字幕烧字 / 封面 | 沿用 1.0 已验证路线 | 已定 |
+| ASR 通道 | **FunASR SenseVoice-Small**（本地，`funasr` 路线） | ✅ [ADR-031](../../docs/adr/031-asr-selection-sensevoice.md) / [ADR-033](../../docs/adr/033-asr-integration-method.md) |
+| 分析 LLM（A-2b） | **MiniMax-M3.1-Flash** + `reasoning_effort=low` | ✅ RES-021（真幻觉率 0%） |
+| 文案 LLM（subcopy） | **MiniMax-M3.1-Flash** + low | ✅ RES-021/022 |
+| 封面钩子文案 | **MiniMax-M3.1-Flash** + low | ✅ RES-021 |
+| 视觉匹配 / 封面识别 | **MiniMax-M4** + low | ✅ [ADR-038](../../docs/adr/038-llm-visual-one-shot.md) / [ADR-041](../../docs/adr/041-cover-dual-image-vision-attrs.md) |
+| 包装 / 出图 | 开拍 smartedit（8 豆）+ chat 出图（15 豆） | ✅ [ADR-012](../../docs/adr/012-kaipai-default-edit-route.md) |
 
-**依赖准入两问**（STD-001 强制，新依赖 `funasr` / `torch` / `torchaudio`）：
-
-> **被哪个环节用到？去掉它会怎样？**
-> —— **用到**：A-2a ASR 转写步（`run_step.py asr`，ADR-033 决策 1）——
->   `funasr` 加载 SenseVoice-Small 并跑前向，`torch` 提供运行时，
->   `torchaudio` 把 16k 单声道 wav 解码成模型输入张量。
->   **去掉**：无法本地转写 ⇒ 回退云端 ASR（`DASHSCOPE_API_KEY` 缺失、**未验证**，
->   测量 §3）或回退开拍 chat（ADR-019 已否决其作主通道：不透明、专名错词同样存在）
->   ⇒ **引入**。
-> —— **代价**：venv 增约 1.3GB（torch）。**本地一次性安装**，非致命
->   （ADR-033 代价表已认）；llama.cpp 零 torch 路线降级为「待验证优化项」。
-> —— **落 pyproject 的位置**：`pyproject.toml` 的 `dependencies` 段，
->   每条依赖上方都写了「用在哪 + 去掉会怎样」⇒ `scripts/check_dependencies.py` 门禁绿。
-> —— **mypy**：funasr / torchaudio / modelscope / kaldiio 无 `py.typed`
->   ⇒ 已加 mypy override（只放宽导入，自身代码仍 strict，STD-001 §4）。
+依赖准入（STD-001）：新依赖 `funasr`/`torch`/`torchaudio` 已按「用在哪 + 去掉会怎样」落 pyproject，`scripts/check_dependencies.py` 门禁绿。
 
 ## 5. 领域模型与存储
 
-### 5.1 账本 value 扩 video_id（数据契约）
-
-spec §3.1.2 已定口径：**key = 款号，value 扩 video_id，合集一条片产生 2–3 条款记录共享同一 video_id**。
-
-**字段清单（02 定，供 03 实现 + 04 契约测试）**：
-
-| 字段 | 含义 | 1.0 已有 | 2.0 新增 |
-|---|---|---|---|
-| `sku` | 款号（key，款式编号，STD-003） | ✅ | — |
-| `clip_sha256` | 成片内容 hash | ✅ | — |
-| `replay_id` | 来源回放 ID | ✅ | — |
-| `workspace_id` | 租户（ADR-003 决策 3，V1 恒 default） | ✅ | — |
-| `created_at` | 出片时间 | ✅ | — |
-| `video_id` | 平台返回的视频 ID（发布成功后回填） | 部分（`platform_video_id` 在上传账本） | ✅ 升格为款账本字段 |
-| `published_at` | 发布时间 | 上传账本有 `updated_at` | ✅ 归入款账本 |
-| `account` | 账号（V1 只跑大账号，字段预留） | 上传账本有 | ✅ 归入款账本 |
-
-**两个契约点已落 ADR-008 决策 5/6**（2026-12-10 补）：
-
-1. **video_id 唯一性**（决策 5）：唯一性落在**「款」维度**，`(video_id, sku)` 组合唯一；`video_id → {sku 集合}`，单款片 =1，合集片 =2–3。集合大小 ≥ 2 是合集片判定信号，不是错误。
-2. **查重穿过 video_id 反查**（决策 6）：`sku → {video_id} → {video_id → [sku...]}` 一次展开函数，**查重（N-9）/ 效果数据归因（N-10）/ 删除回填（D-3）三处共用**，不允许各写一套。
-
-### 5.2 术语表
-
-校验比对表 = `docs/standards/005-fabric-glossary.md`（STD-005），转机器可读格式（JSON/YAML）供校验脚本读。**不引入 RAG**（术语校验是确定性映射，非开放检索）。
-
-## 6. 关键步骤结论
-
-### 6.1 阶段 0 · 底座 + 测量
-
-两条并行线：
-
-| 线 | 内容 | 分工 |
-|---|---|---|
-| A 底座重构 | P-10 落地 + 场次隔离重构 → 多场批量 → 失败重试 | 03 执行，02 只定「目录语义 + 迁移策略」 |
-| B 测量选型 | Q41（ASR）→ Q40（LLM 成本），**B-1 必须先于 B-2** | 02 出测法 → 03 跑脚本 → 02 判结论 |
-
-**测量样本**：直接用 1.0 已下载的历史回放，B 线可立即开工。
-
-**纪律**（重构类任务强制）：配套改测试 + 一步一绿 + 红了立刻修。详见 STD-010（待写）。
-
-**目录语义 + 迁移策略（02 定，2026-12-10）**：
+### 5.1 目录结构（场次隔离，P-18 已落地）
 
 ```
 data/sessions/<id>/raw/<id>.mp4        # 原始回放
-data/sessions/<id>/segments/           # plan / analysis / dense / preselect
+data/sessions/<id>/segments/           # transcript / analysis_llm / subclips / frame_signals
 data/sessions/<id>/clips/_pending/ _dense/ _packaged/
-data/ledger/                           # 全局账本（不内聚，见下）
+data/ledger/                           # 全局账本（不内聚，跨场查重/幂等/删除回填需要）
 data/archive/<id>/                     # 归档
 ```
 
-- **账本全局不内聚**：⚠️ spec §2.2.1 原文写「内聚 raw/segments/clips/ledger」，但账本的三个下游（查重 N-9 / 上传幂等 / 删除回填 D-3）全是**跨场**的——按场次内聚会让「这个款发过没」查不全。故修正为：**账本保持 `data/ledger/` 全局**，场次目录内聚的只有中间态 + 交付态。此处是 spec 表述需修正，随本 plan 落地。
-- **迁移策略**：不搬旧数据。1.0 已 close，宋锦场已发布完成，平铺中间态（`raw/`/`segments/`/`clips/`）走 `archive_session.py` 归档；账本 `data/ledger/` 原地不动；代码**只认新结构 `sessions/<id>/`**，删旧平铺路径支持（不保留两套路径）。
+**账本全局不内聚**：查重 N-9 / 上传幂等 / 删除回填三个下游全是跨场的，按场次内聚会查不全。
 
-### 6.2 阶段 1 · 素材侧
+### 5.2 账本 value 扩 video_id（数据契约）
 
-`粗切段 → A-1 本地预筛(粗筛) → A-2a ASR → A-2b LLM → A-3 切入点 → 续切`
+spec §3.1.2 口径：**key = 款号，value = 剪辑结果 + 发布时间 + video_id**。字段清单与 video_id 唯一性 / 查重反查见 [ADR-008](../../docs/adr/008-data-contract.md) 决策 5/6。
 
-| 能力 | 判据 | 关键约束 |
-|---|---|---|
-| A-1 本地预筛 | 实际淘汰率（实测，不预设） | 淘汰留痕 + 允许强制保留（N-13） |
-| A-2 ASR+LLM | 抽检通过率 | 通道依赖 Q40/Q41；款号归属走飞书图库匹配，**不塞款号进 LLM** |
-| A-3 切入点 | 抽检通过率 | **价值第一优先，实施在 A-2 之后**（需转写文本 + 分段） |
-| 续切 | 子片段产出率（dense 区间 → 子片段） | 按 `dense_ranges` 精切；切点吸附句边界（N-12）；dense 之外不产出。**实测 41/56 = 73.2%** |
+### 5.3 术语表
 
-> A-1 信号集与分级判定框架（四信号 + 硬淘汰/软标记/保留 + 软删除淘汰清单）：[ADR-024](../../docs/adr/024-local-prescreen-signals.md)。
-> A-1 定位 = 粗切段兜底闸门（淘汰率 0% 是健康态，非失效；筛段内废画面归 A-2 续切后；否「收紧阈值」，接进 run_batch.py）：[ADR-032](../../docs/adr/032-prescreen-role-and-granularity.md)。
-> A-2 合并语义（口播主线 + 帧信号约束，拆「讲得好/展示得好」两维度，帧信号字段化进 LLM）：[ADR-025](../../docs/adr/025-merge-semantics-speech-vs-frame.md)。接入方式 funasr 路线（supersede ADR-011 决策 4）：[ADR-033](../../docs/adr/033-asr-integration-method.md)。A-2b 调用粒度（逐段调）+ 输出契约（analysis_llm.json）：[ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md)。A-2b 真跑结果与质量评估（11/11 段全通；卖点密集维度可用，段级 `verdict` 无区分度）：[RES-014](../../docs/research/014-a2b-real-run-quality.md)。
-> A-3 切入点选择（句边界选点原语 + 硬约束/钩子性分层 + 多候选排序，与阶段 3 切割点同族复用）：[ADR-026](../../docs/adr/026-entry-point-selection.md)。A-3 真跑结果（56 区间 → 54 有候选 / 101 候选；单字悬空词误杀、0.03s 错位需 0.5s 容差、句均长 9.9s 决定 20s 窗口）：[RES-015](../../docs/research/015-a3-entrypoint-real-run.md)。
-> 续切（按 dense_ranges 精切 + 切点吸附句边界 + dense 之外不产出 = 段内筛除 + verdict 让渡 dense_ranges + 帧级信号落盘）：[ADR-035](../../docs/adr/035-subclip-splitting-and-dense-verdict.md)。续切真跑结果（56 dense → 41 子片段；切点 100% 在句边界、零重叠；帧级信号落盘让 A-3 从 1 分 44 秒降到 0.2 秒；实测推翻「跨段不合并」初版判断）：[RES-016](../../docs/research/016-subclip-real-run.md)。
+校验比对表 = `docs/standards/005-fabric-glossary.md`（STD-005，含卖点分类三表：强/载体/弱/禁词），`glossary.py` 只解析不存词（[ADR-037](../../docs/adr/037-lexicon-merge-and-config-externalization.md)）。**不引入 RAG**（确定性映射）。
 
-**预选 = score 函数**：A-1/A-2 的打分即 score，随时可替换，不固化。
+## 6. 关键步骤结论
 
-### 6.3 阶段 2 · 文字侧
+### 6.1 前半段（素材侧）
 
-- **文案**：LLM 自由生成 + 术语校验纠错。**不做工程化模板**（模板化留给阶段 4 数据驱动）。1.0 已有 copy.py（MiniMax），阶段 2 = 切 2.0 数据源（`analysis_llm.json` + `subclips.json`）+ 接 glossary 词表层纠错（当前 gap）。
-- **文字校验**：生成后比对 STD-005，**错即拦**。已知错词自动纠错 + 留痕回显；未知词/合规红线硬停（ADR-027）。
-- **封面**：沿用 1.0 开拍 AI 出图（15 豆/条）+ 本地三行文案。用户 2026-12-12 定：质量更好、稍失真可接受，**不改为本地截帧**。
-- ~~字幕本地化~~：**划掉**。中文字幕开拍全对（RES-004），英文吞空格是阶段 3 多账号的事；视频花字/字幕错字接受（用户 2026-12-12 定）。
-- **出片（2.0 组级）**：成片单位 = **相邻卖点组**（gap=50，ADR-016/035 修订）。链路 = 组 → Top3 卖点 × 15s 精剪（concat ~45s，ADR-028 修订「组内拼接允许」）→ 开拍 `smartedit` 包装（8 豆）。⚠️ **15s 精剪「在哪做」未定**（本地 ffmpeg 预切 vs 开拍整组直剪），待 A/B 对比测试（ADR-035 转正未决项，下一轮落 research）。
+- **A-1 预筛**：兜底闸门，淘汰率 0.0% 是健康态（真实回放无黑屏/断流）；「段内废画面筛除」归续切，不是 A-1 的活。详见 [ADR-032](../../docs/adr/032-prescreen-role-and-granularity.md)。
+- **A-2 ASR+LLM**：ASR 本地 SenseVoice（专名校正后正词 25/残留 0）；LLM 逐段调、款号不进 LLM、瘦契约（只留 `dense_ranges`）。详见 [ADR-031](../../docs/adr/031-asr-selection-sensevoice.md) / [ADR-034](../../docs/adr/034-a2b-llm-granularity-and-contract.md)。
+- **续切**：按 dense 精切、切点吸附句边界、dense 之外不产出；实测切点 100% 在句边界、零重叠（[RES-016](../../docs/research/016-subclip-real-run.md)）。
 
-> 术语校验两层分流（词表层机械查表 + 规则层 LLM 预判+人确认；STD-005 只转词表层，正词表 = A-2 卖点词表复用）：[ADR-027](../../docs/adr/027-terminology-check-two-layers.md)。
+### 6.2 后半段（recut 选片线）
 
-### 6.4 阶段 3 · 形态侧
+- **切组三参数单一来源** `[steps.grouping]`（gap=50 / max_group_duration=60 / min_selling_points=3），recut_candidates / subcopy / scoring / trim15concat 全经 `load_step_config` 注入读这一段，不再各自带默认值（组号错位 = 张冠李戴）。孤组（卖点并集 <3）丢弃并标注，不静默丢。
+- **subcopy**：相邻卖点组级文案（非子片段级），gap≤50 聚类，术语词表层纠错。模型 Flash+low。
+- **scoring**：八维质量分（节奏 50% / 内容 40% / 时长 10%）+ 新鲜度调权（不混进质量分）。打分排序取代闸门淘汰（[ADR-036](../../docs/adr/036-scoring-ranking-instead-of-gate.md)）。阈值第 1 轮校准已回填（RES-031），相对排序 > 绝对值。
+- **match**：**默认 llm 档**（M4 三合一：款号 + cover_sec + video_description）；manual 档两段式（段1 出清单 → 关口1 标款号 → 段2 `--apply-labels`）兜底。匹配失败转人工，属异常分支。详见 [ADR-038](../../docs/adr/038-llm-visual-one-shot.md) / [ADR-044](../../docs/adr/044-main-pipeline-recut-line.md) 决策 3/4。
+- **trim15+concat**：组内 Top3 卖点 × 15s 精剪 + concat；命中判据分两级（严格/宽松，卖点是转述不是摘抄）+ 自带去重叠。成片与文案覆盖的卖点同口径（Top3）。
+- **package --recut-session**：读精剪成片（缺失才回落粗剪素材），款号从 match_result.json confirmed 回绑，`--skip-existing` 幂等，`--max-items` 成本闸门（默认 0 不限）。
+- **cover**：双图视觉识别（商品图 + 人台帧）→ 11 字段三组（上装 8 / 连体 10 / 下装 7）+ 套装第 4 档（上身 4 + 下身 3 全字段组合）；**category 由 M4 自判**（`--category` 退役）；人台帧定位分层判据（人台 → 挂拍/展开 → 排除）。详见 [ADR-041](../../docs/adr/041-cover-dual-image-vision-attrs.md)。
+- **upload_prepare【GATE_PUBLISH】**：recheck 默认停在点发布前；**AI 质检自动放行**（gate 判据：主观 verdict + 款号非空 + 封面存在 + 清单存在，全过才自动放行）→ 是 D-2 的核心落地。放行条件定义权在人（config `[steps.gate]`）。详见 [ADR-042](../../docs/adr/042-upload-mode-auto-recheck.md) / spec §4.2.1。
 
-- **多款合集**：三前提（账本一对多 / 换款处不切断话 / 多款术语都对）。前置 = 账本 value 扩 video_id（§5.1）。
-- **多账号差异化**：依赖本地化适配（spec §6.3）。
-- **重复出片判定**：时间窗口 + 差异豁免三段（spec §3.1.3）。阶段 3 落「源片段 + 形态 + 账号」三个差异来源，「模板差异」来源阶段 4 补。
+### 6.3 关口（D-2）
 
-> 形态侧验收口径（探索型交付 = 资产性，不进 D-1/D-2/D-3）：[ADR-023](../../docs/adr/023-form-exploration-acceptance.md)。
-> 合集组装语义（连续区间直出，不跨区间拼装；换款切点可选，复用句边界选点原语；结构骨架 = 钩子 + 款1→[切点]→款2→款3 + 品牌收口）：[ADR-028](../../docs/adr/028-collection-assembly-semantics.md)。
-> 查重差异豁免自动判定（源区间身份非 hash；形态对比出片计划；账号 = 分桶边界跳过；min_gap_days 默认 7 天；豁免 append 留痕）：[ADR-029](../../docs/adr/029-duplicate-exemption-auto-judge.md)。
-> 多账号差异化（只动表达层，素材层不变；必改 = 字幕语言/标题/话题池，建议改 = 钩子/封面文字/地域词；账号→市场配置映射）：[ADR-030](../../docs/adr/030-multi-account-differentiation.md)。
-
-### 6.5 阶段 4 · 闭环侧
-
-| 线 | 内容 | 时机 |
-|---|---|---|
-| 线 1 削人工 | 预选排序（本地打分版）+ AI 质检（机械层）+ 抽检基线 | 阶段 1/2 完成即可 |
-| 线 2 数据闭环 | 回流 → 分析角色 → 模板化 → 排序（效果版）+ 质检（主观层） | 批量出片 + 数据积累后 |
-
-**已定决策**：
-- **回流后置**（批量出片后），不早建 —— [ADR-021](../../docs/adr/021-effect-feedback-timing.md)。
-- **张力解法 A**：「匹配失败补款号」的削减靠阶段 1 预筛 + 匹配改进，回流只是加分项 ⇒ 回流后置不影响 D-2 达标（阶段 1 实测匹配失败率验证）。
-
-### 6.6 AI 质检机械层判据（17 条，粗阈值，实测后上调）—— [ADR-022](../../docs/adr/022-qa-mechanical-criteria.md)
-
-| # | 维度 | 判据 | 强度 |
-|---|---|---|---|
-| 1 | 文本 | 面料术语正确（比对 STD-005，命中错词自动纠错） | 硬拦 |
-| 2 | 文本 | 合规禁用词（功效黑名单/绝对化/材质虚标） | 硬拦 |
-| 3 | 文本 | 款号—文案一致性 | 硬拦 |
-| 4 | 文本 | 讲解密度（卖点词命中/时长） | 提醒 |
-| 5 | 形态 | 时长（目标 30–60s，硬边界拦截） | 超界拦 |
-| 6 | 形态 | 文件大小 | 超界拦 |
-| 7 | 形态 | 分辨率/编码（mp4 + h264/aac） | 硬拦 |
-| 8 | 技术 | 音视频轨完整（非空/时长>0/有音频） | 硬拦 |
-| 9 | 技术 | 封面已烧帧（首帧非黑） | 硬拦 |
-| 10 | 技术 | 画面空白/模糊（抽帧方差 + 二段密集抽帧） | 超界拦 |
-| 11 | 发布 | hashtag 已点选 | 硬拦 |
-| 12 | 发布 | 位置已设置 | 提醒 |
-| 13 | 发布 | 标题/文案长度合规 | 硬拦 |
-| 14 | 发布 | 定时发布时间落目标窗口 | 提醒 |
-| 15 | 业务 | 重复出片判定（时间窗口+差异豁免） | 强提醒 |
-| 16 | 业务 | 上传幂等（同款 source_sha256 已发过） | 强提醒 |
-| 17 | 业务 | 放行条件命中（人预定义规则） | 硬拦 |
-
-> 说明：#4 讲解密度复用 A-2「卖点密集」信号，#10 画面空白复用 A-1「空镜」信号，均**复用不重算**。#4/#10 用经典信号（文本统计 / 帧方差），**不调用视觉模型**。
+recut 线 llm 档只有 **`GATE_PUBLISH` 一个关口**（审排序 + 款号确认 + 上传确认合并）+ 线外「事后删视频 + 回填」= **2 个**，D-2「≤2」已达标（[ADR-044](../../docs/adr/044-main-pipeline-recut-line.md) 决策 4 澄清）。⚠️ 残留水分：llm 档 match 自动匹配率实测 4/7（去重 3/7），「匹配失败补款号」介入点未归零（降级为「人从 M4 候选里点」），留 3.0。
 
 ---
 
-## 附录 A. 当前未决项（只列真未决）
+## 附录 A. 当前未决项
 
-| 编号 | 项 | 位置 |
-|---|---|---|
-| Q40 | LLM 视频输入 token 计费口径 | 阶段 0 测 |
-| Q41 | ASR 云端 vs 本地 | 阶段 0 测 |
-| — | 质检机械层阈值数值（粗阈值留白） | 03 实测后定 |
+**完整台账见 [docs/README.md](../../docs/README.md)**（唯一权威位置）。本文件不复述。2.0 相关的真未决项集中在：T35/T39（句边界吸附扩张上限 + 闸门卡吸附后时长，选片自动化前必做）、T52（封面模板「袖子/上身效果」与下装冲突，用户已接受暂缓）、T53（组级出片接 Top3×15s 精剪，已由 trim15concat step 落地）、T60→已正式化（scoring step）。
 
-> 完整台账见 [docs/README.md](../../docs/README.md)。
+## 附录 B. 实施顺序（单一来源，已闭环）
 
-## 附录 B. 实施顺序（单一来源）
-
-1. **阶段 0**（线 A 底座重构 ∥ 线 B 测量选型）
-2. **阶段 1**（A-1 → A-2 → A-3）
-3. **阶段 2**（复用 A-2 转写）
-4. **阶段 3** + **阶段 4·线 1**（出片后并行，均不依赖数据）
-5. **阶段 4·线 2**（批量出片 + 数据积累后）
+1. 阶段 0 底座（场次隔离 P-18）+ 测量选型（Q40/Q41）—— ✅ 已关闭
+2. 阶段 1 素材侧（A-1 预筛 → A-2 ASR+LLM → 续切）—— ✅ 已闭环（RES-016）
+3. 阶段 2 文字侧（subcopy 组级文案 + 术语校验）—— ✅ 已闭环（RES-021/022）
+4. recut 选片线（scoring → match → trim15+concat → package → cover）—— ✅ 已闭环（ADR-044 / RES-048）
+5. D-1 / D-2 验收 —— D-1 已测（RES-021）、D-2 已达标（关口 2 个）
+6. D-3 + 多款合集 + 多账号差异化 —— ⏭️ 移 3.0
