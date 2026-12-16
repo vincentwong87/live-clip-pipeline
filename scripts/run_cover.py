@@ -394,9 +394,10 @@ def _handle_one(
             attrs = _load_vision_attrs(vision_attrs_path)
             # 人台帧仍留痕（**manual 档 = 零 LLM**，直接取 match 给的秒数）
             if cover_sec is not None:
-                torso_img, frame_type = locate_torso_frame(
+                torso_img, located_type = locate_torso_frame(
                     clip, work_dir, mode="manual", cover_sec=cover_sec
                 )
+                frame_type = located_type or frame_type
         else:
             # ① 定位版型参考帧（分层判据：人台首选 → 挂拍/展开次选 → 排除揉皱特写）
             torso_img, raw_frame_type = locate_torso_frame(

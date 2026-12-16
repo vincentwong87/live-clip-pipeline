@@ -117,7 +117,8 @@ def run(
     """
     if not cfg.enabled:
         report.warning("trim15concat", ws.session_id, "特性开关关闭（enabled=false）—— 跳过")
-        return StepOutcome(status="skipped", exit_code=0, message="精剪步骤已关闭")
+        # StepStatus 契约只有 ok/warn/failed（STD-004 §3）——「关闭跳过」不是失败
+        return StepOutcome(status="ok", exit_code=0, message="精剪步骤已关闭")
 
     seg_dir = ws.segments
     analysis_path = seg_dir / "analysis_llm.json"
@@ -168,7 +169,7 @@ def run(
     dropped_groups = dedup_dropped_group_ids(recut_dir)
     dedup_skipped = sorted(g.style_index for g in kept_groups if g.style_index in dropped_groups)
     if dropped_groups:
-        kept_groups = [g for g in kept_groups if g.style_index not in dropped_groups]
+        kept_groups = tuple(g for g in kept_groups if g.style_index not in dropped_groups)
 
     out_dir = recut_dir / TRIMMED_DIR_REL
     out_dir.mkdir(parents=True, exist_ok=True)

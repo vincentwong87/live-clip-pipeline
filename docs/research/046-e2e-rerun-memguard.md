@@ -251,8 +251,8 @@ SystemExit: 1
 **护栏规则**（读 `safe-delete-bulk-guard.py` 源码确认）：
 
 ```python
-total = request["count"] + delete_count     # 同 tool_call_id 累计
-if approval["approved"] or total < context["threshold"]:   # threshold=50
+total = request["count"] + delete_count  # 同 tool_call_id 累计
+if approval["approved"] or total < context["threshold"]:  # threshold=50
     allow
 else:
     confirmRequired

@@ -38,9 +38,9 @@ manual 档**零 LLM**（ADR-038 决策 6）⇒ 三合一（含画面语义）不
 **代码层面：两个字段独立解析**（`match.py:752` vs `:757`）：
 
 ```python
-video_description=str(payload.get("视频中商品描述", "") or "").strip(),   # L752
+video_description = (str(payload.get("视频中商品描述", "") or "").strip(),)  # L752
 ...
-no_match=_as_bool(payload.get("若无匹配", False)),                       # L757
+no_match = (_as_bool(payload.get("若无匹配", False)),)  # L757
 ```
 
 ⇒ **解析上互不影响** —— 库外组**可以**带画面语义。

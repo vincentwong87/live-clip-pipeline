@@ -127,7 +127,7 @@ def _read_content_list(port: int = 9222) -> list[dict[str, str]]:
             msg_id += 1
             ws.send(json.dumps({"id": msg_id, "method": method, "params": params}))
             while True:
-                resp = json.loads(ws.recv())
+                resp: dict[str, Any] = json.loads(ws.recv())
                 if resp.get("id") == msg_id:
                     return resp
 

@@ -16,7 +16,7 @@ from typing import Any
 
 from liveclip.core.visual_description import MATCH_RESULT_REL
 
-__all__ = ["MATCH_RESULT_REL", "load_match_result", "dedup_dropped_group_ids"]
+__all__ = ["MATCH_RESULT_REL", "dedup_dropped_group_ids", "load_match_result"]
 
 
 def load_match_result(recut_dir: Path) -> dict[str, Any] | None:

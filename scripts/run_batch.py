@@ -338,9 +338,7 @@ def _run_session(args: argparse.Namespace, session: str, occupied_path: Path | N
             if gate_after == GATE_PUBLISH:
                 # **条件关口**（任务九B / D-2 AI 质检 role）：
                 # 上传点发布只有「有 manual 条目（或报告缺失）」才停；全 auto 不停。
-                should_stop, auto_keys, manual_items = _publish_gate_state(
-                    args.root, session
-                )
+                should_stop, auto_keys, _manual_items = _publish_gate_state(args.root, session)
                 if not should_stop:
                     print(
                         f"✅ 【条件关口：{GATE_PUBLISH}】全部 {len(auto_keys)} 条"
@@ -1037,7 +1035,8 @@ def _stop_at_gate(gate: str, args: argparse.Namespace, session: str) -> None:
         if manual_items:
             print(f"   ⚠️ 需人看 {len(manual_items)} 条（AI 质检未全过，停关口交人）：")
             for item in manual_items:
-                reasons = item.get("release_reasons") or []
+                raw_reasons = item.get("release_reasons")
+                reasons = raw_reasons if isinstance(raw_reasons, list) else []
                 reason_text = "；".join(str(r) for r in reasons) if reasons else "未自动放行"
                 print(f"     ⏹ {item.get('key', '')} —— {reason_text}")
         print("   人工核对后按需在平台上传并点「发布」（放行权在人）")

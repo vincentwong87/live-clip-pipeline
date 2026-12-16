@@ -713,7 +713,7 @@ def parse_visual_response(
     codes: dict[str, str],
     *,
     top_candidates: int = 3,
-    frame_interval: float = 1.0,
+    frame_interval: float = 1.0,  # noqa: ARG001 — cover_frame 退役后不再换算，保留签名兼容
 ) -> VisualParse:
     """解析三合一输出（ADR-038 决策 5）。
 

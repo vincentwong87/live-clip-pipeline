@@ -48,7 +48,7 @@ ASR 原文**全部有支撑**（含 2 处 ASR 错词的正确纠正）。
 # src/liveclip/core/workspace.py L57-59
 @property
 def segments(self) -> Path:
-    return self.session_dir / "segments"   # = data/sessions/<id>/segments
+    return self.session_dir / "segments"  # = data/sessions/<id>/segments
 ```
 
 ⇒ 任务书里写的 `data/segments/7716544547778398996/` 是 **1.0 旧布局**
@@ -107,7 +107,7 @@ if only_styles is not None:
     before = len(kept_groups)
     kept_groups = tuple(g for g in kept_groups if g.style_index in wanted)
     if not kept_groups:
-        raise HardFailure(...)   # 一个都不在 ⇒ 报错停，不静默跑 0 组
+        raise HardFailure(...)  # 一个都不在 ⇒ 报错停，不静默跑 0 组
     report.warning("subcopy", "only_styles", ...)
 ```
 

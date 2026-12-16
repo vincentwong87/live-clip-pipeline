@@ -31,6 +31,7 @@ import argparse
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from liveclip.core.config import (
     ConfigError,
@@ -161,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config_cls = step_config_class(args.step)
-        cfg = load_step_config(args.config, args.step, config_cls)
+        cfg: Any = load_step_config(args.config, args.step, config_cls)
     except KeyError as exc:
         print(f"参数错误：{exc}", file=sys.stderr)
         return EXIT_USAGE

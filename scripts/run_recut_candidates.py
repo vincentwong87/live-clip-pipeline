@@ -211,7 +211,8 @@ def media_duration(path: Path) -> float:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+    payload: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return payload
 
 
 def _segment_starts(plan: dict[str, Any]) -> dict[int, float]:
@@ -450,8 +451,7 @@ def main() -> int:
         # ⚠️ 超时 **仅展示**（不判淘汰、不改 verdict）—— 组 ≠ 成片
         if duration_over_n:
             reasons.append(
-                f"成片时长 {meta['output_s']:.1f}s > N({max_group_duration:g}s)"
-                "（仅展示，不淘汰）"
+                f"成片时长 {meta['output_s']:.1f}s > N({max_group_duration:g}s)（仅展示，不淘汰）"
             )
 
         # ❌ 故障：黑帧 / 静音故障（硬淘汰）

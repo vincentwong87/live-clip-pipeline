@@ -39,11 +39,15 @@
 
 ```python
 lids = torch.LongTensor(
-    [[
-        (self.lid_int_dict[int(lid)]
-         if torch.rand(1) > 0.2 and int(lid) in self.lid_int_dict
-         else 0)
-    ]]
+    [
+        [
+            (
+                self.lid_int_dict[int(lid)]
+                if torch.rand(1) > 0.2 and int(lid) in self.lid_int_dict
+                else 0
+            )
+        ]
+    ]
 )
 ```
 

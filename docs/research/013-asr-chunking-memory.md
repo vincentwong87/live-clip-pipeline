@@ -154,28 +154,40 @@ uv run python /tmp/chunk_bench.py
 
 ```python
 import resource, numpy as np, torch, sys
-sys.path.insert(0,'src')
+
+sys.path.insert(0, "src")
 from pathlib import Path
-from liveclip.asr import read_wav_16k_mono, strip_rich_tags, _align_char_timestamps, _build_sentences
+from liveclip.asr import (
+    read_wav_16k_mono,
+    strip_rich_tags,
+    _align_char_timestamps,
+    _build_sentences,
+)
 from liveclip.glossary import load_glossary
 from funasr import AutoModel
+
 
 def rss():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024 // 1024
 
-arr, sr = read_wav_16k_mono(Path('/tmp/full.wav'))
+
+arr, sr = read_wav_16k_mono(Path("/tmp/full.wav"))
 m = AutoModel(model="iic/SenseVoiceSmall", disable_update=True, log_level="ERROR")
 g = load_glossary()
-print('BASE model RSS', rss(), 'MB')
+print("BASE model RSS", rss(), "MB")
 for sec in [60, 120, 180, 240, 300, 600]:
     torch.manual_seed(42)
-    r = m.generate(input=arr[:int(sec*sr)], batch_size_s=60, use_itn=True, output_timestamp=True)[0]
-    st = strip_rich_tags(r['text'])
-    al = _align_char_timestamps(st, r.get('words'), r.get('timestamp') or [])
-    sents = _build_sentences(st, r.get('timestamp') or [], g, r.get('words'))
-    print(f'BENCH sec={sec} peakRSS={rss()}MB textlen={len(st)} '
-          f'cps={len(st)/sec:.2f} periods={st.count("。")} nsents={len(sents)} '
-          f'aligned={"OK" if al else "FAIL"}')
+    r = m.generate(
+        input=arr[: int(sec * sr)], batch_size_s=60, use_itn=True, output_timestamp=True
+    )[0]
+    st = strip_rich_tags(r["text"])
+    al = _align_char_timestamps(st, r.get("words"), r.get("timestamp") or [])
+    sents = _build_sentences(st, r.get("timestamp") or [], g, r.get("words"))
+    print(
+        f"BENCH sec={sec} peakRSS={rss()}MB textlen={len(st)} "
+        f"cps={len(st) / sec:.2f} periods={st.count('。')} nsents={len(sents)} "
+        f"aligned={'OK' if al else 'FAIL'}"
+    )
 EOF
 ```
 

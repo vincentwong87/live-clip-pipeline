@@ -31,8 +31,8 @@ __all__ = [
     "DownloadConfig",
     "EntrypointConfig",
     "GalleryConfig",
-    "GateConfig",
     "GapCompositeConfig",
+    "GateConfig",
     "HashtagConfig",
     "LedgerConfig",
     "MatchConfig",
@@ -956,7 +956,6 @@ class GateConfig:
     require_sku: bool = True
     require_cover: bool = True
     require_checklist: bool = True
-
 
 
 _T = TypeVar("_T")

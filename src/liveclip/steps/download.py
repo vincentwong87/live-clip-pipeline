@@ -66,6 +66,7 @@ def run(
             result = fetch_hls(
                 url,
                 dest,
+                concurrency=cfg.concurrency,
                 user_agent=cfg.user_agent,
                 verify=verify,
                 cleanup_parts=cfg.cleanup_parts,
@@ -79,7 +80,6 @@ def run(
                 backoff_base=cfg.backoff_base,
                 connect_timeout=cfg.connect_timeout,
                 read_timeout=cfg.read_timeout,
-                concurrency=cfg.concurrency,
                 user_agent=cfg.user_agent,
                 verify=verify,
             )

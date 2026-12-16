@@ -966,10 +966,7 @@ def extract_visual_attrs(
     else:
         # 兜底：判不出品类不硬失败 —— 按上装默认字段 + 标异常交人
         fields = fields_for_category("上装")
-        issues.append(
-            f"category 未识别（模型返回 {raw_category!r}）—— "
-            "按上装默认字段兜底交人核对"
-        )
+        issues.append(f"category 未识别（模型返回 {raw_category!r}）—— 按上装默认字段兜底交人核对")
 
     # 字段归属校验：不适用字段却输出了值 ⇒ 标异常，不静默
     foreign = [
@@ -979,9 +976,7 @@ def extract_visual_attrs(
     ]
     if foreign:
         scope = f"品类={category}" if category else "category 未识别/按上装兜底"
-        issues.append(
-            f"{scope} 却输出了不适用字段：{', '.join(foreign)}（已忽略，交人核对）"
-        )
+        issues.append(f"{scope} 却输出了不适用字段：{', '.join(foreign)}（已忽略，交人核对）")
 
     values = {key: str(payload.get(key, "") or "").strip() for key in fields}
     missing, vague = detect_attr_issues(values, fields=fields)

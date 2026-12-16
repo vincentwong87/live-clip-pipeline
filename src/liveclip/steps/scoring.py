@@ -311,7 +311,7 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _load_units(evidence_dir: Path) -> tuple[list[Any], dict[int, float]]:
+def _load_units(evidence_dir: Path) -> tuple[Sequence[Any], dict[int, float]]:
     """从 evidence 目录读 **dense 话题单元**（权威源）+ 段起点偏移。"""
     plan = _read_json(evidence_dir / "plan.json")
     analysis = _read_json(evidence_dir / "analysis_llm.json")
@@ -375,7 +375,7 @@ def _first_selling_offset(
             break
         text = getattr(sentence, "text", "") or ""
         if any(word in text for word in words):
-            return max(0.0, sentence.start - group_start)
+            return max(0.0, float(sentence.start) - group_start)
     return None
 
 
@@ -460,7 +460,7 @@ def correlation_matrix(
         var_b = sum((y - mean_b) ** 2 for y in b)
         if var_a <= 0 or var_b <= 0:
             return 0.0
-        return cov / (var_a**0.5 * var_b**0.5)
+        return float(cov / (var_a**0.5 * var_b**0.5))
 
     matrix: dict[str, dict[str, float]] = {}
     for key_a in keys:
@@ -540,9 +540,7 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
     evidence_dir = ws.segments
     out_dir = ws.recut / "scoring"
     if not checklist_path.exists():
-        raise HardFailure(
-            f"缺少质检清单 {checklist_path} —— 请先跑 recut_candidates 步骤"
-        )
+        raise HardFailure(f"缺少质检清单 {checklist_path} —— 请先跑 recut_candidates 步骤")
     if not evidence_dir.exists():
         raise HardFailure(f"缺少场次分段目录 {evidence_dir}")
 
@@ -623,7 +621,7 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
             carrier=carrier_words,
             weak=weak_words,
         )
-        strong_ratio = float(match["strong_ratio"])
+        strong_ratio = float(str(match["strong_ratio"]))
 
         # ── 进题速度 ─────────────────────────────────────────────────
         entry_offset = _first_selling_offset(group, units, sentences, group_start)
@@ -743,7 +741,6 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
         report_path,
         rows,
         ledger_note,
-        max_group_duration,
         strong_words,
         carrier_words,
         weak_words,
@@ -761,9 +758,7 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
             unmatched_counts[key] = unmatched_counts.get(key, 0) + 1
     unmatched_words = [
         {"word": word, "count": count}
-        for word, count in sorted(
-            unmatched_counts.items(), key=lambda kv: (-kv[1], kv[0])
-        )
+        for word, count in sorted(unmatched_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
     unmatched_path = out_dir / "unmatched_words.json"
     unmatched_path.write_text(
@@ -771,7 +766,7 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
         encoding="utf-8",
     )
 
-    _print_summary(rows, ledger_note, max_group_duration, weights)
+    _print_summary(rows, ledger_note, weights)
     print(f"\n质量分落盘 → {score_path}")
     print(f"分布报告 → {report_path}")
     print(f"未命中词落盘 → {unmatched_path}（{len(unmatched_words)} 个唯一词）")
@@ -805,7 +800,6 @@ def _write_report(
     path: Path,
     rows: Sequence[dict[str, Any]],
     ledger_note: str,
-    max_group_duration: float,
     strong_words: Sequence[str],
     carrier_words: Sequence[str],
     weak_words: Sequence[str],
@@ -1046,7 +1040,6 @@ def _write_report(
 def _print_summary(
     rows: Sequence[dict[str, Any]],
     ledger_note: str,
-    max_group_duration: float,
     weights: dict[str, float],
 ) -> None:
     quality = [r["quality_score"] for r in rows]

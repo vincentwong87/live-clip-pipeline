@@ -582,7 +582,7 @@ def _print_visual_description_preview(items: list[dict[str, object]]) -> None:
         print("（没有条目）")
         return
     for item in items:
-        style_index = int(item.get("style_index", 0) or 0)
+        style_index = int(str(item.get("style_index", 0) or 0))
         text = str(item.get("visual_description", "") or "")
         title = str(item.get("title", "") or "")
         if text.strip():
@@ -631,7 +631,7 @@ def _attach_visual_descriptions(
         return items
 
     for item in items:
-        style_index = int(item.get("style_index", 0) or 0)
+        style_index = int(str(item.get("style_index", 0) or 0))
         text = ""
         if style_index > 0:
             text = resolve_by_index(descriptions, style_index)
@@ -642,8 +642,8 @@ def _attach_visual_descriptions(
                 text = resolve_by_time(
                     descriptions,
                     group_ranges,
-                    float(start),
-                    float(end),
+                    float(str(start)),
+                    float(str(end)),
                 )
         item["visual_description"] = text
     return items
