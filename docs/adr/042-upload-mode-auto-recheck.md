@@ -112,6 +112,21 @@ auto 模式「不裸发」（决策 4）在 hashtag 环节的落法，从「fail
 
 **影响**：`run_publish.py` 的 for 循环加「款级别重试 + 失败清单汇总」；`PublishError` 需区分「可重试 vs 不可重试（环境性/条目性）」。
 
+### 决策 9：账本记录「计划发布时间」scheduled_at，不引入「已预约」状态（2026-12-16 补）
+
+**背景**：2026-12-16 用户手动在 TikTok Studio 侧操作 4 条发布：1 条立即发布、3 条定时预约（12/17·18·19 各 19:30）。对账时暴露两个缺口：① 账本 `UploadRecord` 没有 `scheduled_at` 字段；② `UploadStatus` 没有「已预约」状态，且 `reconcile_upload.py` 只看「作品列表匹配到 title → 标 `SUCCEEDED`」，**分不清「已发布」与「定时预约」**（定时预约的视频也会出现在作品列表、T27 已确认「预约即分配 video_id」）。
+
+**决策**（用户 2026-12-16 原话「不用维护是否发布这个状态，记录发布时间，然后每次拉数据，和当前数据计算」）：
+
+1. **`UploadRecord` 加 `scheduled_at` 字段**（计划发布时间，ISO 8601 字符串，空 = 立即发布/未定时）。这是「单一事实源」—— 计划几点发就记几点发。
+2. **不引入「已预约」状态** —— 「预约中」是**派生值，不存储**：`pending + scheduled_at > 当前时间` ⇒ 预约中；`scheduled_at ≤ 当前时间` 仍未 `succeeded` ⇒ 已到点待对账。存储派生状态只会制造「状态与时间打架」的不一致。
+3. **`succeeded + platform_video_id` 保留，且只靠「对账拉数据」回填，不靠「时间到了自动算」** —— 到点也可能审核失败/被删/限流，必须有 video_id 佐证才算真发布（数据准确性红线）。
+4. **`reconcile_upload.py` 区分「已发布」vs「定时预约」**：作品列表里带「定时」标记（未到点）的**不标 `succeeded`**，只回填 `scheduled_at`（或保持 `pending` 等到点后再对账）。
+
+**影响**：`upload.py` `UploadRecord` 加字段 + `to_dict`/`from_dict`；`record_upload.py` / `reconcile_upload.py` 支持 `scheduled_at` 与定时/已发布区分。
+
+**与决策 5 的关系**：决策 5 说「定时发布的回读与立即发布同判据，不新增状态」—— 本决策是它的**补全**：不新增状态是对的，但漏了「预约时间要落账本」这个字段，导致「定时预约」无法被账本表达。本决策补 `scheduled_at`，状态枚举仍不新增。
+
 ## supersede
 
 - **ADR-015 决策 1**（不写浏览器自动化代码）→ 作废，改为 CDP 自动化落代码
