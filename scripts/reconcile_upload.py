@@ -50,7 +50,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -266,6 +266,29 @@ def _titles_from_packaged(packaged_dirs: list[Path], edited_ledger: Path) -> dic
     return out
 
 
+#: 账本 scheduled_at 未带时区时的默认业务时区（+08:00，Asia/Shanghai）
+_BUSINESS_TZ = timezone(timedelta(hours=8))
+
+
+def _is_scheduled_in_future(scheduled_at: str, now: datetime) -> bool:
+    """该条是否处于「定时预约未到点」（``pending + scheduled_at > now``）。
+
+    - ``scheduled_at`` 为空 ⇒ ``False``（立即发布/未定时 ⇒ 照旧对账）；
+    - 解析失败（格式脏）⇒ ``False``（**按空处理，不让一个脏字段卡住整批**）；
+    - 无时区的字符串按业务时区 ``+08:00`` 解释；与带时区的 ``now`` 比较。
+    """
+    raw = (scheduled_at or "").strip()
+    if not raw:
+        return False
+    try:
+        when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_BUSINESS_TZ)
+    return when > now
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
@@ -306,15 +329,23 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     print(f"作品列表读到 {len(rows)} 条（19 位 ID + 链接文本）")
 
-    now = datetime.now(UTC).isoformat(timespec="seconds")
+    now_dt = datetime.now(UTC)
+    now = now_dt.isoformat(timespec="seconds")
     filled: list[tuple[str, str, str]] = []
     unresolved: list[tuple[str, str, str]] = []
+    scheduled_wait: list[tuple[str, str]] = []
 
     for record in pending:
         if args.account and record.account != args.account:
             continue
         title = record.title.strip() or titles.get(record.style_code, "")
         label = f"{record.style_code}（title={title!r}）"
+        # ⚠️ **定时预约未到点 ⇒ 跳过**（ADR-042 决策 9）—— 预约视频也会出现在
+        # 作品列表里（T27：预约即分配 video_id），命中就标 succeeded = 误标。
+        # 预约中 = 派生值（pending + scheduled_at > now），不新增状态、不写账本。
+        if _is_scheduled_in_future(record.scheduled_at, now_dt):
+            scheduled_wait.append((label, record.scheduled_at))
+            continue
         if not title:
             unresolved.append((label, "", "账本里没有 title —— 无法匹配"))
             continue
@@ -331,6 +362,7 @@ def main(argv: list[str] | None = None) -> int:
                         status=UploadStatus.SUCCEEDED,
                         platform_video_id=hit["id"],
                         published_sha256=record.published_sha256,
+                        scheduled_at=record.scheduled_at,
                         title=title,
                         message=(
                             f"对账回填：作品列表唯一匹配（title={title!r}） ⇒ video_id={hit['id']}"
@@ -348,6 +380,13 @@ def main(argv: list[str] | None = None) -> int:
         ledger.save(args.ledger)
 
     print()
+    if scheduled_wait:
+        print(
+            f"⏭ 定时预约未到点 {len(scheduled_wait)} 条（保持 PENDING，不标 succeeded；"
+            "到点后再跑对账）："
+        )
+        for label, scheduled_at in scheduled_wait:
+            print(f"   {label}  —— 计划发布 {scheduled_at}")
     if filled:
         print(f"✅ 已回填 {len(filled)} 条（款号 ↔ 19 位 ID）：")
         for style_code, title, video_id in filled:
