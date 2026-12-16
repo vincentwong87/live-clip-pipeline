@@ -365,12 +365,12 @@ page_size = 100
 download_images = true
 
 [steps.match]
-# manual = 人送开拍前标注款号，**零 LLM**（默认，日常开发档，不烧 MiniMax 额度）
-# llm = MiniMax-M4 三合一识别（款号 + 封面帧 + 画面语义），只在调 match 本身时切
+# llm = MiniMax-M4 三合一识别（款号 + 画面语义 + 封面帧记录），**生产默认档**（2026-12-16 D-2 定 / ADR-044 决策 3 supersede）
+# manual = 人工标注款号，**零 LLM** —— 匹配失败/需人复核时的兜底档（不再是默认）
 # embedding = ADR-005 兜底路线，**Step 1 不装 embedding 依赖**（P-8），未实现
 # ⚠️ **off 已取消**（ADR-038 决策 6）—— 款号必填（同款去重/选片调权/发布回填三处依赖），
 #    「off」想解决的「不烧 LLM」已被 manual 接管（manual = 零 LLM + 款号必填）
-mode = "manual"
+mode = "llm"
 # **必须 ≥8000** —— 实测 3000 时 reasoning token 撞上限、推理被截断、content 返回空
 # （ADR-007 代价表）
 max_tokens = 8000
@@ -715,6 +715,21 @@ location = "滨海湾"
 #   ⇒ 必须按**显示文本**锁定目标，不能取第一条
 #   匹配不上 ⇒ 报错停（绝不静默退化成第一条）
 location_expect = "滨海湾"
+
+[steps.gate]
+# **AI 质检自动放行判据**（「上传点发布」条件关口，2026-12-16 D-2）——
+# 放行条件定义权在人（红线 5）：判据是用户拍板的默认值，改这里即改放行条件，代码不硬编码。
+# 全过 → 自动放行（跳过上传点发布关口人工确认）；任一不过 → 停关口交人。
+# 主观层：质检清单 verdict 必须等于 pass_verdict
+pass_verdict = "✅ 自动放行"
+# 机械层①：质检清单 verdict 不得命中这些硬淘汰档
+forbid_verdicts = ["❌ 故障", "❌ 孤组"]
+# 机械层②：款号非空（match confirmed 且有 sku、非 no_match）
+require_sku = true
+# 机械层③：封面产物存在（_packaged/<key>.cover.jpg；字幕术语已由 A-4 文字校验前置保证）
+require_cover = true
+# 机械层④：质检清单必须有该组成片条目（缺清单 ⇒ 不自动放行）
+require_checklist = true
 
 [steps.package]
 # 环节 3 包装（ADR-012）。**8 豆/条，提交即扣、不可退**

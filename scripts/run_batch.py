@@ -309,6 +309,14 @@ def _run_session(args: argparse.Namespace, session: str, occupied_path: Path | N
         _print_plan(steps)
         return EXIT_OK
 
+    # ⚠️ **resume 校验 match_result.mode 一致**（任务九C）——
+    # 续跑步骤消费盘上 match_result.json 时，若其 mode 与当前 config.toml
+    # 的 match.mode / cover --mode 不一致 ⇒ 报错交人（不静默用错时间轴的数据）。
+    mode_err = _check_resume_match_mode(args, session)
+    if mode_err:
+        print(mode_err, file=sys.stderr)
+        return EXIT_USAGE
+
     for name, argv_, gate_after, needs in steps:
         missing = _missing(needs)
         if missing:
@@ -327,6 +335,18 @@ def _run_session(args: argparse.Namespace, session: str, occupied_path: Path | N
             return EXIT_FAILED
 
         if gate_after:
+            if gate_after == GATE_PUBLISH:
+                # **条件关口**（任务九B / D-2 AI 质检 role）：
+                # 上传点发布只有「有 manual 条目（或报告缺失）」才停；全 auto 不停。
+                should_stop, auto_keys, manual_items = _publish_gate_state(
+                    args.root, session
+                )
+                if not should_stop:
+                    print(
+                        f"✅ 【条件关口：{GATE_PUBLISH}】全部 {len(auto_keys)} 条"
+                        " AI 质检自动放行 —— 不停，继续"
+                    )
+                    continue
             _stop_at_gate(gate_after, args, session)
             return EXIT_OK
 
@@ -519,14 +539,113 @@ def _build_steps(
 
 
 def _match_mode(config_path: str) -> str:
-    """读 ``config.toml`` 的 ``[steps.match].mode``（读不到 ⇒ ``manual``）。"""
+    """读 ``config.toml`` 的 ``[steps.match].mode``（读不到 ⇒ ``llm`` 默认档）。"""
     try:
         from liveclip.core.config import MatchConfig, load_step_config
 
         cfg = load_step_config(Path(config_path), "match", MatchConfig)
         return cfg.mode
     except Exception:
-        return "manual"
+        return "llm"
+
+
+#: 会**消费盘上 match_result.json** 的步骤（resume 校验 mode 一致用）
+_MATCH_CONSUMING_STEPS = (
+    STEP_MATCH,
+    STEP_TRIM15CONCAT,
+    STEP_PACKAGE,
+    STEP_COVER,
+    STEP_UPLOAD_PREPARE,
+)
+
+
+def _check_resume_match_mode(args: argparse.Namespace, session: str) -> str:
+    """resume 时校验 ``match_result.json`` 的 mode 与当前配置一致（任务九C）。
+
+    - ``--resume-from match`` 且**没给** ``--apply-labels`` ⇒ match 会整段重跑并
+      覆盖 match_result ⇒ 无需校验（允许切档重跑）。
+    - 其余消费盘上 match_result 的续跑（含 manual 段2 ``--apply-labels``）⇒
+      读 ``match_result.json.params.mode``，与当前 ``config.toml [steps.match].mode``
+      不一致（或缺失）⇒ 返回报错文案交人。
+    - cover 的 ``--mode`` 由 :func:`_match_mode` 透传，恒等于 match.mode ⇒
+      二者不一致的根因就是这里校验的这一项。
+    """
+    resume_from = getattr(args, "resume_from", None)
+    if not resume_from or resume_from not in _MATCH_CONSUMING_STEPS:
+        return ""
+    if resume_from == STEP_MATCH and not getattr(args, "apply_labels", None):
+        return ""
+    match_result = args.root / "recut" / session / "match" / "match_result.json"
+    if not match_result.exists():
+        return ""
+    try:
+        payload = json.loads(match_result.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"resume 校验失败：match_result.json 无法读取 —— {exc}"
+    recorded = ""
+    if isinstance(payload, dict):
+        params = payload.get("params")
+        if isinstance(params, dict):
+            recorded = str(params.get("mode", "") or "")
+    if not recorded:
+        return (
+            f"resume 校验失败：{match_result} 缺 params.mode —— "
+            "无法确认时间轴来源（请 --resume-from match 重跑 match）"
+        )
+    current = _match_mode(str(args.config))
+    if recorded != current:
+        return (
+            f"resume 校验失败：盘上 match_result.json 的 mode={recorded!r} 与当前 "
+            f"config [steps.match].mode={current!r} 不一致（cover --mode 跟随 match.mode）。\n"
+            "  ⇒ 不静默用错时间轴的数据：请对齐 mode，或 --resume-from match 重跑 match。"
+        )
+    return ""
+
+
+def _latest_upload_report(root: Path, session: str) -> dict[str, object] | None:
+    """找最近一份属于该场次的 ``upload-prepare-*.json`` 报告。"""
+    reports_dir = root / "reports"
+    if not reports_dir.exists():
+        return None
+    candidates = sorted(
+        reports_dir.glob("upload-prepare-*.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for path in candidates:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and str(payload.get("session", "")) == session:
+            return payload
+    return None
+
+
+def _publish_gate_state(
+    root: Path, session: str
+) -> tuple[bool, list[str], list[dict[str, object]]]:
+    """读上传准备报告 ⇒ ``(是否停关口, 自动放行 keys, 需人看条目)``。
+
+    报告缺失 / 无条目 / 条 missing release 标记 ⇒ 保守停关口（不自动放行）。
+    """
+    report = _latest_upload_report(root, session)
+    if report is None:
+        return True, [], []
+    items = report.get("items")
+    if not isinstance(items, list) or not items:
+        return True, [], []
+    auto_keys: list[str] = []
+    manual_items: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            manual_items.append({"key": "(非法条目)"})
+            continue
+        if item.get("release") == "auto":
+            auto_keys.append(str(item.get("key", "")))
+        else:
+            manual_items.append(item)
+    return bool(manual_items), auto_keys, manual_items
 
 
 def _recut_tail(
@@ -911,6 +1030,18 @@ def _stop_at_gate(gate: str, args: argparse.Namespace, session: str) -> None:
         print(f"   请人工标注款号：{args.root}/recut/{session}/match/manual_pending.json")
         print('   标完重跑：--resume-from match --apply-labels \'{"group01": "款号", ...}\'')
         print("   （款号由对话层问你得到，**用户不碰文件**）")
+    elif gate == GATE_PUBLISH:
+        _stop, auto_keys, manual_items = _publish_gate_state(args.root, session)
+        if auto_keys:
+            print(f"   已自动放行 {len(auto_keys)} 条：{'、'.join(auto_keys)}")
+        if manual_items:
+            print(f"   ⚠️ 需人看 {len(manual_items)} 条（AI 质检未全过，停关口交人）：")
+            for item in manual_items:
+                reasons = item.get("release_reasons") or []
+                reason_text = "；".join(str(r) for r in reasons) if reasons else "未自动放行"
+                print(f"     ⏹ {item.get('key', '')} —— {reason_text}")
+        print("   人工核对后按需在平台上传并点「发布」（放行权在人）")
+        print("   发布后回读作品列表，再按需记账（scripts/record_upload.py）")
     else:
         print("   请在平台上传并点「发布」（放行权在人）")
         print("   发布后回读作品列表，再按需记账（scripts/record_upload.py）")

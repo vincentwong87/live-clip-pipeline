@@ -213,8 +213,9 @@ def main(argv: list[str] | None = None) -> int:
     matched_skus: dict[int, str] = (
         _matched_skus(args.root / "recut" / args.recut_session) if args.recut_session else {}
     )
-    # ⚠️ **封面帧秒数也从 match_result.json 回绑**（match 三合一之一）——
-    # llm 档模型给出 cover_sec；manual 档没有 ⇒ 必须人传 --cover-sec。
+    # ⚠️ **封面帧秒数从 match_result.json 回绑** —— 只有 **manual 档**才有
+    # （人填的成片秒数）；llm 档 cover_sec 恒为 None（cover_frame 已退役，任务九C），
+    # llm 档定位人台帧走 locate_torso_frame(mode=llm) 在**成片**上重新抽帧让 M4 挑。
     matched_cover_secs: dict[int, float] = (
         _matched_cover_secs(args.root / "recut" / args.recut_session) if args.recut_session else {}
     )
@@ -577,9 +578,10 @@ def _resolve_clip(raw_path: str, root: Path) -> Path:
 
 
 def _matched_cover_secs(recut_dir: Path) -> dict[int, float]:
-    """读匹配结果 → ``{组号: 封面帧秒数}``（match 三合一之一，llm 档产出）。
+    """读匹配结果 → ``{组号: 封面帧秒数}``（**manual 档**成片秒数；llm 档恒空）。
 
-    ⚠️ 只认 ``cover_sec`` 非空的行（manual 档没有 ⇒ 空 dict ⇒ 必须人传 --cover-sec）。
+    ⚠️ 只认 ``cover_sec`` 非空的行 —— llm 档记录里 ``cover_sec`` 恒为 None
+    （cover_frame 已退役，任务九C），空 dict 时 llm 档走 M4 成片抽帧网格定位。
     """
     path = recut_dir / "match" / "match_result.json"
     if not path.exists():

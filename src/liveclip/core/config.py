@@ -31,6 +31,7 @@ __all__ = [
     "DownloadConfig",
     "EntrypointConfig",
     "GalleryConfig",
+    "GateConfig",
     "GapCompositeConfig",
     "HashtagConfig",
     "LedgerConfig",
@@ -890,10 +891,11 @@ class MatchConfig:
     """环节 2 后处理：LLM 款匹配（ADR-007）+ 视觉一次调用（ADR-038）。
 
     :param mode: ``manual`` / ``llm`` / ``embedding``。运行时可改（ADR-038 决策 6）。
-        - ``manual``（**默认**）：款号由**对话层交互标注**取得（段1 出待标注清单，
-          段2 用 ``--apply-labels`` 回填），**零 LLM** —— 日常开发默认档
-          （不烧 MiniMax 额度去推进其他环节）
-        - ``llm``：LLM 识别款号 + 选封面帧 + 画面语义（决策 1~5 全保留）
+        - ``manual``（**兜底档**，ADR-044 决策 3 supersede 后不再是默认）：款号由
+          **对话层交互标注**取得（段1 出待标注清单，段2 用 ``--apply-labels`` 回填），
+          **零 LLM** —— 匹配失败 / 需人复核时用
+        - ``llm``（**生产默认档**，2026-12-16 D-2 定）：LLM 识别款号 + 画面语义
+          （决策 1~5 全保留）；无「款号标注」关口
         - ``embedding``：未来兜底路线，未实现
         - ⚠️ **``off`` 已取消**（ADR-038 决策 6）—— 款号在当前流程必填
           （同款去重 / 选片新鲜度调权 / 发布回填账本三处依赖），
@@ -920,7 +922,7 @@ class MatchConfig:
     :param endpoint: 兼容 OpenAI 的 chat completions 端点
     """
 
-    mode: str = "manual"
+    mode: str = "llm"
     max_tokens: int = 8000
     frames_per_call: int = 6  # 已停用（ADR-038），仅保留兼容
     candidates_per_page: int = 16
@@ -932,6 +934,29 @@ class MatchConfig:
     reasoning_effort: str = "low"
     model: str = "MiniMax-M4"
     endpoint: str = "https://api.minimaxi.com/v1/chat/completions"
+
+
+@dataclass(frozen=True, slots=True)
+class GateConfig:
+    """AI 质检 role ——「上传点发布」条件关口的放行判据（默认值必须配置化）。
+
+    ⚠️ **放行条件定义权在人（红线 5）** —— 判据默认值 = 用户 2026-12-16 拍板
+    「机械全过 + verdict=✅自动放行」，用户可改 ``config.toml [steps.gate]``，
+    代码不硬编码。
+
+    :param pass_verdict: 主观层通过档（质检清单 verdict 必须等于它才自动放行）
+    :param forbid_verdicts: 机械层硬淘汰档（命中任一 ⇒ 停关口交人）
+    :param require_sku: 机械层：款号非空（match ``confirmed`` 且有 sku、非 no_match）
+    :param require_cover: 机械层：封面产物存在（``_packaged/<key>.cover.jpg``）
+    :param require_checklist: 机械层：质检清单能找到该组成片条目（缺清单不自动放行）
+    """
+
+    pass_verdict: str = "✅ 自动放行"
+    forbid_verdicts: tuple[str, ...] = ("❌ 故障", "❌ 孤组")
+    require_sku: bool = True
+    require_cover: bool = True
+    require_checklist: bool = True
+
 
 
 _T = TypeVar("_T")

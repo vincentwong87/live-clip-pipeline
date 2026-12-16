@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from liveclip.burn import BurnError, burn_cover
-from liveclip.core.config import ConfigError, UploadConfig, load_step_config
+from liveclip.core.config import ConfigError, GateConfig, UploadConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.hashing import file_sha256
 from liveclip.core.meta import MediaMeta, read_media_meta
@@ -71,6 +71,10 @@ class PrepareItem:
     published_path: str = ""
     burn: dict[str, Any] = field(default_factory=dict)
     scheduled_at: str = ""
+    #: AI 质检放行标记：``auto``（自动放行）/ ``manual``（停关口交人）
+    release: str = "manual"
+    #: 判为 manual 的原因（空 = 全过）
+    release_reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,6 +87,8 @@ class PrepareItem:
             "published_path": self.published_path,
             "burn": self.burn,
             "scheduled_at": self.scheduled_at,
+            "release": self.release,
+            "release_reasons": self.release_reasons,
         }
 
 
@@ -155,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg: UploadConfig = load_step_config(args.config, "upload", UploadConfig)
+        gate_cfg: GateConfig = load_step_config(args.config, "gate", GateConfig)
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -289,6 +296,17 @@ def main(argv: list[str] | None = None) -> int:
         for item, when in zip(ready, slots, strict=True):
             item.scheduled_at = when
 
+    # ── 步骤 3.6：AI 质检 role —— 放行判定（条件关口判据，配置化）────────
+    # ⚠️ 放行条件定义权在人（红线 5）：判据读 [steps.gate]，不硬编码。
+    _evaluate_release(
+        items,
+        recut_dir=ws.recut,
+        copy_path=ws.segments / "copy.json",
+        packaged_dir=packaged_dir,
+        cover_suffix=cfg.cover_image_suffix,
+        gate_cfg=gate_cfg,
+    )
+
     # ── 输出报告 ───────────────────────────────────────────────────────
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     report_path = ws.reports / f"upload-prepare-{stamp}.json"
@@ -304,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
             "stopped": sum(1 for i in items if i.stop_reason),
             "warned": len(plan.warned),
             "blocked": len(plan.blocked),
+            "release_auto": sum(1 for i in items if i.release == "auto"),
+            "release_manual": sum(1 for i in items if i.release != "auto"),
         },
         "items": [item.to_dict() for item in items],
     }
@@ -313,6 +333,134 @@ def main(argv: list[str] | None = None) -> int:
 
     _print_summary(payload, plan, report_path)
     return EXIT_OK if payload["summary"]["stopped"] == 0 else EXIT_FAILED
+
+
+def _evaluate_release(
+    items: list[PrepareItem],
+    *,
+    recut_dir: Path,
+    copy_path: Path,
+    packaged_dir: Path,
+    cover_suffix: str,
+    gate_cfg: GateConfig,
+) -> None:
+    """AI 质检 role —— 给每条成片打 ``release`` 标记（``auto`` / ``manual``）。
+
+    **放行判据**（默认值在 ``[steps.gate]``，配置化；红线 5 放行条件定义权在人）：
+
+    机械层（全过）+ 主观层（``verdict = pass_verdict``）才 ``auto``：
+
+    1. 质检清单 verdict ∉ ``forbid_verdicts``（❌ 故障 / ❌ 孤组）
+    2. 款号非空：match ``assignment.status == confirmed`` 且有 sku、非 ``no_match``
+    3. 封面产物存在（``_packaged/<key><cover_suffix>``）
+    4. 主观层：质检清单 verdict == ``pass_verdict``（✅ 自动放行）
+
+    缺映射 / 缺清单 / 缺 match 结果 / 停线条目 ⇒ 一律 ``manual``（**不自动放行**），
+    原因写进 ``release_reasons`` 供人核对。
+    """
+    # ① 组号映射：ledger key = <session>@<copy.start:.3f> ⇒ style_index（== match group_id）
+    start_to_group: dict[str, int] = {}
+    if copy_path.exists():
+        try:
+            copies = json.loads(copy_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            copies = []
+        if isinstance(copies, list):
+            for item in copies:
+                if not isinstance(item, dict):
+                    continue
+                start = item.get("start")
+                idx = item.get("style_index")
+                if start is None or idx is None:
+                    continue
+                try:
+                    start_to_group[f"{float(start):.3f}"] = int(idx)
+                except (TypeError, ValueError):
+                    continue
+
+    # ② 质检清单 verdict（按组号）
+    verdicts: dict[int, str] = {}
+    checklist_path = recut_dir / "quality_checklist.json"
+    if checklist_path.exists():
+        try:
+            checklist = json.loads(checklist_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            checklist = {}
+        rows = checklist.get("checklist", []) if isinstance(checklist, dict) else []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            gid = row.get("group", row.get("group_id"))
+            if gid is None:
+                continue
+            try:
+                verdicts[int(gid)] = str(row.get("verdict", "") or "")
+            except (TypeError, ValueError):
+                continue
+
+    # ③ match 归属（按组号）
+    matches: dict[int, dict[str, Any]] = {}
+    match_path = recut_dir / "match" / "match_result.json"
+    if match_path.exists():
+        try:
+            match_payload = json.loads(match_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            match_payload = {}
+        rows = match_payload.get("groups", []) if isinstance(match_payload, dict) else []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            gid = row.get("group_id")
+            if gid is None:
+                continue
+            try:
+                matches[int(gid)] = row
+            except (TypeError, ValueError):
+                continue
+
+    for item in items:
+        reasons: list[str] = []
+        if item.stop_reason:
+            reasons.append(f"停线：{item.stop_reason}")
+
+        start_key = item.key.split("@", 1)[1] if "@" in item.key else ""
+        group_id = start_to_group.get(start_key)
+        if group_id is None:
+            reasons.append("找不到对应组号（copy.json 缺失或不匹配）")
+
+        verdict = verdicts.get(group_id) if group_id is not None else None
+        if verdict is None:
+            if gate_cfg.require_checklist:
+                reasons.append("质检清单无该组条目")
+        else:
+            # 机械层①：硬淘汰档
+            if verdict in tuple(gate_cfg.forbid_verdicts):
+                reasons.append(f"质检硬淘汰：verdict={verdict}")
+
+        # 机械层②：款号非空（match confirmed 且有 sku、非 no_match）
+        if gate_cfg.require_sku:
+            row = matches.get(group_id) if group_id is not None else None
+            assignment = (row or {}).get("assignment") or {}
+            sku = str((assignment or {}).get("sku", "") or "").strip()
+            status = str((assignment or {}).get("status", "") or "")
+            no_match = bool((row or {}).get("no_match", False))
+            if row is None:
+                reasons.append("match 无该组结果（款号未知）")
+            elif status != "confirmed" or not sku or no_match:
+                reasons.append(f"款号未确认（status={status or '无'}，no_match={no_match}）")
+
+        # 机械层③：封面产物存在
+        if gate_cfg.require_cover:
+            cover = packaged_dir / f"{item.key}{cover_suffix}"
+            if not cover.exists():
+                reasons.append(f"缺封面产物（{cover.name}）")
+
+        # 主观层：verdict == pass_verdict
+        if verdict is not None and verdict != gate_cfg.pass_verdict:
+            reasons.append(f"质检主观层未过：verdict={verdict}")
+
+        item.release = "auto" if not reasons else "manual"
+        item.release_reasons = reasons
 
 
 def _load_occupied(path: Path | None) -> list[datetime]:
@@ -444,11 +592,14 @@ def _print_summary(payload: dict[str, Any], plan: object, report_path: Path) -> 
     print("\n═══ 批次清单 ═══")
     for item in payload["items"]:
         mark = "✅" if not item["stop_reason"] else "⏹"
-        print(f"  {mark} {item['key']}  款号 {item['style_code'] or '(空)'}")
+        release_tag = "🟢 已自动放行" if item.get("release") == "auto" else "🟡 需人看"
+        print(f"  {mark} {item['key']}  款号 {item['style_code'] or '(空)'}  [{release_tag}]")
         if item["stop_reason"]:
             print(f"       停线原因：{item['stop_reason']}")
         else:
             payload_obj = item["payload"]
+            if item.get("release") != "auto" and item.get("release_reasons"):
+                print(f"       需人看原因：{'；'.join(item['release_reasons'])}")
             print(f"       标题：{payload_obj['title']}")
             print(f"       话题：{'、'.join(payload_obj['hashtags']) or '(无)'}")
             print(f"       原片 hash：{item['source_sha256'][:16]}…")

@@ -161,6 +161,8 @@ class FrameMatch:
     video_description: str = ""
     selected_frames: tuple[int, ...] = ()
     cover_frame: int | None = None
+    #: 已退役（任务九C）：match 在 trim15 前按**粗剪素材**时间轴算的秒数，
+    #: 与 cover 抽帧对象（精剪成片）不同轴 ⇒ **恒为 None**，不再参与 cover 抽帧
     cover_sec: float | None = None
     cover_desc: str = ""
     no_match: bool = False
@@ -659,6 +661,8 @@ class VisualParse:
     video_description: str = ""
     selected_frames: tuple[int, ...] = ()
     cover_frame: int | None = None
+    #: 已退役（任务九C）：match 在 trim15 前按**粗剪素材**时间轴算的秒数，
+    #: 与 cover 抽帧对象（精剪成片）不同轴 ⇒ **恒为 None**，不再参与 cover 抽帧
     cover_sec: float | None = None
     cover_desc: str = ""
     no_match: bool = False
@@ -752,7 +756,12 @@ def parse_visual_response(
         video_description=str(payload.get("视频中商品描述", "") or "").strip(),
         selected_frames=tuple(selected),
         cover_frame=cover_frame,
-        cover_sec=frame_no_to_sec(cover_frame, interval=frame_interval),
+        # ⚠️ **cover_frame 退役（任务九C）**：llm 档 match 在 trim15 前对**粗剪素材**
+        # 抽帧，帧号换算的秒数在**精剪成片**上不同轴（素材 57.98s vs 成片 44.33s ⇒
+        # 张冠李戴，RES-048 §8.8）。cover 定位统一在成片时间轴：manual 档用人填的
+        # cover_sec（成片秒数），llm 档由 cover 在成片上重新抽帧网格让 M4 挑。
+        # ⇒ **不再把 cover_frame 换算成秒数**，该字段仅保留作记录、不参与抽帧。
+        cover_sec=None,
         cover_desc=str(payload.get("cover_desc", "") or "").strip(),
         no_match=_as_bool(payload.get("若无匹配", False)),
     )

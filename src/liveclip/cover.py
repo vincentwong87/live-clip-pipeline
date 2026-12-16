@@ -10,7 +10,7 @@
 | 优先级 | 参考图 | 何时用 |
 |---|---|---|
 | 1（首选） | **sku 商品图** ``data/cache/feishu_img/<sku>.jpg`` | sku 在图库有图 |
-| 2（兜底） | **切片帧**（``cover_frame`` 帧号 or ``cover_sec`` 秒抽帧） | sku 无商品图 |
+| 2（兜底） | **切片帧**（成片时间轴 ``cover_sec`` 秒抽帧；``cover_frame`` 已退役） | sku 无商品图 |
 
 **商品图为什么强**（ADR-040 背景）：干净、完整、无水印、设计点（门襟偏移、
 盘扣样式）清楚，开拍照图重绘比照切片帧准得多。v3 实证：喂商品图后门襟
@@ -48,7 +48,7 @@ from typing import Any
 from liveclip.copy import scan_risk
 from liveclip.core.ffmpeg import run_ffmpeg
 from liveclip.core.probe import ProbeError, probe
-from liveclip.match import LLMUsage, frame_no_to_sec
+from liveclip.match import LLMUsage
 
 __all__ = [
     "COVER_BLACKLIST_TERMS",
@@ -181,16 +181,52 @@ def resolve_cover_reference(
     if not sku or not sku.strip():
         return None
     base = gallery_dir if gallery_dir is not None else GALLERY_DIR
-    main = base / f"{sku.strip()}.jpg"
+    key = sku.strip()
+    main = _gallery_main_file(base, key)
 
     if color and color.strip():
-        variant = base / f"{sku.strip()}_{color.strip()}.jpg"
-        if variant.exists():
-            return variant
+        safe_key = key.replace("/", "_")
+        for variant_name in (f"{key}_{color.strip()}.jpg", f"{safe_key}_{color.strip()}.jpg"):
+            variant = base / variant_name
+            if variant.exists():
+                return variant
         # 变体图不存在 ⇒ 退回主图（不报错，主图仍可能是对的颜色）
-        return main if main.exists() else None
+        return main
 
-    return main if main.exists() else None
+    return main
+
+
+def _gallery_main_file(base: Path, sku: str) -> Path | None:
+    """款号 ⇒ 主图路径（**优先按款图库 ``index.json`` 的 sku→file 映射**）。
+
+    ⚠️ 不能直接拼 ``<sku>.jpg``：款号可能含 ``/``（如飞书同图多款
+    ``101-ZLC26506/ZLC26505``），索引里的文件名是清洗过的
+    ``101-ZLC26506_ZLC26505.jpg`` —— 直接拼会拼出不存在的嵌套路径
+    （2026-12-16 任务九D 实测：group28 封面因此被判「无商品图」跳过 ⇒
+    upload_prepare 缺封面停线）。
+    """
+    index = base / "index.json"
+    if index.exists():
+        try:
+            rows = json.loads(index.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            rows = []
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if str(row.get("sku", "")).strip() != sku:
+                    continue
+                fname = str(row.get("file", "") or "").strip()
+                if fname and (base / fname).exists():
+                    return base / fname
+                break
+    # 回退：约定文件名（含把 "/" 清成 "_" 的兼容尝试）
+    for fname in (f"{sku}.jpg", f"{sku.replace('/', '_')}.jpg"):
+        candidate = base / fname
+        if candidate.exists():
+            return candidate
+    return None
 
 
 def _basis_claims(basis: list[dict[str, Any]] | None) -> list[str]:
@@ -1375,18 +1411,16 @@ def pick_frame(
     video: Path,
     out_path: Path,
     *,
-    cover_frame: int | None = None,
     cover_sec: float | None = None,
-    frame_interval: float = 1.0,
 ) -> Path:
-    """按指定帧/秒抽一帧（**物理量兜底已退役**，ADR-040 决策 2）。
+    """按指定秒抽一帧（**物理量兜底已退役**，ADR-040 决策 2）。
 
-    **``cover_frame``（帧号，llm 档）与 ``cover_sec``（秒，manual 档）至少给一个**：
+    ⚠️ **cover_frame 已退役（任务九C）** —— 它曾是 match 在 trim15 前对**粗剪素材**
+    抽帧的帧号，换算成秒在**精剪成片**上不同轴 ⇒ 张冠李戴（RES-048 §8.8）。
+    任何路径都不得再把帧号换算成秒去 cover 抽帧。
 
-    - ``cover_frame`` 给出 ⇒ 帧号 → 秒的换算**由代码算**（F_n → 第 n-1 秒，
-      与抽帧间隔一致），**不由模型报秒**
-    - ``cover_sec`` 给出 ⇒ 直接按秒抽（manual 档人挑候选帧后由对话层 AI 反查的秒数）
-    - **两个都 None ⇒ ``raise CoverError``**（报错交人工，**不自动挑帧**）
+    - ``cover_sec`` 给出 ⇒ 直接按**成片**秒抽（manual 档人挑候选帧后反查的成片秒数）
+    - **``cover_sec`` 为 None ⇒ ``raise CoverError``**（报错交人工，**不自动挑帧**）
 
     ⚠️ **为什么退役物理量兜底**（v1 实锤）：「清晰度 + 稳定性」最高帧会挑到
     「空人台 + 花艺」帧（画面无衣服）⇒ 开拍据此虚构一件衣服。物理量分不清
@@ -1394,10 +1428,8 @@ def pick_frame(
 
     **不做人脸/手部检测**（无依赖、也不可靠）；「去掉人脸和手」交给提示词。
 
-    :param cover_frame: LLM 报的封面帧号（F_n，1 起）
-    :param cover_sec: 封面帧秒数（manual 档）
-    :param frame_interval: 抽帧间隔（秒）—— 帧号换算要用它，与 match 侧一致
-    :raises CoverError: 视频无法探测 / 两参皆空 / 帧秒越界 / 抽帧失败
+    :param cover_sec: 封面帧秒数（**成片时间轴**，manual 档）
+    :raises CoverError: 视频无法探测 / 未给秒数 / 帧秒越界 / 抽帧失败
     """
     try:
         info = probe(video)
@@ -1406,17 +1438,12 @@ def pick_frame(
     if info.duration_seconds <= 0:
         raise CoverError(f"视频时长非法：{video}")
 
-    sec: float | None = None
-    if cover_frame is not None:
-        sec = frame_no_to_sec(cover_frame, interval=frame_interval)
-    elif cover_sec is not None:
-        sec = float(cover_sec)
-
+    sec: float | None = float(cover_sec) if cover_sec is not None else None
     if sec is None:
         raise CoverError(
-            "cover_frame 与 cover_sec 都没给 —— **物理量兜底已退役**"
-            "（v1 实锤挑到空人台帧导致虚构衣服，ADR-040 决策 2）。"
-            "请给封面帧：llm 档给 cover_frame（帧号），manual 档给 cover_sec（秒）"
+            "cover_sec 没给 —— **物理量兜底已退役**（v1 实锤挑到空人台帧导致虚构衣服，"
+            "ADR-040 决策 2）；cover_frame 也已退役（任务九C，粗剪素材时间轴不用于成片抽帧）。"
+            "请给成片时间轴上的封面帧秒数（manual 档 cover_sec）"
         )
     if sec < 0 or sec >= info.duration_seconds:
         raise CoverError(

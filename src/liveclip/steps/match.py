@@ -489,8 +489,8 @@ def _to_manual_record(
         "reason": reason,
         "video_description": "",
         "selected_frames": [],
-        # ⚠️ manual 档 **cover_frame 恒为 None** —— 帧号是 llm 档的契约。
-        #    manual 档的封面帧是「人挑候选帧 → 秒数」⇒ 走 cover_sec。
+        # ⚠️ manual 档 **cover_frame 恒为 None**（该字段已退役，仅 llm 档留作记录）。
+        #    manual 档的封面帧 = 人在**成片**上挑定的秒数 ⇒ 走 cover_sec。
         "cover_frame": None,
         "cover_sec": cover_sec,
         "cover_desc": "",
@@ -819,8 +819,10 @@ def _to_record(group: dict[str, Any], result: Any, *, retried: bool = False) -> 
         "reason": result.reason,
         "video_description": result.video_description,
         "selected_frames": list(result.selected_frames),
+        # ⚠️ **cover_frame 退役（任务九C）**：仅记录模型报的帧号（粗剪素材时间轴），
+        # **不参与 cover 抽帧**；cover_sec 恒为 None（不再把粗剪帧号换算成秒）。
         "cover_frame": result.cover_frame,
-        "cover_sec": result.cover_sec,
+        "cover_sec": None,
         "cover_desc": result.cover_desc,
         "no_match": result.no_match,
         "retried": retried,

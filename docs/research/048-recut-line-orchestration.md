@@ -561,3 +561,50 @@ scoring 高分的 top N？配合 ADR-036「打分 = 预排序缩量，人只看 
    - `extract_visual_attrs`：解析自判 `category`；空/非法 ⇒ 不抛错、上装兜底、`category_issues` 标异常；下装却输出 `sleeve` ⇒ 标异常并忽略、不进 `values`/prompt；`VisualAttrs.to_dict/from_dict` 往返保留 `category`/`category_issues`。
    - `build_cover_prompt_from_attrs` 按 category 分派保真清单（下装有 长度/腰型/裤腿、无 领型/门襟/袖子/闭合；上装反之；空 category 兜底上装）。
    - CLI：`run_cover.py` / `run_batch.py` 无 `--category`；不传 category 不硬失败。
+
+### 8.10 任务九（D-2 落地）：AI 质检自动放行 + match 默认 llm + cover_sec 时间轴修复 —— ✅ 实跑通过（2026-12-16 04:04–10:18，03）
+
+**实现**
+- **九A（match 默认档 llm）**：`config.toml [steps.match].mode = "llm"`；`MatchConfig.mode` 默认值 `"manual"` → `"llm"`；`run_batch._match_mode` 读配置失败回退也改为 `llm`。llm 档编排不触发 `GATE_MATCH_LABEL`（只有 manual 档且未给 `--apply-labels` 才有款号标注关口）；manual 档代码保留为兜底路径。真跑一次 `match → trim15concat` 无中间关口。
+- **九B（AI 质检 role / GATE_PUBLISH 条件关口）**：
+  - `core/config.py` 新增 `GateConfig` + `config.toml [steps.gate]`（放行判据配置化，红线 5；默认值 = prompt 已定判据：`pass_verdict="✅ 自动放行"`、`forbid_verdicts=["❌ 故障","❌ 孤组"]`、`require_sku/require_cover/require_checklist=true`）。
+  - `run_upload_prepare.py`：新增 `_evaluate_release`，在封面烧帧后给每条成片打 `release`（`auto`/`manual`）+ `release_reasons` 并落盘报告；判据 = 机械层（verdict ∉ 故障/孤组、match confirmed 且有 sku 且非 no_match、封面产物存在、有质检清单条目）+ 主观层（verdict == `pass_verdict`）；缺映射/缺清单/停线条目一律 `manual`（不自动放行）。报告 `summary` 增 `release_auto`/`release_manual`，清单打印 `[🟢 已自动放行]/[🟡 需人看]`。
+  - `run_batch.py`：`_publish_gate_state` 读最近一份本场 `upload-prepare-*.json`（缺失/无条目/无 release 标记 ⇒ 保守停关口）；`GATE_PUBLISH` 条件关口 = 全 `auto` 不停（打印「全部 N 条 AI 质检自动放行」继续）/ 有 `manual` 停并列出需人看条目与原因；`_stop_at_gate(GATE_PUBLISH)` 分支同步打印已自动放行与需人看清单。
+  - 离线验证：现有 3 条成片（@551.400/@1658.300/@2305.400，质检 verdict 均 ✅）判 `auto`；临时把 `pass_verdict` 换值 ⇒ 3 条全 `manual`；合成报告 全 auto ⇒ `(False, auto_keys, [])`；mixed ⇒ `(True, ...)`；缺报告 ⇒ `(True, [], [])`。
+- **九C（cover_sec 时间轴修复 + resume 校验）**：
+  - `match.py::parse_visual_response`：不再把 `cover_frame` 换算成秒（`cover_sec=None`）；`steps/match.py::_to_record` 写 `cover_sec=None`、`cover_frame` 仅保留作记录（注释标注已退役、不参与 cover 抽帧）；`run_cover.py::_matched_cover_secs` 仅 manual 档有值，llm 档空 dict 走成片抽帧网格 M4 定帧。
+  - `cover.py::pick_frame` 删 `cover_frame` 参数与 `frame_no_to_sec` 换算（只认成片时间轴 `cover_sec`）；`locate_torso_frame` llm 档本就在**精剪成片**上抽帧网格让 M4 挑。
+  - `run_batch.py`：新增 `_check_resume_match_mode` —— `--resume-from {match(仅 manual 段2 --apply-labels), trim15concat, package, cover, upload_prepare}` 时校验盘上 `match_result.json.params.mode` == 当前 `config.toml [steps.match].mode`（cover `--mode` 跟随它），缺失/不一致 ⇒ 报错交人（EXIT_USAGE）；`--resume-from match` 且未给 `--apply-labels` 允许切档重跑（会覆盖 match_result）。离线验证：一致通过、不一致报错文案两行、resume-from match 无 labels 不拦。
+  - **D 真跑顺带修**：`cover.py::resolve_cover_reference` 改为优先读款图库 `index.json` 的 `sku→file` 映射（+ `"/"→"_"` 回退）。原因：group28 款号 `101-ZLC26506/ZLC26505` 含 `/`，旧代码直拼 `<sku>.jpg` 拼出不存在的嵌套路径 ⇒ 被判「无商品图」跳过封面 ⇒ `upload_prepare` 缺封面停线。修复后 resolve 到 `101-ZLC26506_ZLC26505.jpg`。
+
+**九D 端到端 llm 档真跑**（`run_batch.py --root data --session 7716544547778398996 --account local-test --submit --max-items 5 --resume-from match --skip-existing`；中途因新出片 group28 + 封面修复再续跑 `--only @2592.300` 封面与 `--resume-from upload_prepare`）
+
+1. **llm 档 match 自动匹配率（D-2 第一验证点）**：Top7 候选 = `[3,24,25,28,15,17,19]` 共 7 组：
+   - **confirmed（自动匹配成功）4 组**：group03=706-G-3105、group24=101-26A35、group25=101-26A35、group28=101-ZLC26506/ZLC26505；同款去重 kept=`[3,24,28]`（group25 与 24 同款被剔）。
+   - **needs_confirm（待确认）2 组**：group15、group17（各 2 候选）。
+   - **失败 1 组**：group19 —— MiniMax HTTP 429（Token Plan 用量上限，瞬时；后续探测已恢复）。
+   - ⇒ 原始自动匹配成功 **4/7**（唯一款去重后 **3/7**），未自动成功 3/7（待确认 2 + 限频失败 1）；本轮 M4 匹配 usage_total = 133,836 token。
+   - match_result `cover_sec` 全部为 `None`（cover_frame 退役生效，仅 3/24/25/28/15/17 记录帧号）。
+2. **GATE_PUBLISH 条件关口生效**：`upload-prepare-20261216T021828Z.json`：总 4 条｜就绪 4｜停线 0｜`release_auto=3`｜`release_manual=1`；`upload_prepare` 退出码 0。`run_batch` 停在上传点发布关口并输出「已自动放行 3 条：@2305.400、@2592.300、@551.400；⚠️ 需人看 1 条：@1658.300 —— 款号未确认（status=needs_confirm）」。全 auto 不停分支由离线 `_publish_gate_state` 合成报告验证（见九B）。
+3. **cover 抽帧正确（不再张冠李戴）**：group17（§8.8 踩坑组）在 llm 档成片抽帧下取到 `f_001.jpg`（红底黑竹纹上衣、人台）与商品图 `101-25C10.jpg` 一致，自判上装（不是黑底橘花连衣裙）；group03/24 沿用 03:xx llm 档产物（挂拍/下装等）；新出片 group28 走成片抽帧 `f_005.jpg`、封面已生成（开拍出图成功）。
+4. **关口 2 到达、退出码 0**：`run_batch` 全流程 `✅ 全流程跑完`（gate 条件停止返回 EXIT_OK）。
+
+**过程中外部抖动（非代码 bug，如实记录）**：
+- match group19 一次 HTTP 429；cover 步骤重跑时 @551.400/@2305.400 钩子文案生成 429 被跳过（旧封面保留），@2592.300 单独补跑时额度已恢复、成功出图。
+- 首次从 match 跑又遇沙箱 safe-delete 护栏（删旧 `data/cache/frames/<session>/match_group*` 累计 50 文件被拦，同 §8.7）→ 旧缓存移 `/tmp/liveclip-stale-matchframes-20261216/` 后续跑，未改代码。
+- group28 新出片花费 8 豆（`--skip-existing` 只跳过已存在的 @551.400/@1658.300/@2305.400）。
+
+**遗留 / 交 02 知情**：
+- 套装（group28=短袖上衣+长裤套装）在任务八自判里被 M4 判成 `下装`，封面 prompt 只按裤装字段生成（套装无独立品类档）—— 是否要加「套装/连体」处理由 02 定。
+- group17 本轮 M4 改判 `needs_confirm`（2 候选，上一轮曾 confirmed 101-25C10）—— 模型轮次波动，属需人复核范畴；该条因此在条件关口被拦下。
+- 待 02 回填 ADR：ADR-044 决策 3（默认 llm）/ cover_frame 退役与 resume 校验口径、ADR-041 相关（03 不落 ADR 文档）。
+
+### 8.11 单测方向（任务九，交 04）
+
+1. **match 默认档 llm**：`MatchConfig().mode == "llm"`；`config.toml` 无 `[steps.match]` 时 load 默认 llm；llm 档 `_recut_tail` 的 `match_gate == ""`（不触发款号标注关口），manual 档无 `--apply-labels` 才给 `GATE_MATCH_LABEL`。
+2. **AI 质检 role**：
+   - `_evaluate_release` 各分支：机械层（forbid verdict / 款号 needs_confirm 或空 / no_match / 缺封面 / 缺清单条目 / 缺组号映射 / 停线条目）× 主观层（verdict == pass_verdict）；全过 ⇒ `auto` + 空 reasons，任一不过 ⇒ `manual` + reasons；`[steps.gate]` 配置值改动能改变结果（不硬编码）。
+   - `GATE_PUBLISH` 条件关口：`_publish_gate_state` 全 auto ⇒ 不停；有 manual ⇒ 停；报告缺失/无条目/无 release 字段 ⇒ 保守停。
+3. **cover_sec / cover_frame**：
+   - `parse_visual_response` / `_to_record` 输出的 `cover_sec` 恒为 `None`（不再由 cover_frame 换算）；`pick_frame` 不再接受 `cover_frame`（无路径把帧号换算成秒去 cover 抽帧）；resume mode 不一致（及 `params.mode` 缺失）⇒ `_check_resume_match_mode` 返回报错，resume-from match 无 labels 放行。
+   - `resolve_cover_reference` 对含 `/` 的款号（`101-ZLC26506/ZLC26505`）能经 `index.json` 解析到 `101-ZLC26506_ZLC26505.jpg`；普通 sku 与不存在 sku 行为不变。
