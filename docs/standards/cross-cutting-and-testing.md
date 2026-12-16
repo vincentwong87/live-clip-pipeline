@@ -48,13 +48,14 @@
 |---|---|---|
 | `slow` | 需要真实媒体解码（`scan` / `cut` / `compose`）。合成素材由 conftest 用 lavfi 现场生成，**CI 也能跑** | ✅ 跑 |
 | `network` | 需要外部服务/网络/模型（飞书 API / LLM / 下载 / 本地 ASR 模型） | ❌ **CI 排除**，只在本地跑 |
+| `e2e` | 完整链路端到端（`run_batch` 真跑、子进程 + sitecustomize 打桩，慢；位于 `tests/e2e/`） | ✅ **单独 e2e job** 跑（timeout 30min，不带 coverage） |
 
 **规则**：
 
 1. **新增任何依赖网络/模型的测试必须标 `network`**，否则 CI 会去下载/调网，直接违背「CI 不下载任何东西」。
 2. marker 必须在 `pyproject.toml` 的 `[tool.pytest.ini_options].markers` 里**注册**——项目开了 `--strict-markers`，未注册的 marker 会直接报错。
-3. CI 的 pytest 命令固定带 `-m "not network"`。新增 marker 时，CI 命令与注册表要同步改。
-4. **不细分 unit / integration**：现有测试全是本地（无网络/外部服务），细分的区分度低、是过度设计。真正需要的是给「CI 排除」这一维度留一个分类。
+3. CI 分层跑：`test` job 带 `-m "not network and not e2e"`（单测层，带 coverage），`e2e` job 带 `-m e2e`。新增 marker 时，CI 命令与注册表要同步改。
+4. **按方案 B 分两层**（用户 2026-12-16 定）：unit 单测在 `tests/` 根，e2e 在 `tests/e2e/` 并标 `e2e` marker；e2e 不叠加 `slow`。`e2e` 已隐含「重/慢」语义，双 marker 冗余。
 
 ## 4. 合成失败不许 skip
 

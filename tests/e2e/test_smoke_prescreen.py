@@ -18,7 +18,7 @@
 （实测首次 9 秒生成、命中 2 秒复验）。**不入 git**（56MB × 2 个用例）。
 
 分辨率从 RES-011 的 720x1280 降到 180x320 —— 依据见
-``tests/prescreen_fixtures.py`` 顶部：低信息判据看逐帧 YAVG、运动量判据
+``tests/e2e/prescreen_fixtures.py`` 顶部：低信息判据看逐帧 YAVG、运动量判据
 内部缩到 96 宽做差分，**都与原始分辨率无关**（已实测 YAVG=19.3 < 30、
 运动量 min=2.27 > 2.0）。体积 2.7GB → 50MB，耗时 4分20秒 → 4.2 秒。
 """
@@ -31,10 +31,9 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from prescreen_fixtures import ensure_media
 
-pytestmark = pytest.mark.slow
+pytestmark = pytest.mark.e2e
 
 
 @pytest.fixture(scope="session")
@@ -136,7 +135,7 @@ def test_ps4_half_dead_segment_only_flagged(
     ⚠️ **只验到 prescreen.json 为止** —— chat_analysis 会因样片体积超上游
     1024MB 上限而失败，那是样片体积问题、不是流水线缺陷（RES-011 §3.2 明确）。
     """
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     root = tmp_path / "data"
 
     result = _run_prescreen_chain(repo_root, root, "ps4", ps4_sample)
@@ -165,7 +164,7 @@ def test_ps5_all_dead_segment_rejected(
     ps5_sample: Path,
 ) -> None:
     """ps5：全废段 ⇒ 硬淘汰（P1）+ 软删除到 ``clips/_rejected/``（RES-011 §二）。"""
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     root = tmp_path / "data"
 
     result = _run_prescreen_chain(repo_root, root, "ps5", ps5_sample)
@@ -203,7 +202,7 @@ def test_prescreen_is_zero_llm(
     判据：把 MiniMax 的 API key 环境变量清掉 + 代理指向不可达地址，
     链路仍应跑通 ⇒ 证明预筛没碰 LLM。
     """
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     root = tmp_path / "data"
 
     env = dict(**__import__("os").environ)

@@ -75,8 +75,8 @@ jobs:
         run: uv sync --locked --all-groups
 
       - name: 跑测试
-        # 排除 network 标记的用例：CI 不下载任何东西、不调外部服务（STD-002）
-        run: uv run pytest -m "not network" --cov=liveclip --cov-report=term-missing --cov-report=xml
+        # 排除 network（不下载/不调外部服务）+ e2e（完整链路，慢，由 e2e job 单独跑）（STD-002）
+        run: uv run pytest -m "not network and not e2e" --cov=liveclip --cov-report=term-missing --cov-report=xml
 
       - name: 上传覆盖率
         if: always()
@@ -85,6 +85,31 @@ jobs:
           name: coverage
           path: coverage.xml
           if-no-files-found: ignore
+
+  # ── 门禁 2b：端到端测试（慢，单独调度，与单测分离）────────────────────
+  e2e:
+    name: e2e (pytest -m e2e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: 安装 Python
+        run: uv python install ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖（locked）
+        run: uv sync --locked --all-groups
+
+      - name: 跑 e2e
+        # 当前 e2e 用例全部打桩零网络；e2e 走子进程，coverage 统计无意义，不带 --cov
+        run: uv run pytest -m e2e
 
   # ── 门禁 3：锁文件一致性 ──────────────────────────────────────────────
   # 防「有人在 CI 里悄悄 pip install 绕过 uv.lock」的回归

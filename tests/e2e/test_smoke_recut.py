@@ -16,7 +16,7 @@
 1. **``--resume-from match``** ⇒ subcopy / scoring / recut_candidates 不执行
    （它们会调 MiniMax）；
 2. **sitecustomize 打桩** ⇒ cover 的 M4 视觉 + 开拍出图全换成假实现
-   （``tests/smoke_support.py``）；
+   （``tests/e2e/smoke_support.py``）；
 3. **代理指向不可达地址** ⇒ 万一有漏网的 HTTP，也打不出去。
 
 ⚠️ **``sitecustomize`` 打桩清单比施工图多一项**：施工图只列了
@@ -32,11 +32,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-
 from smoke_fixtures import SmokeFixture, build_fixture
 from smoke_support import StubEnv, build_stub_env, run_batch_cli
 
-pytestmark = pytest.mark.slow
+pytestmark = pytest.mark.e2e
 
 #: StubEnv 缓存（key = stub 目录 ⇒ 同一用例复用，跨用例隔离）
 _ENV_CACHE: dict[str, StubEnv] = {}
@@ -59,7 +58,7 @@ def _kaipai_trap_guard() -> Iterator[None]:
 def fixture(tmp_path: Path, ffmpeg_path: str) -> SmokeFixture:
     """造一个完整的 smoke 场次（临时 data 根 + 真实 config.toml）。"""
     root = tmp_path / "data"
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     config = repo_root / "config.toml"
     return build_fixture(root, config, ffmpeg_path)
 
@@ -97,7 +96,7 @@ def _assert_no_kaipai(env: StubEnv, output: str) -> None:
 @pytest.fixture
 def repo_root() -> Path:
     """仓库根目录。"""
-    return Path(__file__).resolve().parents[1]
+    return Path(__file__).resolve().parents[2]
 
 
 def _assert_packaged(fixture: SmokeFixture, output: str) -> None:

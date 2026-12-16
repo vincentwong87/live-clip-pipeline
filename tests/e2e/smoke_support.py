@@ -55,7 +55,7 @@ __all__ = [
 _SITECUSTOMIZE_TEMPLATE = '''\
 """smoke 测试子进程打桩入口（自动生成，勿手改）。
 
-由 tests/smoke_support.write_sitecustomize 写出，经 PYTHONPATH 注入到
+由 tests/e2e/smoke_support.write_sitecustomize 写出，经 PYTHONPATH 注入到
 每个子进程。Python 启动时 site 模块会自动 import 本文件。
 """
 

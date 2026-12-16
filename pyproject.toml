@@ -123,4 +123,5 @@ addopts = "-q --strict-markers --basetemp=.pytest_tmp"
 markers = [
     "slow: 需要真实媒体解码的用例（本地跑，CI 用合成素材替代）",
     "network: 需要外部服务/网络/模型（feishu / LLM / 下载 / 本地 ASR 模型），CI 排除",
+    "e2e: 端到端/集成测试（跑完整 run_batch 链路或整段流水线，子进程 + sitecustomize 打桩，慢），CI 单独跑",
 ]
