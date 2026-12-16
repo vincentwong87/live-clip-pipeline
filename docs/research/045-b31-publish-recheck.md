@@ -1,6 +1,6 @@
 # RES-045 四经绞罗小衫（101-25B31）补固定 5 格文案 + publish recheck
 
-> 交办：`prompt-03-publish-b31.md`（施工图，不入库）
+> 交办：[prompt-03-publish-b31.md](../../prompt-03-publish-b31.md)
 > 目标：用「四经绞罗小衫」这个款走一遍完整发布（recheck，人点发布）+ 对账回填。
 > 状态：**步骤 1、2 完成**；步骤 3（人点发布）待用户；步骤 4（reconcile）等「发完了」再跑。
 
