@@ -53,6 +53,8 @@ match 的输入是 `scoring/quality_score.json`（组号口径 = `group_id`）�
 - `match.mode = manual`（生产日常档，零 LLM，款号人标注）——沿用「manual 默认」口径。
 - `match.mode = llm`（M4 视觉自动判定款号 + 出 video_description）——**本次验证重点测 llm 档**（要验 match 视觉识别 + ADR-043 画面描述全链路）。
 
+> ⚠️ **2026-12-16 supersede（部分）**：决策 3 的「默认 manual」被推翻 —— 用户定「2.0 就是引入 LLM 充分利用其能力」，D-2（人工关口 ≤2）靠 **llm 档 match 自动匹配款号**削「匹配失败补款号」关 ⇒ **match 生产默认档改为 llm**；manual 档降为「匹配失败/需人复核时的兜底」。决策 4 的「两档编排行为」仍有效（llm 一次跑完 / manual 段1+关口1+段2），只是默认档从 manual 换成 llm。⚠️ **待验证**：llm 档自动匹配率未实测，「能削掉补款关」目前是假设。
+
 ### 决策 4：关口设计（match 两档在编排层的不同行为）
 
 - **llm 档**：match 一次跑完（模型自动判定款号），无额外关口，紧跟 scoring 之后自动跑。
@@ -60,9 +62,14 @@ match 的输入是 `scoring/quality_score.json`（组号口径 = `group_id`）�
 
 具体编排（两段 + 中间关口 + `--resume-from`）由 03 按 run_batch 现有关口机制实现，**语义按本决策定死，实现点到为止**。
 
+> ⚠️ **2026-12-16 澄清（D-2 关口数核实，纠正「3 关口」误判）**：查证 recut 线 llm 档编排（`scoring → match → trim15 → package → cover → upload_prepare【GATE_PUBLISH】`，`run_batch.py` `_recut_tail`）后确认：**llm 档只有 `GATE_PUBLISH` 一个关口**（`GATE_MATCH_LABEL` 仅 manual 档触发、`GATE_PRESELECT` 是 preselect 线的关口）。`needs_confirm` 款号确认**已经落在 `GATE_PUBLISH` 这一个关口里**（与审排序/上传确认合并，不独立成关）。故 D-2 的介入点 = `GATE_PUBLISH`（审排序+款号确认+上传确认，1）+ 事后删（线外，1）= **2 个 ⇒ D-2「≤2」已达标，无需编排改造**。
+> ⚠️ **残留水分（诚实标注，不掩盖）**：llm 档 match 自动匹配率实测 **4/7（去重 3/7）**，「匹配失败补款号」介入点**未归零**——它只是从「人自己找款号」降级成「人从 M4 候选里点」，动作仍在 `GATE_PUBLISH` 发生。spec 285 行「匹配失败转人工兜底、属异常分支不计入常态关口」的假设被实测证伪（43% 待确认是常态，非异常）。这是「提高自动匹配率」的优化问题，**留 3.0，不阻塞 D-2 达标**。
+
 ### 决策 5：category 来源 = 人传（ADR-041 已定）
 
 `cover --category` 品类（上装/连体/下装）人传，**本轮不做** llm 档从 match/飞书反查（ADR-041 决策已写「品类来源另议，暂不接飞书」）。run_batch 补 `--category` 参数入口，默认值交人显式传。
+
+> ⚠️ **2026-12-15/16 supersede**：决策 5 的「category 人传」已被 ADR-041 决策 2 取代 —— 品类来源改为 LLM 视觉自判（任务八），`--category` 参数退役。本决策作废。
 
 ### 决策 6：preselect 线保留为 1.0 兜底，不删
 
