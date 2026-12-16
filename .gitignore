@@ -49,3 +49,6 @@ skills-lock.json
 
 # 取证素材截图（真人肖像/真实产品画面，不随仓库公开）
 docs/research/evidence/
+
+# 施工图 prompt（过程产物，不入库）
+prompts/
