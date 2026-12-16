@@ -419,6 +419,9 @@ def _record(
         else UploadStatus.PENDING,
         platform_video_id=result.platform_video_id,
         published_sha256=result.published_sha256,
+        # ⚠️ **定时发布要落账本**（ADR-042 决策 9）—— ``--at`` 定时时
+        # result.scheduled_at 有值，漏传会导致对账把「预约中」误标 succeeded。
+        scheduled_at=result.scheduled_at,
         # ⚠️ **title 是对账回填的匹配键**（ADR-042 决策 6）—— 作品列表里
         # 只有「标题+描述+hashtags」，**不含款号** ⇒ 账本不存 title
         # 就没法把作品列表的某条对回这条记录。
