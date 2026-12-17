@@ -20,6 +20,7 @@ from conftest import MakeVideo
 from liveclip.package import (
     KaipaiError,
     PackageError,
+    PackageResult,
     TitleOverlay,
     apply_title_overlay,
     build_title_overlay_args,
@@ -642,6 +643,7 @@ def test_package_clip_writes_meta_sidecar(
         ledger_key="20261207@0.000",
         title="标题",
         sku="101-25C23",
+        min_final_duration=0.0,
     )
 
     assert result.status == "packaged"
@@ -653,3 +655,180 @@ def test_package_clip_writes_meta_sidecar(
     payload = json.loads(result.meta_path.read_text(encoding="utf-8"))
     assert payload["style_code"] == "101-25C23"
     assert payload["replay_id"] == "20261207"
+
+
+# ── B-2 成片时长下限（min_final_duration，2.1）────────────────────────────
+
+
+def _patch_package_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """mock smartedit + task-progress（返回一个成片 url）。"""
+    _patch_cli(
+        monkeypatch,
+        {
+            "smartedit": _smartedit_ok(),
+            "task-progress": _FakeProc(
+                returncode=0, stdout=json.dumps({"url": "https://x/a.mp4"}) + "\n"
+            ),
+        },
+    )
+
+
+def test_package_clip_dropped_when_final_shorter_than_minimum(
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """成片 <15s → dropped：不记账、无成片、无 meta。"""
+    clip = make_video(duration=3.0, name="src_drop.mp4")
+    _patch_package_cli(monkeypatch)
+    source_bytes = clip.read_bytes()
+
+    def fake_download(url: str, out_dir: Path, **kw: Any) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        target.write_bytes(source_bytes)
+        return target
+
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    recorded: list[tuple[str, Any]] = []
+    out_dir = tmp_path / "pkg_drop"
+    result = package_clip(
+        clip,
+        out_dir,
+        ledger_key="kdrop",
+        title="标题",
+        ledger_writer=lambda key, rec: recorded.append((key, rec)),
+    )
+
+    assert result.status == "dropped"
+    assert result.recorded is False
+    assert recorded == []
+    assert result.output_path is None
+    assert result.meta_path is None
+    assert not (out_dir / "kdrop.mp4").exists()
+    assert not (out_dir / "kdrop.json").exists()
+
+
+def test_package_clip_dropped_does_not_overwrite_existing_output(
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """dropped 不覆盖旧成片 —— 旧文件内容保持不变。"""
+    clip = make_video(duration=3.0, name="src_drop_keep.mp4")
+    _patch_package_cli(monkeypatch)
+    source_bytes = clip.read_bytes()
+
+    def fake_download(url: str, out_dir: Path, **kw: Any) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        target.write_bytes(source_bytes)
+        return target
+
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    out_dir = tmp_path / "pkg_drop_keep"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing = out_dir / "kkeep.mp4"
+    existing.write_bytes(b"OLD-FINAL")
+
+    result = package_clip(clip, out_dir, ledger_key="kkeep", title="标题")
+
+    assert result.status == "dropped"
+    assert existing.read_bytes() == b"OLD-FINAL"
+
+
+def test_package_clip_min_final_duration_zero_keeps_short_clip(
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """min_final_duration=0.0 关闭校验：短片照常 packaged，ok 为 True。"""
+    clip = make_video(duration=3.0, name="src_zero.mp4")
+    _patch_package_cli(monkeypatch)
+    source_bytes = clip.read_bytes()
+
+    def fake_download(url: str, out_dir: Path, **kw: Any) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        target.write_bytes(source_bytes)
+        return target
+
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    out_dir = tmp_path / "pkg_zero"
+    result = package_clip(
+        clip,
+        out_dir,
+        ledger_key="kzero",
+        title="标题",
+        min_final_duration=0.0,
+    )
+
+    assert result.status == "packaged"
+    assert result.ok is True
+    assert result.output_path is not None
+    assert result.output_path.exists()
+
+
+def test_package_clip_probe_failure_skips_duration_check(
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """probe 失败（假字节）→ 跳过时长校验，不误判 dropped。"""
+    clip = make_video(duration=3.0, name="src_bad.mp4")
+    _patch_package_cli(monkeypatch)
+
+    def fake_download(url: str, out_dir: Path, **kw: Any) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        target.write_bytes(b"not-a-video")
+        return target
+
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    result = package_clip(
+        clip,
+        tmp_path / "pkg_bad",
+        ledger_key="kbad",
+        title="标题",
+    )
+
+    assert result.status == "packaged"
+
+
+def test_package_result_ok_only_for_packaged_and_dry_run() -> None:
+    """ok 只对 packaged / dry_run 为 True；dropped 等为 False。"""
+    clip = Path("x.mp4")
+    assert PackageResult(status="packaged", clip_path=clip).ok is True
+    assert PackageResult(status="dry_run", clip_path=clip).ok is True
+    assert PackageResult(status="dropped", clip_path=clip).ok is False
+    assert PackageResult(status="submitted", clip_path=clip).ok is False
+    assert PackageResult(status="failed", clip_path=clip).ok is False
+
+
+def test_package_many_records_only_packaged_when_some_dropped(
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """[dropped, packaged] → 2 条结果、不停批、台账只记 packaged 那条。"""
+    clip = make_video(duration=3.0, name="src_mix.mp4")
+    _patch_package_cli(monkeypatch)
+    source_bytes = clip.read_bytes()
+    calls = {"n": 0}
+
+    def fake_download(url: str, out_dir: Path, **kw: Any) -> Path:
+        calls["n"] += 1
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        # 第一条真实短字节 ⇒ probe 成功且 <15s ⇒ dropped；
+        # 第二条假字节 ⇒ probe 失败跳过校验 ⇒ packaged
+        target.write_bytes(source_bytes if calls["n"] == 1 else b"not-a-video")
+        return target
+
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    items = [
+        {"clip": str(clip), "ledger_key": "mix1", "title": "标题1"},
+        {"clip": str(clip), "ledger_key": "mix2", "title": "标题2"},
+    ]
+    ledger_path = tmp_path / "pkg_mix_ledger.json"
+    results = package_many(items, tmp_path / "pkg_mix", ledger_path=ledger_path)
+
+    assert len(results) == 2
+    assert [r.status for r in results] == ["dropped", "packaged"]
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert list(ledger.keys()) == ["mix2"]
