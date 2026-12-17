@@ -175,6 +175,7 @@ class PrescreenConfig:
     :param sample_fps: 信号采样帧率（运动量与低信息共用）
     :param static_threshold: 静止判定的运动量阈值（与 gap 的同值）
     :param static_min_run_seconds: 静止判定要求的**连续**时长
+    :param reject_low_resolution: 分辨率低于主流是否硬淘汰（P4；2.1 B-1）
     """
 
     enabled: bool = True
@@ -191,6 +192,7 @@ class PrescreenConfig:
     sample_fps: float = 1.0
     static_threshold: float = 2.0
     static_min_run_seconds: float = 5.0
+    reject_low_resolution: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,6 +571,10 @@ class PackageConfig:
     :param wait_timeout: 等成片的超时秒数。超时返回 ``submitted``，**不重发**
     :param dry_run: 默认 True —— 只预检，不提交不扣费
     :param overlay: 标题覆盖矩形（**必须可配置** —— 随机模板下位置不同）
+    :param min_final_duration_seconds: **成片时长下限（秒，2.1 B-2）** ——
+        smartedit 成片实测时长低于此值判异常 **直接丢弃**（``dropped``）：
+        不记账、不产出、不停批。⚠️ 与 prescreen P3（粗切段 15s）、
+        preselect R6（卖点密集区间 20s）是**不同阶段**的判据，各自独立。
     """
 
     enable_quick_cut: int = 1
@@ -577,6 +583,7 @@ class PackageConfig:
     wait_timeout: float = 600.0
     dry_run: bool = True
     overlay: TitleOverlay = field(default_factory=TitleOverlay)
+    min_final_duration_seconds: float = 15.0
 
 
 @dataclass(frozen=True, slots=True)

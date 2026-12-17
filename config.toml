@@ -76,6 +76,10 @@ reject_low_info_ratio = 0.90
 reject_static_ratio = 0.90
 # 段时长下界（秒）。低于此值 ⇒ 硬淘汰（**宁漏勿杀 —— 别设太狠**）
 reject_min_seconds = 15.0
+# 分辨率低于主流 ⇒ 硬淘汰 P4（2.1 B-1：HLS ABR 低分辨率片段进开拍会被拉变形；
+# 判据 = 段主导分辨率高度 < 全场主流高度，按关键帧跨度加权众数；采样失败/段内
+# 无关键帧/主流不可得一律跳过，宁漏勿杀）
+reject_low_resolution = true
 
 # ── 软标记（F*）阈值：只标注，不淘汰 ──────────────────────────────
 # 静止占比超此值 ⇒ 软标记「静止讲解嫌疑」。实测真实回放各段静止占比
@@ -742,6 +746,10 @@ template_material_id = ""
 wait_timeout = 600.0
 # 默认 dry-run = 只预检不扣费。改成 false 意味着默认就扣费 —— 建议保持 true
 dry_run = true
+# 成片时长下限（秒，2.1 B-2）。smartedit 成片实测时长 < 此值 ⇒ 判异常直接丢弃
+# （dropped：不记账、不产出、不停批）。⚠️ 与 prescreen P3（粗切段 15s）、
+# preselect R6（卖点密集区间 20s）是**不同阶段**的判据，各自独立、不要合并。
+min_final_duration_seconds = 15.0
 
 [steps.package.overlay]
 # 标题覆盖（STD-006 §2.1）。**必须可配置** —— 随机模板下标题区位置不同

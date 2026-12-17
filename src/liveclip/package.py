@@ -35,6 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -145,7 +146,9 @@ class PackageResult:
     """一次包装的结果。
 
     :param status: ``packaged`` = 成功并已记账 / ``submitted`` = 已提交但未拿到成片
-        （需要查会话，**不能重发**）/ ``dry_run`` = 只做了预检
+        （需要查会话，**不能重发**）/ ``dry_run`` = 只做了预检 /
+        ``dropped`` = 成片时长低于下限，**判异常直接丢弃**（2.1 B-2：不记账、
+        不产出、不停批）/ ``failed`` = 失败
     :param clip_path: 原切片
     :param output_path: 成片路径（``submitted`` 时为 None）
     :param meta_path: 同名元数据路径（``submitted`` / ``dry_run`` 时为 None）
@@ -610,6 +613,7 @@ def package_clip(
     wait_timeout: float = 600.0,
     raw_clip: Path | None = None,
     ledger_writer: Any = None,
+    min_final_duration: float = 15.0,
 ) -> PackageResult:
     """包装一条切片。
 
@@ -649,6 +653,10 @@ def package_clip(
         ``_packaged/_raw/``，再用这个参数把成片/meta/台账补齐。
     :param ledger_writer: 台账写入回调 ``(key, record) -> None``。
         **只在覆盖成功后调用** —— 失败不记账，允许重试
+    :param min_final_duration: **成片时长下限（秒，2.1 B-2）** —— 成片实测
+        时长低于此值判异常 **直接丢弃**（返回 ``status="dropped"``，不记账、
+        不产出、不停批）；``<= 0`` 关闭该校验。⚠️ 与 prescreen P3 / preselect R6
+        是不同阶段的判据，各自独立
     :raises PackageError: 任一步失败
     """
     if not clip.exists():
@@ -685,6 +693,7 @@ def package_clip(
             ledger_writer=ledger_writer,
             session_id=None,
             task_ids=(),
+            min_final_duration=min_final_duration,
         )
 
     # ── dry-run：只预检，不提交不扣费 ──────────────────────────────────
@@ -760,6 +769,7 @@ def package_clip(
         ledger_writer=ledger_writer,
         session_id=session_id,
         task_ids=task_ids,
+        min_final_duration=min_final_duration,
     )
 
 
@@ -784,12 +794,39 @@ def _finalize_package(
     ledger_writer: Any,
     session_id: str | None,
     task_ids: tuple[str, ...],
+    min_final_duration: float = 15.0,
 ) -> PackageResult:
-    """**成片落地那一步**：拷贝 → 可选标题覆盖 → 写 meta → 记账。
+    """**成片落地那一步**：时长下限校验 → 拷贝 → 可选标题覆盖 → 写 meta → 记账。
 
     ⚠️ **记账时机 = 覆盖成功之后**（ADR-013 决策 6 Step 6）：失败不记账，
     允许重试（否则失败会留下假记录，导致后续误判为「已剪过」而漏剪）。
     """
+    # ── ②.5 成片时长下限（2.1 B-2）──────────────────────────────────────
+    # ⚠️ 直接调 ``probe``（**不走 ``_probe_duration``** —— 后者把「探测失败」
+    # 与「时长 0」都归成 0.0，无法区分）：
+    # - probe 抛 ProbeError ⇒ 记 warning，**跳过校验**（宁漏勿杀，不误判）；
+    # - probe 成功且 < 下限 ⇒ 返回 ``dropped``：不写台账、不产出成片、不覆盖
+    #   （跳过这一条继续下一条，不是失败）。
+    if min_final_duration > 0:
+        try:
+            from liveclip.core.probe import ProbeError, probe
+        except ImportError as exc:  # pragma: no cover - 依赖缺失属于环境错误
+            print(f"⚠️ 成片时长校验跳过（探测依赖不可用）：{exc}", file=sys.stderr)
+        else:
+            try:
+                info = probe(raw)
+            except ProbeError as exc:
+                print(f"⚠️ 成片时长校验跳过（探测失败，不误判）：{exc}", file=sys.stderr)
+            else:
+                duration = info.duration_seconds
+                if duration < min_final_duration:
+                    return PackageResult(
+                        status="dropped",
+                        clip_path=clip,
+                        ledger_key=ledger_key,
+                        message=f"成片时长 {duration:.1f}s < {min_final_duration}s，丢弃",
+                    )
+
     # ── ③ 标题覆盖 ──────────────────────────────────────────────────────
     final = out_dir / f"{ledger_key}.mp4"
     if apply_overlay:
@@ -1066,6 +1103,7 @@ def package_many(
     template_material_id: str | None = None,
     wait_timeout: float = 600.0,
     ledger_path: Path | None = None,
+    min_final_duration: float = 15.0,
 ) -> list[PackageResult]:
     """**顺序**包装多条（ADR-013 决策 6 Step 6：不并发）。
 
@@ -1073,6 +1111,8 @@ def package_many(
     :param stop_on_failure: True 时单条失败立即停（默认）；
         False 时继续下一条
     :param ledger_path: 台账文件路径。给了就在成功后写进去
+    :param min_final_duration: 成片时长下限（秒，2.1 B-2）—— 透传 ``package_clip``；
+        低于下限的成片返回 ``dropped``（照常 append 进结果、**不停批**）
     """
     writer = _make_ledger_writer(ledger_path) if ledger_path else None
 
@@ -1120,6 +1160,7 @@ def package_many(
                 wait_timeout=wait_timeout,
                 raw_clip=(Path(str(item["raw_clip"])) if item.get("raw_clip") else None),
                 ledger_writer=writer,
+                min_final_duration=min_final_duration,
             )
         except PackageError as exc:
             results.append(
@@ -1135,7 +1176,8 @@ def package_many(
             continue
         results.append(result)
 
-        # 单条失败（非 submitted）立即停 —— 别让后面几条继续扣费
+        # 单条失败（非 submitted）立即停 —— 别让后面几条继续扣费。
+        # ⚠️ ``dropped``（成片时长低于下限）**不算失败** —— 不停批，继续下一条。
         if result.status == "failed" and stop_on_failure:
             break
     return results

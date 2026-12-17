@@ -319,16 +319,24 @@ def main(argv: list[str] | None = None) -> int:
         template_material_id=template_id,
         wait_timeout=wait_timeout,
         ledger_path=ws.ledger / "edited.json",
+        min_final_duration=cfg.min_final_duration_seconds,
     )
 
     failed = 0
+    dropped = 0
     for result in results:
-        mark = {"packaged": "✅", "dry_run": "🔍", "submitted": "⏳", "failed": "❌"}.get(
-            result.status, "?"
-        )
+        mark = {
+            "packaged": "✅",
+            "dry_run": "🔍",
+            "submitted": "⏳",
+            "failed": "❌",
+            "dropped": "🗑",
+        }.get(result.status, "?")
         print(f"  {mark} {result.ledger_key}：{result.message}")
         if result.status == "failed":
             failed += 1
+        if result.status == "dropped":
+            dropped += 1
         # 抽帧 —— **只用于核对覆盖矩形**，不用于替用户做内容判断
         if args.frames and result.output_path:
             times = [float(x) for x in args.frames.split(",") if x.strip()]
@@ -345,6 +353,8 @@ def main(argv: list[str] | None = None) -> int:
     if failed:
         print(f"\n❌ {failed} 条失败（已成功的条目照常记账）")
         return EXIT_FAILED
+    if dropped:
+        print(f"⚠️ {dropped} 条成片时长低于下限被丢弃（dropped：未记账、未产出）")
 
     print(f"\n✅ 完成 {len(results)} 条" + ("（dry-run，未扣费）" if dry_run else ""))
     return EXIT_OK
