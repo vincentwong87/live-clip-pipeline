@@ -46,8 +46,8 @@ def run(ws: Workspace, cfg: LedgerConfig, report: ReportWriter) -> StepOutcome:
         upload_records,
     )
 
-    replay_id = _replay_id(ws)
-    plan_path = ws.segments / replay_id / "plan.json"
+    replay_id = ws.session_id
+    plan_path = ws.segments / "plan.json"
     if not plan_path.exists():
         raise HardFailure(f"缺少切分计划 {plan_path}，请先跑 segment 步骤")
 
@@ -141,10 +141,10 @@ def _clip_hash(ws: Workspace, replay_id: str, segment: object) -> str:
     sku = getattr(segment, "style_code", "")
     label = f"{start:.3f}-{end:.3f}"
     sku_dir = sku.replace("/", "_").replace("\\", "_")
-    path = ws.clips / replay_id / sku_dir / f"clip_{label}.mp4"
+    path = ws.clips / sku_dir / f"clip_{label}.mp4"
     if not path.exists():
         # 目录名用的是 <起>-<止>，文件名用的是 clip_NN —— 兜底按目录找
-        candidate_dir = ws.clips / replay_id / sku_dir
+        candidate_dir = ws.clips / sku_dir
         if candidate_dir.is_dir():
             files = sorted(candidate_dir.glob("*.mp4"))
             if files:
@@ -153,14 +153,3 @@ def _clip_hash(ws: Workspace, replay_id: str, segment: object) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     # 切片还没产出时退化为位置标识 —— 幂等性弱一些，但不会写重复条目
     return hashlib.sha256(f"{replay_id}:{sku}:{label}".encode()).hexdigest()
-
-
-def _replay_id(ws: Workspace) -> str:
-    candidates = sorted(ws.segments.glob("*/plan.json")) if ws.segments.exists() else []
-    if not candidates:
-        raise HardFailure(f"{ws.segments} 下没有切分计划，请先跑 segment 步骤")
-    if len(candidates) > 1:
-        raise HardFailure(
-            f"{ws.segments} 下有多个切分计划（{', '.join(p.parent.name for p in candidates)}）"
-        )
-    return candidates[0].parent.name

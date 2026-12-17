@@ -248,7 +248,7 @@ chat 的款边界**没有任何人工核对过**。若它把同一款的两段�
     "edited_count": 2,
     "last_edited_at": "2026-12-08",
     "source_session": "20261207",
-    "clip_paths": ["data/clips/20261207/..."],
+    "clip_paths": ["data/sessions/20261207/clips/..."],
     "sku": "769-25069"
   }
 }

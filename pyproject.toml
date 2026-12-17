@@ -29,6 +29,21 @@ dependencies = [
     #   去掉 → 无法连 localhost:9222 做 Runtime.evaluate / Network 抓包，
     #   回放 m3u8 URL 只能人工从浏览器复制（RES-007 §3 判定右键被拦截，扩展模式无抓包能力）。
     "websocket-client>=1.8.0",
+    # funasr：A-2a 本地 ASR 转写步（run_step.py asr）用的推理框架，
+    #   负责加载 SenseVoice-Small 并跑前向，产出带时间戳的转写文本。
+    #   去掉 → 无法本地转写。回退云端 ASR（DashScope key 缺失、未验证，测量 §3）
+    #   或回退开拍 chat（ADR-019 已否决其作主通道：不透明、专名错词同样存在）。
+    "funasr>=1.4.0",
+    # torch：A-2a ASR 推理步（run_step.py asr）用的深度学习运行时，
+    #   负责 SenseVoice 模型的前向计算（funasr 依赖它，缺了 funasr 也跑不起来）。
+    #   去掉 → ASR 推理无法执行，本地转写整条链断掉（同上只能回退云端/开拍）。
+    #   代价 → venv 增约 1.3GB（本地一次性安装，ADR-033 代价表已认）。
+    "torch>=2.5.0",
+    # torchaudio：A-2a ASR 推理步（run_step.py asr）用的音频 I/O 绑定，
+    #   负责把 16k 单声道 wav 解码成模型输入张量。
+    #   去掉 → FunASR 报 ImportError: torchaudio is not installed，ASR 无法执行。
+    #   注：版本须与 torch 对齐（实测 torch 2.15.0 ↔ torchaudio 2.11.1 可用）。
+    "torchaudio>=2.5.0",
 ]
 
 [dependency-groups]
@@ -46,8 +61,17 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/liveclip"]
 
+# ── 包索引 ──────────────────────────────────────────────────────────────────
+# 用**官方 PyPI**，不用国内镜像（2026-12-17 用户拍板方案 A）。
+#
+# 为什么不用清华镜像：GitHub Actions 的 runner 在境外，访问清华镜像会超时
+# ⇒ 2026-12-17 三次 CI run 里 5 个 job 全部卡死在 `uv sync --locked`
+# （`同步依赖` cancelled / failure，`跑测试` 根本没执行，run 显示
+# cancelled 而非 failure ⇒ 极易被误读成「代码有问题」）。
+# 本地侧代价可控：venv 复用后 `uv sync` 是**秒级**（只校验不重装），
+# 真实冷装（删 venv + 清缓存）约 2.5 分钟，且不常发生。
 [[tool.uv.index]]
-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+url = "https://pypi.org/simple"
 default = true
 
 # ── ruff ────────────────────────────────────────────────────────────────────
@@ -87,6 +111,17 @@ disallow_any_generics = true
 module = ["imageio_ffmpeg.*", "av.*"]
 ignore_missing_imports = true
 
+# A-2a 的 ASR 依赖（ADR-033）：funasr 及其传递依赖无 py.typed。
+# ⚠️ 只放宽导入 —— 本项目自身代码仍走 strict。
+[[tool.mypy.overrides]]
+module = [
+    "funasr.*",
+    "torchaudio.*",
+    "modelscope.*",
+    "kaldiio.*",
+]
+ignore_missing_imports = true
+
 # ── pytest ─────────────────────────────────────────────────────────────────
 [tool.pytest.ini_options]
 minversion = "8.0"
@@ -97,4 +132,5 @@ addopts = "-q --strict-markers --basetemp=.pytest_tmp"
 markers = [
     "slow: 需要真实媒体解码的用例（本地跑，CI 用合成素材替代）",
     "network: 需要外部服务/网络/模型（feishu / LLM / 下载 / 本地 ASR 模型），CI 排除",
+    "e2e: 端到端/集成测试（跑完整 run_batch 链路或整段流水线，子进程 + sitecustomize 打桩，慢），CI 单独跑",
 ]

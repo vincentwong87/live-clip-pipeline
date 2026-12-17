@@ -85,7 +85,7 @@ TikTok Seller Center
 | ① 下载 | 平台回放 ID | `raw/<id>.mp4` | ADR-004 |
 | ② 抽帧切分 | `raw/<id>.mp4` | `frames/` + `segments/<id>/*.json`（无 sku） | §6.2 |
 | ③ 切片 | `segments/*.json` | `clips/<id>/<sku>/` 或 `_pending/` | §6.3 |
-| ③.5 预选择 | 切片 + chat 分析（1.0 开拍 `kaipai chat` 0 豆；2.0 本地 ASR + 本地 LLM，[ADR-019](../../docs/adr/019-chat-analysis-channel-and-failure-semantics.md)）+ 台账 | `segments/<id>/preselect.json`（待审清单） | §6.3.5、ADR-013、ADR-019 |
+| ③.5 预选择 | 切片 + chat 分析（1.0 开拍 `kaipai chat` 0 豆；2.0 本地 ASR + 云端 LLM（MiniMax），[ADR-019](../../docs/adr/019-chat-analysis-channel-and-failure-semantics.md)）+ 台账 | `segments/<id>/preselect.json`（待审清单） | §6.3.5、ADR-013、ADR-019 |
 | ③.6 文案生成 | 入选款 + `analysis_seg*.json` | `segments/<id>/copy.json`（title/description/hashtags + basis） | §6.3.7、ADR-016 |
 | ④.5 包装 | 切片 + 标题 | `clips/<id>/_packaged/` | §6.3.6、ADR-012 |
 | ④ 图库同步 | 飞书 bitable | `cache/feishu_img/<sku>.jpg` + 索引 | ADR-007 决策 4 |

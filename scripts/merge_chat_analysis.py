@@ -29,8 +29,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session", required=True)
     args = parser.parse_args(argv)
 
-    ws = Workspace(root=args.root)
-    seg_dir = ws.segments / args.session
+    ws = Workspace(root=args.root, session_id=args.session)
+    seg_dir = ws.segments
     plan_path = seg_dir / "plan.json"
     if not plan_path.exists():
         print(f"硬失败：缺少 {plan_path}", file=sys.stderr)

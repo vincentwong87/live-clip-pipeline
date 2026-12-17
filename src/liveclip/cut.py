@@ -113,7 +113,16 @@ def cut_range(
         str(source),
     ]
     if reencode:
+        # ⚠️ **统一 CFR 30fps + 归一化像素宽高比**（2026-12-17 真跑实锤）——
+        # 源直播流是 VFR（实测单段切出来 15.14 / 21.69 / 23.69 fps，tbn 76899375），
+        # 不同片段 fps/timebase 不一致时，``concat.py`` 的 concat demuxer 会按
+        # 首段时间基错算后续片段偏移 ⇒ 出现巨量时间戳空洞，``fps=30`` 滤镜
+        # 只能不停补重复帧：实测 17.8s+23.4s 两段被编码成 15 分钟 / 700MB+（未收敛）。
+        # 在**切出来的第一现场**就统一成标准 30fps CFR（与 concat.py 的 fps=30 同款
+        # 滤镜链），后续任何拼接都不会再遇到混合帧率/时基。
         args += [
+            "-vf",
+            "fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1",
             "-c:v",
             "libx264",
             "-preset",

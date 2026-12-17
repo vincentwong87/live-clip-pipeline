@@ -40,6 +40,7 @@ __all__ = [
     "download_image",
     "fetch_products",
     "gallery_index_path",
+    "load_gallery_files",
     "load_gallery_index",
     "save_gallery_index",
 ]
@@ -323,21 +324,47 @@ def save_gallery_index(products: Sequence[Product], root: Path) -> Path:
 
     索引记 ``款号 → {图片文件名, sha256, 来源}``（ADR-007 决策 4：
     「按款建索引，带 sha256 与来源字段」）。
+
+    **一款多图（多色）**（ADR-038 决策 4）：款图库一款可存多张图 ——
+    同一款的不同颜色是**变体不是款差异**。索引结构因此分两种：
+
+    - **单图款照旧** → ``{"sku", "file", "sha256", "source"}``
+    - **多图款** → ``{"sku", "files": [...], "sha256": {文件名: 摘要}, "source"}``
+
+    读端（:func:`load_gallery_index`）**两种都认** ⇒ 旧索引不必重刷。
     """
     import hashlib
     import json
 
     entries: list[dict[str, Any]] = []
     for product in products:
+        digests: dict[str, str] = {}
+        names: list[str] = []
         for path in product.image_paths:
             digest = ""
             if path.exists():
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            names.append(path.name)
+            digests[path.name] = digest
+
+        if not names:
+            continue
+        if len(names) == 1:
+            # 单图款照旧 —— 结构与旧索引完全一致
             entries.append(
                 {
                     "sku": product.sku,
-                    "file": path.name,
-                    "sha256": digest,
+                    "file": names[0],
+                    "sha256": digests[names[0]],
+                    "source": "feishu",
+                }
+            )
+        else:
+            entries.append(
+                {
+                    "sku": product.sku,
+                    "files": names,
+                    "sha256": digests,
                     "source": "feishu",
                 }
             )
@@ -359,3 +386,60 @@ def load_gallery_index(root: Path) -> list[dict[str, Any]]:
     except (OSError, json.JSONDecodeError):
         return []
     return [r for r in payload if isinstance(r, dict)] if isinstance(payload, list) else []
+
+
+def load_gallery_files(root: Path) -> list[tuple[str, tuple[Path, ...]]]:
+    """读款图索引 → ``[(款号, 该款的图片路径列表)]``，**一款多图合并**。
+
+    **兼容三种索引形态**（ADR-038 决策 4 的「index 结构兼容」要求）：
+
+    1. **旧扁平格式**：同一款多条 entry，每条一个 ``file``
+       （旧 ``save_gallery_index`` 就是每张图写一条）⇒ 按款号归并
+    2. **单图新格式**：一条 entry，一个 ``file``
+    3. **多图新格式**：一条 entry，``files`` 列表
+
+    ⇒ 三种读出来都一样：**一个款号 → 一张或多张图**。
+
+    :param root: 缓存根目录（通常是 ``Workspace.cache``）
+    :return: 款号顺序 = 索引里首次出现的顺序
+    """
+    entries = load_gallery_index(root)
+    img_dir = root / "feishu_img"
+
+    order: list[str] = []
+    grouped: dict[str, list[Path]] = {}
+    for entry in entries:
+        sku = str(entry.get("sku", "")).strip()
+        if not sku:
+            continue
+        names: list[str] = []
+        files = entry.get("files")
+        if isinstance(files, list):
+            names = [str(f) for f in files if str(f).strip()]
+        single = entry.get("file")
+        if isinstance(single, str) and single.strip():
+            names.append(single)
+        if not names:
+            continue
+        if sku not in grouped:
+            grouped[sku] = []
+            order.append(sku)
+        bucket = grouped[sku]
+        for name in names:
+            path = img_dir / name
+            if path.exists() and path not in bucket:
+                bucket.append(path)
+
+    # ── 变体图收编（多色款）──────────────────────────────────────────
+    # 同一款的不同颜色是**变体不是款差异**（ADR-038 决策 4）——
+    # 磁盘上的 ``<sku>_<后缀>.jpg`` 是该款的另一张图。
+    #
+    # ⚠️ 分隔符用 ``_``（不是空）—— 否则 ``101-25B3`` 会把
+    # ``101-25B31.jpg`` 误吞成自己的变体。
+    for sku in list(order):
+        bucket = grouped[sku]
+        for path in sorted(img_dir.glob(f"{sku}_*.jpg")):
+            if path not in bucket:
+                bucket.append(path)
+
+    return [(sku, tuple(grouped[sku])) for sku in order if grouped[sku]]

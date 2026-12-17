@@ -33,6 +33,14 @@ from typing import Any
 
 from liveclip.core.config import ConfigError, PackageConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.match_result import dedup_dropped_group_ids
+from liveclip.core.visual_description import (
+    MATCH_RESULT_REL,
+    load_group_ranges,
+    load_visual_descriptions,
+    resolve_by_index,
+    resolve_by_time,
+)
 from liveclip.core.workspace import Workspace
 from liveclip.package import TitleOverlay, extract_frames, package_many
 
@@ -46,13 +54,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--preselect",
         default=None,
         type=Path,
-        help="预选择清单（默认 data/segments/<session>/preselect.json）",
+        help="预选择清单（默认 data/sessions/<session>/segments/preselect.json）",
     )
     parser.add_argument(
         "--items",
         default=None,
         type=Path,
-        help="款级清单（默认 data/segments/<session>/dense.json）—— 逐条试跑时用",
+        help="款级清单（默认 data/sessions/<session>/segments/dense.json）—— 逐条试跑时用",
+    )
+    parser.add_argument(
+        "--recut-session",
+        default=None,
+        help=(
+            "**2.0 组级出片**（选片目录名，如 ``s25``）—— 条目来源改成"
+            "``<root>/recut/<recut-session>/group<NN>_素材.mp4`` + "
+            "``segments/copy.json`` 的文案 + ``match/match_result.json`` 的款号。"
+            "**给了这个开关，2.0 的组级链路才跑得通**（1.0 的 preselect/dense "
+            "在 2.0 场次里根本不存在）"
+        ),
     )
     parser.add_argument(
         "--submit",
@@ -61,6 +80,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--only", default=None, help="只处理某一条（台账 key，如 20261207@1153.000）"
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help=(
+            "**幂等跳过**：已出片的条目（_packaged/<ledger_key>.mp4 已存在）不再重复提交。"
+            "⚠️ 默认 False —— 真提交 8 豆/条，重跑不跳过会重复烧豆"
+        ),
+    )
+    parser.add_argument(
+        "--max-items",
+        default=5,
+        type=int,
+        help=(
+            "**最多出几条最终剪辑**（成本闸门，默认 5 —— prompt-03-v2-wrapup 任务三）。"
+            "真提交 8 豆/条；只截最终出片，不作用过程步骤。0 = 不限"
+        ),
     )
     parser.add_argument(
         "--style-index",
@@ -101,6 +137,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="标题覆盖配置 JSON（覆盖 config.toml）",
     )
     parser.add_argument(
+        "--reuse-raw",
+        default=None,
+        type=Path,
+        help=(
+            "**复用已有的开拍原片**（本地 mp4）—— **不提交 smartedit、不扣豆**，"
+            "直接拿它当成片源补齐成片/meta/台账。"
+            "用途：提交已扣豆但没拿到成片时的**补救路径**（重发会重复扣费）"
+        ),
+    )
+    parser.add_argument(
         "--set-sku",
         default=None,
         metavar="KEY=SKU",
@@ -110,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--copy",
         default=None,
         type=Path,
-        help="文案索引 JSON（默认 data/segments/<session>/copy.json）—— "
+        help="文案索引 JSON（默认 data/sessions/<session>/segments/copy.json）—— "
         "接进成片元数据（ADR-016 决策 2）",
     )
     parser.add_argument(
@@ -123,7 +169,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root)
+    ws = Workspace(root=args.root, session_id=args.session)
 
     # ── 人工补 sku（ADR-013 V1 退化方案的落点）────────────────────────
     if args.set_sku:
@@ -151,11 +197,14 @@ def main(argv: list[str] | None = None) -> int:
     wait_timeout = args.wait_timeout if args.wait_timeout is not None else cfg.wait_timeout
     dry_run = not args.submit
 
-    if args.items:
+    if args.recut_session:
+        items_path = args.root / "recut" / args.recut_session
+        items = _load_items_from_recut(items_path, args.session, ws.segments / "copy.json")
+    elif args.items:
         items_path = args.items
         items = _load_items_from_dense(items_path)
     else:
-        items_path = args.preselect or (ws.segments / args.session / "preselect.json")
+        items_path = args.preselect or (ws.segments / "preselect.json")
         items = _load_items(items_path)
     if not items_path.exists():
         print(
@@ -181,6 +230,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"参数错误：清单里没有第 {args.style_index} 款", file=sys.stderr)
             return EXIT_USAGE
 
+    # ── 画面描述 = match 的 video_description（ADR-043 决策 1）──────────
+    # ⚠️ **候选目录**：选片目录名（--recut-session）+ 场次 ID（match 落盘处）
+    # —— 谁有 match 结果用谁。
+    recut_dirs = [args.root / "recut" / args.session]
+    if args.recut_session:
+        recut_dirs.insert(0, args.root / "recut" / args.recut_session)
+    items = _attach_visual_descriptions(items, recut_dirs)
+    _apply_visual_description_as_subtitle(items)
+    _print_visual_description_preview(items)
+
     if args.sku:
         for item in items:
             item["style_code"] = args.sku
@@ -192,21 +251,56 @@ def main(argv: list[str] | None = None) -> int:
         for item in items:
             item["style_code"] = args.sku
 
-    out_dir = ws.clips / args.session / "_packaged"
+    if args.reuse_raw:
+        if not args.reuse_raw.exists():
+            print(
+                f"参数错误：--reuse-raw 指向的文件不存在 {args.reuse_raw}",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        for item in items:
+            item["raw_clip"] = str(args.reuse_raw)
+
+    out_dir = ws.clips / "_packaged"
 
     # ── 环节 2.6 文案接线（ADR-016 决策 2）──────────────────────────
     # ⚠️ **文案必须在这里接进 package_many** —— 否则成片 meta 的
     # ``title`` 为空 ⇒ 环节 5 的 ``title 为空即停线`` 判据必然触发。
     # 取不到就留空（**不编造**）—— 由环节 4 记警告。
     copy_index: dict[str, Any] = {}
-    copy_path = args.copy or (ws.segments / args.session / "copy.json")
+    copy_path = args.copy or (ws.segments / "copy.json")
     if copy_path.exists():
         from liveclip.copy import load_copy_index
 
         copy_index = load_copy_index(copy_path)
         print(f"文案来源 {copy_path}（{len(copy_index)} 条索引）")
 
+    # ⚠️ **幂等跳过**（--skip-existing）：已出片的条目不再重复提交（8 豆/条）
+    if args.skip_existing and out_dir.exists():
+        kept_items = []
+        skipped_n = 0
+        for item in items:
+            lk = str(item.get("ledger_key", "") or "")
+            if lk and (out_dir / f"{lk}.mp4").exists():
+                skipped_n += 1
+                continue
+            kept_items.append(item)
+        if skipped_n:
+            print(f"⏭  跳过 {skipped_n} 条已出片（--skip-existing）")
+        items = kept_items
+        if not items:
+            print("全部条目已出片 —— 无需提交")
+            return EXIT_OK
+
     print(f"模式：{'DRY-RUN（不提交、不扣费）' if dry_run else '⚠️ 真提交（8 豆/条，不可退）'}")
+    # ⚠️ **条数上限（成本闸门）** —— 真提交是 8 豆/条，几十组一次全提交
+    # 就是几百豆。默认 0 = 不限（生产默认），编排层/验证跑用小值控成本。
+    if args.max_items and args.max_items > 0 and len(items) > args.max_items:
+        print(
+            f"⚠️ 条数上限：只处理前 {args.max_items} 条（共 {len(items)} 条，"
+            f"真提交每条 8 豆 ⇒ 约 {args.max_items * 8} 豆）"
+        )
+        items = items[: args.max_items]
     print(f"待处理 {len(items)} 条 ｜ 输出目录 {out_dir}")
     if dry_run:
         print("（加 --submit 才会真提交）")
@@ -352,6 +446,256 @@ def _set_sku(ledger_path: Path, assignment: str) -> int:
     return EXIT_OK
 
 
+def _load_items_from_recut(
+    recut_dir: Path,
+    session: str,
+    copy_path: Path,
+) -> list[dict[str, object]] | None:
+    """**2.0 组级条目**（``--recut-session`` 模式）。
+
+    **条目 = ``copy.json`` 里的每条文案** —— 有文案才有平台标题，
+    没有文案的组打出来的成片在环节 5 必然停线（``title 为空``），
+    所以「要出的片」以文案清单为准。
+
+    每条目的来源：
+
+    | 字段 | 来源 |
+    |---|---|
+    | ``clip`` | ``<recut>/trimmed/group<NN>_精剪.mp4``（精剪成片，ADR-044 步骤序）→ 缺失时回落 ``<recut>/group<NN>_素材.mp4``（粗剪素材） |
+    | ``ledger_key`` | ``<session>@<start:.3f>`` —— **与 ``run_cover.py`` 同口径** |
+    | ``style_index`` | 组号（= ``quality_score.json`` 的 ``group_id``） |
+    | ``style_code`` | ``match/match_result.json`` 里 ``confirmed`` 的款号 —— **回绑** |
+    | ``title`` / ``subtitle`` | 空 —— **不动画面**（用户 2026-12-08 定） |
+
+    ⚠️ **款号回绑**（ADR-038 的 ``manual``/``llm`` 两档产出落在这里）：
+    ``copy.json`` 的 ``style_code`` 本来就是空的（款号是**禁传字段**，
+    模型不接触），款号必须由 match 环节落盘后**在打包环节回绑** ——
+    没有匹配结果就留空（**不编造**）。
+    """
+    if not copy_path.exists():
+        print(f"硬失败：缺少文案清单 {copy_path}", file=sys.stderr)
+        return None
+    try:
+        payload = json.loads(copy_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"硬失败：文案清单读取失败 —— {exc}", file=sys.stderr)
+        return None
+    if not isinstance(payload, list):
+        print(f"硬失败：文案清单根节点必须是数组（{copy_path}）", file=sys.stderr)
+        return None
+
+    ranges = _group_ranges(recut_dir)
+    skus = _matched_skus(recut_dir)
+    dropped_groups = dedup_dropped_group_ids(recut_dir)
+
+    out: list[dict[str, object]] = []
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        try:
+            group_id = int(row.get("style_index", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if group_id <= 0:
+            continue
+        if group_id in dropped_groups:
+            print(f"⏭ 跳过 group{group_id:02d}：同款去重已剔除（重复款，不剪辑不出片）")
+            continue
+        start = float(row.get("start", 0.0) or 0.0)
+        # ⚠️ **trimmed/ 存在 ⇒ 只用精剪成片**（ADR-044 步骤序：trim15+concat
+        # 在 package 之前）。**没有精剪成片 = 该组被 trim15 跳过 ⇒ 不出片**
+        # （不回落到粗剪素材 —— 实测：回落会让开拍报
+        # "Invalid video file: Expected a real video"，且该组本来就不该出）。
+        trimmed_dir = recut_dir / "trimmed"
+        if trimmed_dir.exists():
+            clip = trimmed_dir / f"group{group_id:02d}_精剪.mp4"
+            if not clip.exists():
+                print(f"⚠️ 跳过 group{group_id:02d}：无精剪成片 {clip}")
+                continue
+        else:
+            # 没跑过 trim15concat ⇒ 回落粗剪素材（1.0 兜底）
+            clip = recut_dir / f"group{group_id:02d}_素材.mp4"
+            if not clip.exists():
+                print(f"⚠️ 跳过 group{group_id:02d}：组素材不存在 {clip}")
+                continue
+        # ⚠️ **区间口径自检** —— copy.json 的 start 必须等于打分产物的
+        # ``group_range[0]``。不一致说明两份产物不是同一轮口径 ⇒ 不打包
+        # （**不猜**）。
+        expected = ranges.get(group_id)
+        if expected is not None and abs(expected - start) > 0.5:
+            print(
+                f"⚠️ 跳过 group{group_id:02d}：区间口径不一致 —— "
+                f"copy.json start={start:.3f} vs 打分产物 group_range[0]={expected:.3f}"
+            )
+            continue
+        sku = skus.get(group_id, "")
+        # ⚠️ **出片候选集 = match confirmed ∧ dedup kept**（prompt-03-v2-wrapup 任务三 /
+        # T68）：没有 confirmed 款号（含被同款去重丢弃的组）⇒ 不出片。
+        if not sku:
+            print(f"⏭ 跳过 group{group_id:02d}：不在出片候选集（match 无 confirmed 款号）")
+            continue
+        out.append(
+            {
+                "clip": str(clip),
+                "ledger_key": f"{session}@{start:.3f}",
+                "title": "",
+                "subtitle": "",
+                "style_index": group_id,
+                "style_code": sku,
+            }
+        )
+    return out
+
+
+def _group_ranges(recut_dir: Path) -> dict[int, float]:
+    """读打分产物 → ``{组号: group_range[0]}``（文件不在就返回空 dict）。"""
+    path = recut_dir / "scoring" / "quality_score.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[int, float] = {}
+    for row in payload.get("scores", []) or []:
+        if not isinstance(row, dict):
+            continue
+        span = row.get("group_range") or []
+        if len(span) < 2:
+            continue
+        try:
+            out[int(row["group_id"])] = float(span[0])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _print_visual_description_preview(items: list[dict[str, object]]) -> None:
+    """**dry-run 预览**：每款的画面描述来源与取值（ADR-043 验证方式）。
+
+    打印两种状态之一：
+    - 「画面描述来源 = video_description，值 = X」
+    - 「video_description 空 → 降级为只写 fabric_term + 卖点」
+    """
+    print("\n═══ 画面描述预览（ADR-043 · 权威来源 = match video_description）═══")
+    if not items:
+        print("（没有条目）")
+        return
+    for item in items:
+        style_index = int(str(item.get("style_index", 0) or 0))
+        text = str(item.get("visual_description", "") or "")
+        title = str(item.get("title", "") or "")
+        if text.strip():
+            print(f"  款 {style_index:>2} ｜ 画面描述来源 = video_description，值 = {text}")
+        else:
+            print(
+                f"  款 {style_index:>2} ｜ video_description 空 → 降级为只写 "
+                f"fabric_term + 卖点（面料：{title or '（无）'}）"
+            )
+    print("═══ 预览结束 ═══\n")
+
+
+def _visual_descriptions(
+    recut_dirs: list[Path],
+) -> tuple[dict[int, Any], dict[int, tuple[float, float]]]:
+    """读 match 的画面描述 + 打分产物的组区间。
+
+    ⚠️ **多个候选目录** —— 2.0 的选片目录名（``--recut-session``）与场次 ID
+    可能不同，而 match 的结果落在 ``data/recut/<session>/match/`` ⇒
+    **逐个找，谁有 match 结果用谁**。
+
+    :return: ``(画面描述表, 组区间表)``；都没有 ⇒ ``({}, {})``
+    """
+    for recut_dir in recut_dirs:
+        descriptions = load_visual_descriptions(recut_dir / MATCH_RESULT_REL)
+        if descriptions:
+            return descriptions, load_group_ranges(recut_dir)
+    return {}, {}
+
+
+def _attach_visual_descriptions(
+    items: list[dict[str, object]],
+    recut_dirs: list[Path],
+) -> list[dict[str, object]]:
+    """给每条填 ``visual_description``（ADR-043 决策 1 的权威来源）。
+
+    ⚠️ **对齐口径**：
+    - **2.0 组级条目**（``--recut-session``）⇒ ``style_index`` **==** match 的
+      ``group_id``（``liveclip.steps.subcopy`` 的组号注释已确认）⇒ **按组号**取。
+    - **1.0 预选条目** ⇒ 款序号与组号**不同源** ⇒ **按时间区间**取。
+
+    ⚠️ **空就是空**（决策 3）—— **不退回** ``color_and_style``。
+    """
+    descriptions, group_ranges = _visual_descriptions(recut_dirs)
+    if not descriptions:
+        return items
+
+    for item in items:
+        style_index = int(str(item.get("style_index", 0) or 0))
+        text = ""
+        if style_index > 0:
+            text = resolve_by_index(descriptions, style_index)
+        if not text:
+            start = item.get("start")
+            end = item.get("end")
+            if start is not None and end is not None and group_ranges:
+                text = resolve_by_time(
+                    descriptions,
+                    group_ranges,
+                    float(str(start)),
+                    float(str(end)),
+                )
+        item["visual_description"] = text
+    return items
+
+
+def _apply_visual_description_as_subtitle(items: list[dict[str, object]]) -> None:
+    """把画面描述落到**字幕**（ADR-043 决策 2 的第三处消费方）。
+
+    ⚠️ **只写 match 的画面描述** —— **不退回** ``color_and_style``（决策 3）。
+    ⚠️ 空 ⇒ **字幕留空**（不烧「（未识别）」之类的占位）。
+    """
+    for item in items:
+        text = str(item.get("visual_description", "") or "")
+        item["subtitle"] = text
+
+
+def _matched_skus(recut_dir: Path) -> dict[int, str]:
+    """读匹配结果 → ``{组号: 款号}``。
+
+    ⚠️ **只认 ``confirmed``** —— ``manual_pending``（还没标）与
+    ``no_match``（库外）都不算归属（**宁可空着，不猜**）。
+    """
+    path = recut_dir / "match" / "match_result.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    dropped = dedup_dropped_group_ids(recut_dir)
+    out: dict[int, str] = {}
+    for row in payload.get("groups", []) or []:
+        if not isinstance(row, dict):
+            continue
+        assignment = row.get("assignment") or {}
+        if not isinstance(assignment, dict):
+            continue
+        if assignment.get("status") != "confirmed":
+            continue
+        sku = str(assignment.get("sku", "") or "").strip()
+        if not sku:
+            continue
+        try:
+            gid = int(row["group_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if gid in dropped:
+            continue
+        out[gid] = sku
+    return out
+
+
 def _load_items_from_dense(dense_path: Path) -> list[dict[str, object]] | None:
     """从 ``dense.json``（款级清单）读条目。
 
@@ -376,7 +720,13 @@ def _load_items_from_dense(dense_path: Path) -> list[dict[str, object]] | None:
                 "clip": clip_path,
                 "ledger_key": f"{payload.get('session', '')}@{float(item['start']):.3f}",
                 "title": str(item.get("fabric_term", "") or ""),
-                "subtitle": str(item.get("color_and_style", "") or ""),
+                # ⚠️ **画面描述 = match 的 video_description**（ADR-043 决策 1）。
+                # ⚠️ **这里不写 color_and_style** —— 它是 chat 的段级描述，
+                # 会张冠李戴（RES-046 §4.8）。⚠️ **空就是空**（决策 3），
+                # **不退回** color_and_style ⇒ 字幕留空。
+                "subtitle": "",
+                "start": float(item.get("start", 0.0) or 0.0),
+                "end": float(item.get("end", 0.0) or 0.0),
                 "style_index": int(item.get("index", 0)),
                 "style_code": str(item.get("style_code", "") or ""),
             }
@@ -405,7 +755,12 @@ def _load_items(preselect_path: Path) -> list[dict[str, object]] | None:
                 # ⚠️ 款属性都在 ``segment`` 里（不是 selected 顶层）——
                 # 取错层级会让 title/subtitle 全空。
                 "title": str(seg.get("fabric_term", "") or ""),
-                "subtitle": str(seg.get("color_and_style", "") or ""),
+                # ⚠️ **画面描述 = match 的 video_description**（ADR-043 决策 1）。
+                # ⚠️ **这里不写 color_and_style** —— 它是 chat 的段级描述，
+                # 会张冠李戴（RES-046 §4.8）。⚠️ **空就是空**（决策 3）。
+                "subtitle": "",
+                "start": float(seg.get("start", 0.0) or 0.0),
+                "end": float(seg.get("end", 0.0) or 0.0),
                 # ⚠️ **必须带 style_index** —— ``package_many`` 用它查文案索引
                 # （``copy_index[str(style_index)]``）；漏了 ⇒ 文案查不到 ⇒
                 # 成片 meta 的 title/description/hashtags 全空。

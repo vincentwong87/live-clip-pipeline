@@ -5,7 +5,7 @@
 
     uv run python scripts/record_deletion.py \
         --ledger data/ledger/deleted.jsonl \
-        --clip data/clips/20261207/_packaged/20261207@1153.000.mp4 \
+        --clip data/sessions/20261207/clips/_packaged/20261207@1153.000.mp4 \
         --style-code 101-25C23 \
         --account my_account \
         --reason "文案有错，字幕烧错词"

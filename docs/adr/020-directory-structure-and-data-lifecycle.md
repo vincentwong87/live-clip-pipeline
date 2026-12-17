@@ -32,9 +32,14 @@
 | 类别 | 目录 | 处置 |
 |---|---|---|
 | **持久** | `data/ledger/` | **不入 git**（本地保留，2026-12-10 用户定，见决策 3） |
-| **交付** | `data/clips/<id>/_packaged/`、`data/reports/` | 本地保留，不入 git |
-| **中间** | `data/raw/`、`data/segments/`、`data/clips/<id>/_dense` / `_pending` / `_cover`、`data/unmatched/` | 默认归档，可 `--purge` 删（见决策 4） |
+| **交付** | `data/sessions/<id>/clips/_packaged/`、`data/reports/` | 本地保留，不入 git |
+| **中间** | `data/sessions/<id>/raw/`、`segments/`、`clips/_dense` / `_pending` / `_cover`、`unmatched/` | 默认归档，可 `--purge` 删（见决策 4） |
 | **缓存** | `data/cache/` | 可再生，随时可删 |
+
+> **2.0 变更（2026-12-11）**：场次内聚 —— `data/raw|segments|clips|unmatched` 平铺
+> 改为 `data/sessions/<id>/` 下内聚（ADR-018 决策 9 方案 B / plan §6.1）。
+> **账本仍全局**（`data/ledger/`，跨场共享）。
+> 归档单位 = 一场 = `data/sessions/<id>/` 一个子树 ⇒ 挪一个目录即可（原子）。
 
 ### 3. ledger **不入库**（2026-12-10 用户定，原为「入 git」）
 

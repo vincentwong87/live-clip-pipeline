@@ -90,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
             status=resolved,
             platform_video_id=str(row.get("video_id", "")),
             published_sha256=str(row.get("published_sha256", "")),
+            scheduled_at=str(row.get("scheduled_at", "") or ""),
             message=str(row.get("message", "")),
             updated_at=now,
         )

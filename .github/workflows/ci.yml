@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    # git flow：开发全在 feature/*，main 只进不出。
-    # feature 分支 push 必须触发 CI，否则门禁形同虚设。
-    branches: ['main', 'feature/**']
+    # git flow：开发在 feature/*；2.0 在 release/V2.0 开发；main 只进不出。
+    # feature 与 release 分支 push 都必须触发 CI，否则门禁形同虚设。
+    branches: ['main', 'feature/**', 'release/**']
   pull_request:
   workflow_dispatch:
 
@@ -27,7 +27,12 @@ jobs:
   lint:
     name: lint (ruff + mypy)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # ⚠️ **timeout 必须留足余量**（2026-12-17 修）：本 job 要装 135 个包 + 跑
+    # ruff + mypy（120 文件）。历史实跑 4m39s，但 GitHub runner 冷启动/网络抖动时
+    # 「同步依赖（locked）」会卡到 10 分钟被 kill ⇒ **ruff/mypy 根本没执行**，
+    # run 显示 cancelled（不是 failure）⇒ 误判成「代码有问题」，实为基础设施超时。
+    # 阈值贴着实测耗时 = 随机黄。放宽到 20 分钟（与 test job 对齐）。
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -57,7 +62,10 @@ jobs:
   test:
     name: test (pytest)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 388 个测试 + coverage（本地 2m38s）+ 装 135 个包。
+    # 2026-12-17 实测：远端「同步依赖」在 runner 劣化时能吃满 20 分钟 ⇒
+    # 本地秒级的 uv sync 在冷 runner 上是分钟级的。留足余量。
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -75,8 +83,8 @@ jobs:
         run: uv sync --locked --all-groups
 
       - name: 跑测试
-        # 排除 network 标记的用例：CI 不下载任何东西、不调外部服务（STD-002）
-        run: uv run pytest -m "not network" --cov=liveclip --cov-report=term-missing --cov-report=xml
+        # 排除 network（不下载/不调外部服务）+ e2e（完整链路，慢，由 e2e job 单独跑）（STD-002）
+        run: uv run pytest -m "not network and not e2e" --cov=liveclip --cov-report=term-missing --cov-report=xml
 
       - name: 上传覆盖率
         if: always()
@@ -86,12 +94,39 @@ jobs:
           path: coverage.xml
           if-no-files-found: ignore
 
+  # ── 门禁 2b：端到端测试（慢，单独调度，与单测分离）────────────────────
+  e2e:
+    name: e2e (pytest -m e2e)
+    runs-on: ubuntu-latest
+    # 同上：e2e 走 subprocess（本地 2m20s）+ 装依赖，留余量
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: 安装 Python
+        run: uv python install ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖（locked）
+        run: uv sync --locked --all-groups
+
+      - name: 跑 e2e
+        # 当前 e2e 用例全部打桩零网络；e2e 走子进程，coverage 统计无意义，不带 --cov
+        run: uv run pytest -m e2e
+
   # ── 门禁 3：锁文件一致性 ──────────────────────────────────────────────
   # 防「有人在 CI 里悄悄 pip install 绕过 uv.lock」的回归
   lock-check:
     name: uv.lock 一致性
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 同 lint：也要装 135 个包，10 分钟余量不足（2026-12-17 修）
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -130,7 +165,8 @@ jobs:
   smoke:
     name: CLI 冒烟
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 同上：装依赖 + 合成媒体 + 7 步 CLI，15 分钟余量偏紧（2026-12-17 修）
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 

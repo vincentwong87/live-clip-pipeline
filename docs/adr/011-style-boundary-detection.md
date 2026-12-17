@@ -73,6 +73,8 @@ min_gap_seconds = 5            # 空档至少多久才算换款
 
 ASR 接入方式已定：llama.cpp 预编译二进制（7.4MB，**入 git**，附 sha256 与来源）+ SenseVoice q8 模型（254MB，不入 git，启动前下载）。理由：零 torch 依赖（Python 路线需 torch，venv 约 1.3GB，且有 macOS + Py3.13 需钉版本的踩坑记录）；二进制不可再生且上游组织已改名（FunAudioLLM → QwenAudio，旧组织名 2026-11 被抢注、链接不再转址），入库可永久免疫该风险。
 
+> ⚠️ **本决策 4 已被 [ADR-033](033-asr-integration-method.md) supersede（2026-12-11）**：Q41 实测（ADR-031）实际走 funasr 路线验证了 SenseVoice（25 正词/29.7x），llama.cpp 路线从未实测、q8 量化专名准确率未知（N-8 硬门槛），故生产接入改用 funasr，llama.cpp 降级为待验证优化项。ADR-011 其余决策不受影响。
+
 **不进阶段一的理由**：阶段一只需边界、不需款号（spec §3.3 明确"匹配关闭或整体失败时款号为空不算失败"）。ASR 的不可替代价值在环节 3（款号 → SKU 匹配需要语义）。
 
 ### 5. 换款话术待定，不阻塞开工

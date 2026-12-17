@@ -8,6 +8,9 @@ STEPS: dict[str, StepFn] = {
     "scan": scan.run,
     "segment": segment.run,
     "cut": cut.run,
+    "prescreen": prescreen.run,
+    "asr": asr.run,
+    "analyze": analyze.run,
 }
 ```
 
@@ -34,12 +37,21 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from liveclip.core.config import (
+    AnalyzeConfig,
+    AsrConfig,
+    CleanupConfig,
     CutConfig,
     DownloadConfig,
+    EntrypointConfig,
     GalleryConfig,
     LedgerConfig,
     MatchConfig,
+    PrescreenConfig,
+    ScoreConfig,
     SegmentConfig,
+    SubclipConfig,
+    SubCopyConfig,
+    Trim15ConcatConfig,
 )
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
@@ -87,6 +99,60 @@ def _ledger_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome
     return ledger.run(ws, cfg, report)  # type: ignore[arg-type]
 
 
+def _prescreen_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import prescreen
+
+    return prescreen.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _asr_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import asr
+
+    return asr.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _analyze_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import analyze
+
+    return analyze.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _entrypoint_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import entrypoint
+
+    return entrypoint.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _subclip_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import subclip
+
+    return subclip.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _cleanup_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import cleanup
+
+    return cleanup.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _subcopy_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import subcopy
+
+    return subcopy.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _trim15concat_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import trim15concat
+
+    return trim15concat.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _scoring_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import scoring
+
+    return scoring.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
 #: 步骤注册表 —— 唯一注册点
 STEPS: dict[str, StepFn] = {
     "download": _download_run,
@@ -95,6 +161,15 @@ STEPS: dict[str, StepFn] = {
     "gallery": _gallery_run,
     "match": _match_run,
     "ledger": _ledger_run,
+    "prescreen": _prescreen_run,
+    "asr": _asr_run,
+    "analyze": _analyze_run,
+    "entrypoint": _entrypoint_run,
+    "subclip": _subclip_run,
+    "cleanup": _cleanup_run,
+    "subcopy": _subcopy_run,
+    "trim15concat": _trim15concat_run,
+    "scoring": _scoring_run,
 }
 
 
@@ -110,6 +185,15 @@ def step_config_class(step_name: str) -> type[object]:
         "gallery": GalleryConfig,
         "match": MatchConfig,
         "ledger": LedgerConfig,
+        "prescreen": PrescreenConfig,
+        "asr": AsrConfig,
+        "analyze": AnalyzeConfig,
+        "entrypoint": EntrypointConfig,
+        "subclip": SubclipConfig,
+        "cleanup": CleanupConfig,
+        "subcopy": SubCopyConfig,
+        "trim15concat": Trim15ConcatConfig,
+        "scoring": ScoreConfig,
     }
     if step_name not in mapping:
         raise KeyError(f"未知步骤：{step_name}（已注册：{', '.join(sorted(STEPS))}）")

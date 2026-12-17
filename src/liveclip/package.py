@@ -39,8 +39,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from liveclip.core.meta import MediaMeta, write_media_meta
+from liveclip.download import remove_tree
 
 __all__ = [
     "KaipaiError",
@@ -429,22 +431,46 @@ def download_artifact(url: str, out_dir: Path, *, timeout: float = 600.0) -> Pat
 
     走 ``kaipai download --url <url> --output-dir <dir>``（读接口，不扣费）。
 
+    ⚠️ **必须返回「刚下载的那个」文件** —— 不能在 ``out_dir`` 里按名字排序取
+    第一个 mp4（``_raw/`` 会**累积多个场次/多条的原片**，排序取第一个会拿到
+    **别人的旧原片** ⇒ 成片内容与元数据对不上，且幂等身份算错）。
+    ⇒ 先下载到临时子目录，再把唯一产物移进 ``out_dir``。
+
     :raises KaipaiError: 下载失败
     """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    proc = _run_cli(
-        ["kaipai", "download", "--url", url, "--output-dir", str(out_dir)],
-        timeout=timeout,
-    )
-    if proc.returncode != 0:
-        raise KaipaiError(f"下载成片失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}")
+    import shutil
+    import time
 
-    files = sorted(
-        p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".mov", ".mkv")
-    )
-    if not files:
-        raise KaipaiError(f"下载后目录里没有视频文件：{out_dir}")
-    return files[0]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = out_dir / f"_dl_{int(time.time() * 1000)}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = _run_cli(
+            ["kaipai", "download", "--url", url, "--output-dir", str(tmp_dir)],
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            raise KaipaiError(f"下载成片失败（退出码 {proc.returncode}）\n{proc.stderr[-500:]}")
+
+        files = sorted(
+            p
+            for p in tmp_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in (".mp4", ".mov", ".mkv")
+        )
+        if not files:
+            raise KaipaiError(f"下载后目录里没有视频文件：{tmp_dir}")
+
+        dest = out_dir / files[0].name
+        if dest.exists():
+            # 同名不覆盖（旧原片还在）—— 加短后缀区分
+            dest = out_dir / f"{files[0].stem}_{uuid4().hex[:8]}{files[0].suffix}"
+        shutil.move(str(files[0]), str(dest))
+        return dest
+    finally:
+        # ⚠️ **不用 shutil.rmtree** —— 沙箱 hook 了它，删 >50 个文件时抛
+        # ``SystemExit(1)``（穿透 except Exception ⇒ 静默退 1）。
+        # 详见 liveclip.download.remove_tree 的 docstring。
+        remove_tree(tmp_dir)
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -574,6 +600,7 @@ def package_clip(
     platform_title: str = "",
     description: str = "",
     hashtags: Sequence[str] = (),
+    specific_tag: str = "",
     apply_overlay: bool = False,
     overlay: TitleOverlay | None = None,
     enable_quick_cut: int = 1,
@@ -581,6 +608,7 @@ def package_clip(
     template_material_id: str | None = None,
     dry_run: bool = False,
     wait_timeout: float = 600.0,
+    raw_clip: Path | None = None,
     ledger_writer: Any = None,
 ) -> PackageResult:
     """包装一条切片。
@@ -599,6 +627,8 @@ def package_clip(
         画面标题是模板与 ASR 的产物，平台标题来自环节 2.6 的文案。
         **不给就留空**（不拿画面标题冒充平台标题）
     :param hashtags: **平台话题标签**（环节 2.6 产出）。与画面字幕无关
+    :param specific_tag: **视频特有词**（ADR-017 固定 5 格里那 1 个 LLM 产的词）
+        —— 单独落 meta，便于核对「固定格 + 特有词」是不是 5 个
     :param apply_overlay: 是否做本地标题覆盖。**默认 False —— 不动画面。**
 
         ⚠️ **用户 2026-12-08 定：「不要对画面处理」**（无论是加标题还是别的）。
@@ -610,12 +640,52 @@ def package_clip(
         属独立环节，不在本函数范围内。ASR 标题识别正确 ≠ 有封面。
     :param overlay: 标题覆盖配置
     :param dry_run: True 时只做本地预检（``--validate-only``），**不扣费不提交**
+    :param raw_clip: **复用已有的开拍原片**（本地文件）⇒ **不提交 smartedit、
+        不扣豆**，直接拿它当成片源。
+
+        📌 **这是「已提交但没拿到成片」的补救路径**（见下方 ``submitted``
+        状态说明）：提交成功、但 ``wait_for_artifact`` 超时没拿到成片时，
+        **不能重发**（会重复扣费）—— 人从后台把成片下下来，放进
+        ``_packaged/_raw/``，再用这个参数把成片/meta/台账补齐。
     :param ledger_writer: 台账写入回调 ``(key, record) -> None``。
         **只在覆盖成功后调用** —— 失败不记账，允许重试
     :raises PackageError: 任一步失败
     """
     if not clip.exists():
         raise PackageError(f"切片不存在：{clip}")
+
+    # ── 复用已有开拍原片（**零豆**：不提交、不等待、不下载）──────────────
+    if raw_clip is not None:
+        if not raw_clip.exists():
+            raise PackageError(f"要复用的开拍原片不存在：{raw_clip}")
+        if dry_run:
+            return PackageResult(
+                status="dry_run",
+                clip_path=clip,
+                ledger_key=ledger_key,
+                message=f"预检通过（复用原片 {raw_clip.name}，未提交、未扣费）",
+            )
+        return _finalize_package(
+            clip,
+            out_dir,
+            raw=raw_clip,
+            ledger_key=ledger_key,
+            title=title,
+            subtitle=subtitle,
+            sku=sku,
+            platform_title=platform_title,
+            description=description,
+            hashtags=hashtags,
+            specific_tag=specific_tag,
+            apply_overlay=apply_overlay,
+            overlay=overlay,
+            enable_quick_cut=enable_quick_cut,
+            lang=lang,
+            template_material_id=template_material_id,
+            ledger_writer=ledger_writer,
+            session_id=None,
+            task_ids=(),
+        )
 
     # ── dry-run：只预检，不提交不扣费 ──────────────────────────────────
     if dry_run:
@@ -636,11 +706,16 @@ def package_clip(
         )
 
     # ── ① smartedit（这一步开始扣费）──────────────────────────────────
+    # ⚠️ **submit 的 timeout 也用 wait_timeout** —— 实测提交阶段（上传 + 服务端
+    # 开工）也可能超过默认 600s（8 分钟/条：13:38 → 13:46 → 第 3 条撞 600s
+    # 被 `_run_cli` 杀掉 ⇒ 日志「CLI 超时（600.0s）：kaipai smartedit」）。
+    # 只调 --wait-timeout 不覆盖这一步 ⇒ 必须一起传。
     session_id, task_ids = submit_smartedit(
         clip,
         enable_quick_cut=enable_quick_cut,
         lang=lang,
         template_material_id=template_material_id,
+        timeout=wait_timeout,
     )
     # submit_smartedit 在非 dry-run 时保证有 session_id（无则抛错）
     assert session_id is not None
@@ -665,6 +740,56 @@ def package_clip(
     raw_dir = out_dir / "_raw"
     raw = download_artifact(url, raw_dir)
 
+    return _finalize_package(
+        clip,
+        out_dir,
+        raw=raw,
+        ledger_key=ledger_key,
+        title=title,
+        subtitle=subtitle,
+        sku=sku,
+        platform_title=platform_title,
+        description=description,
+        hashtags=hashtags,
+        specific_tag=specific_tag,
+        apply_overlay=apply_overlay,
+        overlay=overlay,
+        enable_quick_cut=enable_quick_cut,
+        lang=lang,
+        template_material_id=template_material_id,
+        ledger_writer=ledger_writer,
+        session_id=session_id,
+        task_ids=task_ids,
+    )
+
+
+def _finalize_package(
+    clip: Path,
+    out_dir: Path,
+    *,
+    raw: Path,
+    ledger_key: str,
+    title: str,
+    subtitle: str,
+    sku: str,
+    platform_title: str,
+    description: str,
+    hashtags: Sequence[str],
+    specific_tag: str,
+    apply_overlay: bool,
+    overlay: TitleOverlay | None,
+    enable_quick_cut: int,
+    lang: str,
+    template_material_id: str | None,
+    ledger_writer: Any,
+    session_id: str | None,
+    task_ids: tuple[str, ...],
+) -> PackageResult:
+    """**成片落地那一步**：拷贝 → 可选标题覆盖 → 写 meta → 记账。
+
+    ⚠️ **记账时机 = 覆盖成功之后**（ADR-013 决策 6 Step 6）：失败不记账，
+    允许重试（否则失败会留下假记录，导致后续误判为「已剪过」而漏剪）。
+    """
     # ── ③ 标题覆盖 ──────────────────────────────────────────────────────
     final = out_dir / f"{ledger_key}.mp4"
     if apply_overlay:
@@ -689,6 +814,7 @@ def package_clip(
         title=platform_title,
         description=description,
         hashtags=hashtags,
+        specific_tag=specific_tag,
         template_version=compute_template_version(
             enable_quick_cut=enable_quick_cut,
             lang=lang,
@@ -785,9 +911,13 @@ def _replay_id_from_key(ledger_key: str) -> str:
 
     台账 key 恒为 ``<场次ID>@<款起始时间戳>``（ADR-013 决策 6 Step 2），
     ⇒ **场次 ID 是 key 的前缀**，比路径推断更可靠。
+
+    ⚠️ **前缀全数字即认**（不限定 8 位）—— 1.0 的场次 ID 是 8 位日期
+    （``20261207``），2.0 的回放 ID 是 19 位数字（``7716544547778398996``），
+    写死 8 位会把 2.0 的场次 ID 整个丢掉（meta 的 ``replay_id`` 变空）。
     """
     prefix = ledger_key.split("@", 1)[0].strip()
-    return prefix if prefix.isdigit() and len(prefix) == 8 else ""
+    return prefix if prefix.isdigit() else ""
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -854,6 +984,7 @@ def write_meta_sidecar(
     title: str = "",
     description: str = "",
     hashtags: Sequence[str] = (),
+    specific_tag: str = "",
     template_version: str = "",
     product_id: str = "",
     replay_id: str = "",
@@ -868,7 +999,8 @@ def write_meta_sidecar(
     | ``replay_id`` | 场次 ID（台账 key 前缀，其次从切片路径推断） |
     | ``duration_seconds`` | **实测成片时长**（不是切前时长） |
     | ``template_version`` | 配置版本哈希（能区分版本即可） |
-    | ``title`` / ``description`` / ``hashtags`` | **本轮无文案来源 → 空值**（Q20 未决，下一轮上传前置） |
+    | ``title`` / ``description`` / ``hashtags`` | 环节 2.6 的文案 |
+    | ``specific_tag`` | 环节 2.6 的**视频特有词**（ADR-017）—— 没有就留空 |
     | ``product_id`` | **V1 不挂车 → 恒空** |
 
     :param replay_id: 显式给场次 ID；不给则从切片路径推断
@@ -880,6 +1012,7 @@ def write_meta_sidecar(
         title=title,
         description=description,
         hashtags=tuple(hashtags),
+        specific_tag=specific_tag,
         duration_seconds=_probe_duration(clip_path),
         template_version=template_version,
         product_id=product_id,
@@ -892,8 +1025,8 @@ def load_copy_for_style(
     *,
     sku: str = "",
     style_index: int = 0,
-) -> tuple[str, str, tuple[str, ...]]:
-    """从文案索引里取一条文案 → ``(title, description, hashtags)``。
+) -> tuple[str, str, tuple[str, ...], str]:
+    """从文案索引里取一条文案 → ``(title, description, hashtags, specific_tag)``。
 
     **取不到就返回空值**（ADR-016 决策 2：「取不到 ⇒ title 留空 + 警告，
     **不编造**」）。调用方拿到空 title 即知该款没有文案。
@@ -909,12 +1042,15 @@ def load_copy_for_style(
     if item is None and style_index:
         item = copy_index.get(str(style_index))
     if item is None:
-        return "", "", ()
+        return "", "", (), ""
 
     return (
         str(getattr(item, "title", "") or ""),
         str(getattr(item, "description", "") or ""),
         tuple(str(t) for t in getattr(item, "hashtags", ()) or ()),
+        # ⚠️ **特有词**（ADR-017）—— 固定 5 格里那 1 个 LLM 产的词。
+        # 单独带出来是为了 meta 能标出它（``specific_tag`` 字段）。
+        str(getattr(item, "specific_tag", "") or ""),
     )
 
 
@@ -949,11 +1085,12 @@ def package_many(
             platform_title = str(item.get("platform_title", "") or "")
             description = str(item.get("description", "") or "")
             hashtags = tuple(str(h) for h in (item.get("hashtags", []) or []))
+            specific_tag = str(item.get("specific_tag", "") or "")
             copy_index = item.get("copy_index")
             if isinstance(copy_index, dict) and copy_index:
                 # ⚠️ **平台标题 ≠ 画面标题**（spec §3.3）：``title`` 是**烧进画面**的
                 # 标题（模板与 ASR 的产物），平台标题字段来自环节 2.6 的文案。
-                copy_title, copy_desc, copy_tags = load_copy_for_style(
+                copy_title, copy_desc, copy_tags, copy_specific = load_copy_for_style(
                     copy_index,
                     sku=sku,
                     style_index=int(item.get("style_index", 0) or 0),
@@ -961,6 +1098,7 @@ def package_many(
                 platform_title = platform_title or copy_title
                 description = description or copy_desc
                 hashtags = hashtags or copy_tags
+                specific_tag = specific_tag or copy_specific
 
             result = package_clip(
                 Path(str(item["clip"])),
@@ -972,6 +1110,7 @@ def package_many(
                 platform_title=platform_title,
                 description=description,
                 hashtags=hashtags,
+                specific_tag=specific_tag,
                 apply_overlay=bool(item.get("apply_overlay", False)),
                 overlay=overlay,
                 enable_quick_cut=enable_quick_cut,
@@ -979,6 +1118,7 @@ def package_many(
                 template_material_id=template_material_id,
                 dry_run=dry_run,
                 wait_timeout=wait_timeout,
+                raw_clip=(Path(str(item["raw_clip"])) if item.get("raw_clip") else None),
                 ledger_writer=writer,
             )
         except PackageError as exc:
