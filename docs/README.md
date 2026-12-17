@@ -158,7 +158,7 @@
 | [specs/001-live-clip-pipeline/plan.md](../specs/001-live-clip-pipeline/plan.md) | 1.0 架构与实施（how），六节骨架 |
 | [specs/002-live-clip-pipeline-v2/spec.md](../specs/002-live-clip-pipeline-v2/spec.md) | **2.0 需求** —— 四个能力包（素材侧 / 文字侧 / 形态侧 / 闭环侧）+ 工程底座；**三跃迁**（成本消耗 / 人工关口 5→2 / 形态代差）；**精度分两类**（形态放宽、文本不放宽）；**查重 = 时间窗口 + 差异豁免**（§3.1.3）；⚠️ **D-3 闭环 + 多款合集 + 多账号差异化已移 3.0**（§8.1） |
 | [specs/002-live-clip-pipeline-v2/plan.md](../specs/002-live-clip-pipeline-v2/plan.md) | 2.0 架构与实施（how），六节骨架；**主链路已闭环（2026-12-16）** |
-| [specs/003-live-clip-pipeline-v21/spec.md](../specs/003-live-clip-pipeline-v21/spec.md) | **2.1 需求草稿**（2026-12-16）—— 规则自迭代与可配置底座：术语/品类/表达/配置四类本地资产闭环；**不做多平台/多语言/多账号（3.0）**；待评审 |
+| [specs/003-live-clip-pipeline-v21/spec.md](../specs/003-live-clip-pipeline-v21/spec.md) | **2.1 需求细化稿 v2**（2026-12-17，供开发）—— 包 A 术语纠错闭环 / 包 B 品类属性自适应 / 包 C 表达资产化 / 包 D 按账号可迁移配置 / 包 E 风格 original+dense / B-1·B-2 缺陷修复；S-1~S-7 验收线；P0~P2 交付提案；**不做多平台/多语言/多账号（3.0）** |
 | [RELEASE_NOTES.md](../RELEASE_NOTES.md) | **版本级摘要** —— 1.0 / 2.0 各发布了什么、怎么跑、有什么限制（面向使用者） |
 | [CHANGELOG.md](../CHANGELOG.md) | 改了什么（一行一条，按日） |
 
