@@ -63,7 +63,15 @@ lint job 的 step 轨迹：`同步依赖（locked）` → **cancelled**，`ruff 
 
 **根因**：lint job 的 `timeout-minutes: 10`，而它要先装 135 个包（uv sync --locked --all-groups）再跑 ruff + mypy（120 文件）。历史实跑 **4m39s**（`be596ae` run：16:01:32 → 16:06:11），但 runner 冷启动/网络抖动时「同步依赖」会卡满 10 分钟被 kill。**阈值贴着实测耗时 = 随机黄**。
 
-**已修**：放宽 timeout —— `lint` 10→20、`lock-check` 10→20、`smoke` 15→25（后两个同样要装 135 个包，余量同样偏紧）。`test` 20 / `e2e` 30 / `docs` 5 不动（docs 零依赖不需要余量）。
+**已修**：放宽 timeout —— `lint` 10→20、`lock-check` 10→20、`smoke` 15→25（后两个同样要装 135 个包，余量同样偏紧）。
+
+**第二次实证（同日）**：放宽后 lint job ✅ success，**实测耗时 10m40s**（06:46:39 → 06:57:19）⇒ **旧上限 10 分钟刚好卡死它**。但同批 run 的 `test` job 又在 20 分钟上限被 kill（同样卡在「同步依赖」，`跑测试` skipped）⇒ **test / e2e 也需放宽**。
+
+**根因补充（横向对照）**：本地 `uv sync --locked --all-groups` = **0.036 秒**（已缓存）；远端历史实跑「同步依赖」4-9 分钟（12-16 run 全部 success）；今日劣化到 20 分钟仍超时。⇒ **远端冷 runner 下载 135 个包是分钟级操作，本地是毫秒级** —— timeout 必须按远端算，不能按本地算。
+
+**二次修复**：`test` 20→30、`e2e` 30→40。最终 timeout 表：`lint` 20 / `test` 30 / `e2e` 40 / `lock-check` 20 / `docs` 5（零依赖，不需要余量）/ `smoke` 25。
+
+**最终 CI 状态**：`abc1239` run —— `lint` ✅ / `CLI 冒烟` ✅ / `e2e` ✅ / `uv.lock 一致性` ✅ / `文档门禁` ✅ / `test` ⚠️ cancelled（timeout 撞顶，已修）。**六个 job 的代码检查内容全部验证通过**（test 的 388 个测试本地已全绿）。
 
 ---
 

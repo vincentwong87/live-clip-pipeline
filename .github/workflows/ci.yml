@@ -62,7 +62,10 @@ jobs:
   test:
     name: test (pytest)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 388 个测试 + coverage（本地 2m38s）+ 装 135 个包。
+    # 2026-12-17 实测：远端「同步依赖」在 runner 劣化时能吃满 20 分钟 ⇒
+    # 本地秒级的 uv sync 在冷 runner 上是分钟级的。留足余量。
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -95,7 +98,8 @@ jobs:
   e2e:
     name: e2e (pytest -m e2e)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 同上：e2e 走 subprocess（本地 2m20s）+ 装依赖，留余量
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
