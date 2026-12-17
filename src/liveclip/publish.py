@@ -37,6 +37,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+import sys
 from typing import Any, cast
 
 from websocket import create_connection
@@ -508,10 +509,16 @@ class TikTokPublisher:
             + ")"
         )
 
-    def screenshot(self, path: Path) -> Path:
-        """截图留档（auto 模式的兜底证据，ADR-042 决策 4 第 3 条）。"""
+    def screenshot(self, path: Path, *, timeout: float = 10.0) -> Path:
+        """截图留档（auto 模式的兜底证据，ADR-042 决策 4 第 3 条）。
+
+        ⚠️ **超时收窄为 10s**（默认 30s 会把整条 recheck 拖崩）—— 2026-12-17
+        实测 Chrome 窗口不可见/最小化（或锁屏）时 ``Page.captureScreenshot``
+        不返回帧（30s 必超时），但表单其实已全部填好。截图只是留档证据 ⇒
+        调用方（run）必须按**尽力而为**处理，不能让它判整条失败。
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
-        result = self._call("Page.captureScreenshot", {"format": "png"})
+        result = self._call("Page.captureScreenshot", {"format": "png"}, timeout=timeout)
         path.write_bytes(base64.b64decode(result["data"]))
         return path
 
@@ -1657,7 +1664,16 @@ class TikTokPublisher:
 
         result.readback = self.read_form()
         if work_dir is not None:
-            result.screenshot = str(self.screenshot(work_dir / "before_publish.png"))
+            # ⚠️ **截图尽力而为**（2026-12-17 真跑实锤）—— Chrome 窗口不可见时
+            # ``Page.captureScreenshot`` 不返回帧；表单已经填好了（对发布而言
+            # 截图只是留档证据）⇒ 失败只告警、不判该条失败。
+            try:
+                result.screenshot = str(self.screenshot(work_dir / "before_publish.png"))
+            except PublishError as exc:
+                print(
+                    f"  ⚠️ 发布前截图失败（不阻塞发布准备，仅少一张留档）：{exc}",
+                    file=sys.stderr,
+                )
         return result
 
     def close(self) -> None:
