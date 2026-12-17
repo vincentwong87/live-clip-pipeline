@@ -117,6 +117,19 @@ error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provide
 
 **验收**：`uv lock --check` ✅ / 依赖准入 ✅ / ruff ✅ / format ✅ / mypy strict ✅ / **pytest 388 passed** ✅ / 文档门禁 ✅。
 
+**远端 CI 最终实证（`949e9d5` run，结论 = success，6/6 job 全绿）**：
+
+| job | 结论 | 耗时 |
+|---|---|---|
+| 文档门禁 | ✅ | 0.1 min |
+| lint (ruff + mypy) | ✅ | **0.8 min** |
+| CLI 冒烟 | ✅ | 0.6 min |
+| uv.lock 一致性 | ✅ | 0.6 min |
+| test (pytest) | ✅ | 0.8 min |
+| e2e (pytest -m e2e) | ✅ | 5.8 min |
+
+⇒ **清华镜像才是真正的元凶**：换官方 PyPI 后 lint 只用 **0.8 分钟**（此前被 kill 时已耗掉 10 分钟且卡在装依赖）。**H-1 的 timeout 收紧其实是掩盖了 B-2** —— 单纯放宽 timeout 不能解决问题，只是让失败从「cancelled」变成「failure」。
+
 **最终 CI 状态**：`abc1239` run —— `lint` ✅ / `CLI 冒烟` ✅ / `e2e` ✅ / `uv.lock 一致性` ✅ / `文档门禁` ✅ / `test` ⚠️ cancelled（timeout 撞顶，已修）。**六个 job 的代码检查内容全部验证通过**（test 的 388 个测试本地已全绿）。
 
 ---
