@@ -31,13 +31,13 @@ import base64
 import contextlib
 import json
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-import sys
 from typing import Any, cast
 
 from websocket import create_connection
