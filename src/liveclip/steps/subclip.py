@@ -98,6 +98,21 @@ def run(
     if not sentences:
         raise HardFailure(f"{transcript_path} 里没有句子 —— 无从吸附切点")
 
+    # ── B-3 时间轴换算（ADR-050 决策 3）：句时间戳 音频轴 → 容器轴 ──────
+    # segment_starts（plan.json）本来就是容器轴，不换算；换完句时间戳后
+    # dense 绝对秒 = 容器段起点 + 容器相对秒、吸附与 cut_range 全在容器轴自洽。
+    from liveclip.timeline import convert_sentences, load_timeline
+
+    timeline = load_timeline(ws.raw / f"{ws.session_id}.mp4")
+    if timeline is None:
+        report.warning(
+            "subclip",
+            ws.session_id,
+            "缺少时间轴映射表（<raw>.timeline.json），跳过音频轴→容器轴换算（降级为现状混轴行为）",
+        )
+    else:
+        sentences = convert_sentences(sentences, timeline)
+
     segment_starts = _load_segment_starts(plan)
     dense_spans = _load_dense_spans(analysis, segment_starts)
     if not dense_spans:

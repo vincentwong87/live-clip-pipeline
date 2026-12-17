@@ -615,6 +615,25 @@ def _download_segment(
     raise DownloadError(f"分片重试 {max_attempts} 次仍失败：{last_error}")
 
 
+def _try_build_timeline(dest: Path, parts_dir: Path, *, only_if_missing: bool) -> None:
+    """补生成逐片时间轴映射表 ``<dest>.timeline.json``（B-3 / ADR-050 决策 2）。
+
+    ⚠️ **副产品，失败不阻断下载** —— 捕获全部异常只打告警；缺表时切分层走降级
+    （恒等换算 + 告警）。
+    """
+    from liveclip.timeline import build_timeline, timeline_path_for
+
+    out_path = timeline_path_for(dest)
+    if only_if_missing and out_path.exists():
+        return
+    if not parts_dir.is_dir():
+        return
+    try:
+        build_timeline(dest, parts_dir, out_path)
+    except Exception as exc:
+        print(f"⚠️ 时间轴映射表生成失败（不影响下载/切分）：{exc}")
+
+
 def fetch_hls(
     m3u8_url: str,
     dest: Path,
@@ -659,6 +678,12 @@ def fetch_hls(
                 verify(dest)
             except Exception as exc:
                 raise DownloadError(f"已存在的文件校验失败，请删除后重试：{exc}") from exc
+        # 老场次幂等补生成：raw.mp4 已在但缺 <raw>.timeline.json，且 .parts/ 还在
+        _try_build_timeline(
+            dest,
+            dest.parent / (dest.name + ".parts"),
+            only_if_missing=True,
+        )
         size = dest.stat().st_size
         return DownloadResult(
             path=dest,
@@ -779,6 +804,8 @@ def fetch_hls(
 
     size = part.stat().st_size
     part.replace(dest)
+    # 逐片时间轴映射表（ADR-050 决策 2）：merge 完成后一次性生成副产品
+    _try_build_timeline(dest, parts_dir, only_if_missing=False)
     # 清理分片与状态（只在成功后清）
     # ⚠️ **默认不清**（2026-12-15 实测，RES-046 §5）：沙箱的批量删除护栏是
     # **「同 tool_call 内累计删除数 ≥50 ⇒ 拦」** ⇒ 删这 987 个分片会把

@@ -142,6 +142,21 @@ def run(
     except CopyError as exc:
         raise HardFailure(str(exc)) from exc
 
+    # ── B-3 时间轴换算（ADR-050 决策 3）：句时间戳 音频轴 → 容器轴 ──────
+    # segment_starts（plan.json）本来就是容器轴，不换算；换完句时间戳后
+    # dense 绝对秒、15s 窗口、吸附/clamp 与 cut_range 全在容器轴自洽。
+    from liveclip.timeline import convert_sentences, load_timeline
+
+    timeline = load_timeline(ws.raw / f"{ws.session_id}.mp4")
+    if timeline is None:
+        report.warning(
+            "trim15concat",
+            ws.session_id,
+            "缺少时间轴映射表（<raw>.timeline.json），跳过音频轴→容器轴换算（降级为现状混轴行为）",
+        )
+    else:
+        sentences = convert_sentences(sentences, timeline)
+
     if not units:
         raise HardFailure(f"{analysis_path} 里没有 dense 话题单元 —— 无可精剪内容")
 

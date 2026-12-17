@@ -593,6 +593,21 @@ def run_analyze(
     except AnalyzeError as exc:
         raise HardFailure(str(exc)) from exc
 
+    # ── B-3 时间轴换算（ADR-050 决策 3）：句时间戳 音频轴 → 容器轴 ──────
+    # build_prompt 的 relative = sentence.start - segment.start 两轴混算 ⇒ 先换到
+    # 容器轴（与 segment.start 同轴）。timeline 缺失 ⇒ 降级恒等 + 告警一次。
+    from liveclip.timeline import convert_sentences, load_timeline
+
+    timeline = load_timeline(ws.raw / f"{ws.session_id}.mp4")
+    if timeline is None:
+        report.warning(
+            "analyze",
+            "timeline",
+            "缺少时间轴映射表（<raw>.timeline.json），跳过音频轴→容器轴换算（降级为现状混轴行为）",
+        )
+    else:
+        sentences = convert_sentences(sentences, timeline)
+
     from liveclip.glossary import load_glossary
 
     glossary = load_glossary()
