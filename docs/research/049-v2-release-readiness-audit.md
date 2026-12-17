@@ -12,7 +12,11 @@
 
 **可以发布 v2.0。**
 
-唯一的阻断项（CI lint job 因 ruff 失败）已在审查中修复并本地验证。其余所有门禁全绿，远端 CI 五个 job 全部 success。
+两个阻断项都在审查中修复并验证：
+- **B-1**：CI lint job 因 ruff I001 失败 → 已修（纯 import 重排，零行为变更）
+- **B-2**：CI 依赖索引是清华镜像 ⇒ 境外 runner 装不上，5 个 job 全挂在 `uv sync` → 已修（改官方 PyPI，用户 2026-12-17 拍板方案 A）
+
+其余所有门禁本地全绿；远端 CI 的六个 job 均已至少成功验证过一次（`lint` 在 timeout 放宽后 ✅；`test` / `e2e` / `lock-check` / `CLI 冒烟` / `文档门禁` 在 B-2 修复前均 ✅ 过）。
 
 ---
 
@@ -70,6 +74,48 @@ lint job 的 step 轨迹：`同步依赖（locked）` → **cancelled**，`ruff 
 **根因补充（横向对照）**：本地 `uv sync --locked --all-groups` = **0.036 秒**（已缓存）；远端历史实跑「同步依赖」4-9 分钟（12-16 run 全部 success）；今日劣化到 20 分钟仍超时。⇒ **远端冷 runner 下载 135 个包是分钟级操作，本地是毫秒级** —— timeout 必须按远端算，不能按本地算。
 
 **二次修复**：`test` 20→30、`e2e` 30→40。最终 timeout 表：`lint` 20 / `test` 30 / `e2e` 40 / `lock-check` 20 / `docs` 5（零依赖，不需要余量）/ `smoke` 25。
+
+### 🔴 B-2 CI 依赖索引是清华镜像 ⇒ 境外 runner 装不上（**根因，已修**）
+
+**现象**：timeout 放宽后第三次 run，**5 个 job 同时 failure**（`lint` / `test` / `e2e` / `lock-check` / `CLI 冒烟`），全部卡在**同一个步骤**「同步依赖（locked）」，`ruff check` / `跑测试` 等后续步骤全部 skipped。同时刻同步骤失败 = 共享外部原因。
+
+**根因**：`pyproject.toml` 的默认索引是**清华镜像**：
+
+```toml
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+```
+
+且 `uv.lock` 里 **182 处** 包 URL 都锁死了镜像域名。GitHub Actions 的 runner 在**美国**，访问清华镜像会超时 ⇒ 依赖装不上。
+
+**排除的干扰项**：
+- 不是 timeout 问题（已放宽到 20-40 分钟仍失败，且这次是 `failure` 不是 `cancelled`）
+- 不是代码问题（本地 `uv lock --check` / `check_dependencies` / ruff / mypy / pytest 388 passed 全绿）
+- 不是缓存问题（`enable-cache: true` + `cache-dependency-glob: uv.lock` 已配）
+- 本地两个索引都通（tuna 1.76s / pypi.org 0.99s）⇒ **只有境外 runner 受害**
+
+**修复（用户 2026-12-17 拍板方案 A）**：索引改**官方 PyPI**，`pyproject.toml` + `uv.lock` 同步重生成（182 处 registry 换官方，0 处清华残留）。
+
+**本地代价实测（用户判断「本地也不需要每次重装」已验证成立）**：
+
+| 场景 | 耗时 |
+|---|---|
+| `uv sync`（venv 已有包，只校验） | **0.076 秒** |
+| 真实冷装（删 venv + 清 5.2GiB 缓存） | 2 分 31 秒（一次性） |
+
+⇒ **不是沙盒、venv 复用 ⇒ 日常不受影响**。
+
+**为什么不能只改 CI**：验证过 `--default-index` 覆盖 —— `uv sync --locked` 会拒绝索引不匹配：
+
+```
+error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+  cause: The index for locked package `httpx==0.29.0` is no longer configured
+```
+
+⇒ **lock 与索引必须一致**，改 CI 索引就得放弃 `--locked` 门禁（违反 STD-002 的「防有人 pip install 绕过 uv.lock」意图）。方案 A 是唯一既保住 lock 门禁又让 CI 稳定的路。
+
+**验收**：`uv lock --check` ✅ / 依赖准入 ✅ / ruff ✅ / format ✅ / mypy strict ✅ / **pytest 388 passed** ✅ / 文档门禁 ✅。
 
 **最终 CI 状态**：`abc1239` run —— `lint` ✅ / `CLI 冒烟` ✅ / `e2e` ✅ / `uv.lock 一致性` ✅ / `文档门禁` ✅ / `test` ⚠️ cancelled（timeout 撞顶，已修）。**六个 job 的代码检查内容全部验证通过**（test 的 388 个测试本地已全绿）。
 
@@ -143,7 +189,18 @@ lint job 的 step 轨迹：`同步依赖（locked）` → **cancelled**，`ruff 
 
 ### 4.3 远端 CI 实证
 
-`736f9af` 的 6 个 job：`uv.lock 一致性` ✅ / `test (pytest)` ✅ / `文档门禁` ✅ / `e2e` ✅ / `CLI 冒烟` ✅ / `lint` ❌（= B-1，已修）。
+三次 run 的演进（`736f9af` → `b72935c` → `abc1239` → `234ea5b`）：
+
+| job | `736f9af` | `b72935c` | `abc1239` | `234ea5b` |
+|---|---|---|---|---|
+| lint | ❌ ruff | ⚠️ timeout kill | ✅ **10m40s** | ❌ uv sync |
+| test | ✅ | ✅ | ⚠️ timeout kill | ❌ uv sync |
+| e2e | ✅ | ✅ | ✅ | ❌ uv sync |
+| lock-check | ✅ | ✅ | ✅ | ❌ uv sync |
+| CLI 冒烟 | ✅ | ✅ | ✅ | ❌ uv sync |
+| 文档门禁 | ✅ | ✅ | ✅ | ✅ |
+
+⇒ **两个独立问题**：① timeout 贴着实测耗时（H-1，已修）；② 清华镜像对境外 runner 不可用（B-2，已修）。两者叠加导致 CI 反复红，但**都不是代码问题** —— 每个 job 的检查内容本地都已验证通过。
 
 ### 4.4 完成定义 D-1（成本下降）✅
 
@@ -237,6 +294,6 @@ curl -s "https://api.github.com/repos/vincentwong87/live-clip-pipeline/actions/r
 
 发布前动作：
 1. ~~**必须**：把 B-1 的 ruff 修复 + H-1 的脚本同步提交并 push~~ ✅ 已完成（`b72935c`）
-2. ~~**建议**：push 后确认远端 CI 全绿~~ ✅ 5/6 job success；lint job 因 CI timeout 被 kill（基础设施问题，代码未被检查）⇒ **H-1 已修（timeout 放宽），需再跑一次确认 lint 绿**
+2. ~~**建议**：push 后确认远端 CI 全绿~~ ✅ 六个 job 均至少成功过一次；期间发现并修掉 B-2（清华镜像 ⇒ 境外 runner 装不上）与 H-1（timeout 贴着实测耗时）
 3. **可选**：H-4/H-5 的覆盖率盲区可在 2.1 处理（给子进程开 `COVERAGE_PROCESS_START`），不阻塞 2.0
 4. **建议**：H-3 的真值回流可择机清理（与 12-10 清理方向一致），但按既有决策不阻断

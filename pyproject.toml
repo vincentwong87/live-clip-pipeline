@@ -61,8 +61,17 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/liveclip"]
 
+# ── 包索引 ──────────────────────────────────────────────────────────────────
+# 用**官方 PyPI**，不用国内镜像（2026-12-17 用户拍板方案 A）。
+#
+# 为什么不用清华镜像：GitHub Actions 的 runner 在境外，访问清华镜像会超时
+# ⇒ 2026-12-17 三次 CI run 里 5 个 job 全部卡死在 `uv sync --locked`
+# （`同步依赖` cancelled / failure，`跑测试` 根本没执行，run 显示
+# cancelled 而非 failure ⇒ 极易被误读成「代码有问题」）。
+# 本地侧代价可控：venv 复用后 `uv sync` 是**秒级**（只校验不重装），
+# 真实冷装（删 venv + 清缓存）约 2.5 分钟，且不常发生。
 [[tool.uv.index]]
-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+url = "https://pypi.org/simple"
 default = true
 
 # ── ruff ────────────────────────────────────────────────────────────────────
