@@ -27,7 +27,12 @@ jobs:
   lint:
     name: lint (ruff + mypy)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # ⚠️ **timeout 必须留足余量**（2026-12-17 修）：本 job 要装 135 个包 + 跑
+    # ruff + mypy（120 文件）。历史实跑 4m39s，但 GitHub runner 冷启动/网络抖动时
+    # 「同步依赖（locked）」会卡到 10 分钟被 kill ⇒ **ruff/mypy 根本没执行**，
+    # run 显示 cancelled（不是 failure）⇒ 误判成「代码有问题」，实为基础设施超时。
+    # 阈值贴着实测耗时 = 随机黄。放宽到 20 分钟（与 test job 对齐）。
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -116,7 +121,8 @@ jobs:
   lock-check:
     name: uv.lock 一致性
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 同 lint：也要装 135 个包，10 分钟余量不足（2026-12-17 修）
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -155,7 +161,8 @@ jobs:
   smoke:
     name: CLI 冒烟
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 同上：装依赖 + 合成媒体 + 7 步 CLI，15 分钟余量偏紧（2026-12-17 修）
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 

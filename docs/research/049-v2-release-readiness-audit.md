@@ -46,7 +46,28 @@ I001 Import block is un-sorted or un-formatted
 
 ## 3. 隐患（不阻断，但需记录）
 
-### 🟡 H-1 仓库内 `check_docs.py` 是旧版，CI 与本地跑两套脚本
+### 🟡 H-1 CI timeout 阈值贴着实测耗时 ⇒ 随机黄（已修）
+
+**证据**：本审查 push 后的 CI run（`b72935c`）：
+
+| job | 结果 |
+|---|---|
+| CLI 冒烟 | ✅ success |
+| test (pytest) | ✅ success |
+| e2e (pytest -m e2e) | ✅ success |
+| uv.lock 一致性 | ✅ success |
+| 文档门禁 | ✅ success |
+| **lint (ruff + mypy)** | ⚠️ **cancelled**（不是 failure） |
+
+lint job 的 step 轨迹：`同步依赖（locked）` → **cancelled**，`ruff check` / `ruff format --check` / `mypy` → **skipped** ⇒ **代码根本没被检查**，run 显示 cancelled 而非 failure ⇒ 极易被误读成「代码有问题」。
+
+**根因**：lint job 的 `timeout-minutes: 10`，而它要先装 135 个包（uv sync --locked --all-groups）再跑 ruff + mypy（120 文件）。历史实跑 **4m39s**（`be596ae` run：16:01:32 → 16:06:11），但 runner 冷启动/网络抖动时「同步依赖」会卡满 10 分钟被 kill。**阈值贴着实测耗时 = 随机黄**。
+
+**已修**：放宽 timeout —— `lint` 10→20、`lock-check` 10→20、`smoke` 15→25（后两个同样要装 135 个包，余量同样偏紧）。`test` 20 / `e2e` 30 / `docs` 5 不动（docs 零依赖不需要余量）。
+
+---
+
+### 🟡 H-2 仓库内 `check_docs.py` 是旧版，CI 与本地跑两套脚本（已修）
 
 **证据**：
 
@@ -59,7 +80,7 @@ I001 Import block is un-sorted or un-formatted
 
 **残留风险**：skill 侧后续再更新时，仓库内副本会再次落后。**建议**：CI 改为从 skill 取脚本不可行（skill 在 `~/.workbuddy` 不在仓库）⇒ 治本是给仓库内脚本加「与 skill 版本一致性」检查，或约定「skill 更新后必须同步仓库」。
 
-### 🟡 H-2 2.0 期间文档重新引入了真实 video_id / 场次 ID / 本机绝对路径
+### 🟡 H-3 2.0 期间文档重新引入了真实 video_id / 场次 ID / 本机绝对路径
 
 **证据**：5 个真实 `platform_video_id` / 场次 ID 重新出现在 `CHANGELOG.md`、`docs/README.md`、`docs/adr/045-*.md`、`docs/research/010|013|016|028|034-*.md`；`docs/research/013-asr-chunking-memory.md` 有本机绝对路径。
 
@@ -67,7 +88,7 @@ I001 Import block is un-sorted or un-formatted
 
 **判定**：属用户 12-10 明确接受的低危项（"拿到也不能干嘛"），**不构成发布阻断**。但方向与清理相反，值得记录。
 
-### 🟡 H-3 2.0 核心步骤模块的测试覆盖是「统计盲区」
+### 🟡 H-4 2.0 核心步骤模块的测试覆盖是「统计盲区」
 
 **证据**：覆盖率报告（`--cov=liveclip`）显示 `steps/prescreen.py` 0%、`steps/subclip.py` 0%、`steps/subcopy.py` 0%、`steps/trim15concat.py` 0%、`trim_silence.py` 0%。单测与 e2e 分开跑都是 0%。
 
@@ -79,7 +100,7 @@ I001 Import block is un-sorted or un-formatted
 
 **结论**：模块**被执行且被断言**，只是覆盖率数字看不见。**不是零覆盖**。但覆盖率工具失真意味着**回归时无法从覆盖率数字发现退化** —— 治本要么给子进程开 `COVERAGE_PROCESS_START`，要么接受这个盲区。
 
-### 🟡 H-4 覆盖率总量 41%
+### 🟡 H-5 覆盖率总量 41%
 
 `--cov=liveclip` 全量 TOTAL = 41%（9887 stmt / 5867 miss）。含上述子进程盲区影响，但 41% 本身偏低。`scoring.py` 78%、`trim15.py` 86% 是好的。
 
@@ -207,7 +228,7 @@ curl -s "https://api.github.com/repos/vincentwong87/live-clip-pipeline/actions/r
 **v2.0 可以发布。**
 
 发布前动作：
-1. **必须**：把 B-1 的 ruff 修复 + H-1 的脚本同步提交并 push（当前工作区未提交）
-2. **建议**：push 后确认远端 CI 全绿（本次只有 lint 一个 job 挂，修复后预期全绿）
-3. **可选**：H-3/H-4 的覆盖率盲区可在 2.1 处理（给子进程开 `COVERAGE_PROCESS_START`），不阻塞 2.0
-4. **建议**：H-2 的真值回流可择机清理（与 12-10 清理方向一致），但按既有决策不阻断
+1. ~~**必须**：把 B-1 的 ruff 修复 + H-1 的脚本同步提交并 push~~ ✅ 已完成（`b72935c`）
+2. ~~**建议**：push 后确认远端 CI 全绿~~ ✅ 5/6 job success；lint job 因 CI timeout 被 kill（基础设施问题，代码未被检查）⇒ **H-1 已修（timeout 放宽），需再跑一次确认 lint 绿**
+3. **可选**：H-4/H-5 的覆盖率盲区可在 2.1 处理（给子进程开 `COVERAGE_PROCESS_START`），不阻塞 2.0
+4. **建议**：H-3 的真值回流可择机清理（与 12-10 清理方向一致），但按既有决策不阻断
