@@ -5,6 +5,7 @@
 > 单日条目 >8 条 → 合并成功能级描述，不逐文件罗列。
 
 ## 2026-12-18
+- **2.1 统一底座 + 包 A 术语闭环（03，ADR-046/047/049）**：新增 `liveclip.assets`（`ledger.py` JSONL append-only 台账 / `collector.py` 聚合 scoring 未命中词→候选清单、指纹去重、零 LLM）+ `scripts/apply.py`（唯一写入口 list/confirm/reject/edit，STD-010 纯 CLI；改 STD-005 行级/单元格级精确编辑 + 改前用 glossary 解析器校验原子落盘 + 改本体成功才记账）；真跑场 7719888801599179541：122 候选 → confirm 压皱的处理（STD-005 +1 行）/ reject 很隆重 → 再 collector 120 条（2 条已处理跳过）；幂等/恢复/错误分支/隔离演练见 `data/spike/base-term-verify/FINDINGS.md`。
 - **2.1 实战缺陷 B-3 时间轴漂移修复（03，ADR-050）**：① 新增 `timeline.py`（逐片 offset 映射 `to_container_pts`/`to_decoded_s` + `build_timeline`/`load_timeline`，落 `raw/<id>.mp4.timeline.json`）；② `fetch_hls` 合并后生成（幂等分支补生成、失败不阻断），③ `analyze` / `steps/subclip` / `steps/trim15concat` 读入后把句时间戳音频轴→容器轴（缺表降级+告警）；④ `burn.py` 封面输入加 `-loop 1`（封面卡恢复 0.5s/15 帧，音画差回 <20ms）+ `burn_cover` 时长容差 0.01→0.05s（实测 30fps 帧网格下 delta +0.019s）。
 
 ## 2026-12-17
