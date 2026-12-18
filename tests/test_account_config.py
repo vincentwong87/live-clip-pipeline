@@ -25,6 +25,7 @@ from liveclip.core.config import (
     GateConfig,
     ScoreConfig,
     SubCopyConfig,
+    Trim15ConcatConfig,
     UploadConfig,
     load_account_config,
     load_default_account,
@@ -53,7 +54,7 @@ def test_account_config_minimal_section_uses_defaults(tmp_path: Path) -> None:
     assert cfg.location_expect == ""
     assert cfg.schedule_slots == ("12:00", "20:00")
     assert cfg.max_per_day == 1
-    assert cfg.style == "original"
+    assert not hasattr(cfg, "style")
     assert cfg.glossary == "docs/standards/005-fabric-glossary.md"
     assert cfg.language == "zh"
 
@@ -68,7 +69,6 @@ def test_account_config_full_section_reads_all_fields(tmp_path: Path) -> None:
         'location_expect = "滨海湾金沙"\n'
         'schedule_slots = ["09:30", "18:30"]\n'
         "max_per_day = 2\n"
-        'style = "original"\n'
         'glossary = "x.md"\n'
         'language = "en"\n',
     )
@@ -79,9 +79,33 @@ def test_account_config_full_section_reads_all_fields(tmp_path: Path) -> None:
     assert cfg.location_expect == "滨海湾金沙"
     assert cfg.schedule_slots == ("09:30", "18:30")
     assert cfg.max_per_day == 2
-    assert cfg.style == "original"
+    assert not hasattr(cfg, "style")
     assert cfg.glossary == "x.md"
     assert cfg.language == "en"
+
+
+def test_style_is_step_level_on_trim15concat_not_account(tmp_path: Path) -> None:
+    """ADR-048 修订（包 E）：style 是本次需求级 → 归 Trim15ConcatConfig，不在 AccountConfig。"""
+    assert "style" not in {f.name for f in fields(AccountConfig)}
+
+    cfg_path = _write_cfg(tmp_path, '[accounts.a]\nstyle = "original"\n')
+    with pytest.raises(ConfigError, match="含未知字段"):
+        load_account_config(cfg_path, "a")
+
+    base = _write_cfg(
+        tmp_path,
+        'default_account = "a"\n[accounts.a]\n[steps.grouping]\n[steps.trim15concat]\n',
+        name="base.toml",
+    )
+    assert load_step_config(base, "trim15concat", Trim15ConcatConfig).style == "original"
+
+    dense = _write_cfg(
+        tmp_path,
+        'default_account = "a"\n[accounts.a]\n[steps.grouping]\n'
+        '[steps.trim15concat]\nstyle = "dense"\n',
+        name="dense.toml",
+    )
+    assert load_step_config(dense, "trim15concat", Trim15ConcatConfig).style == "dense"
 
 
 def test_account_config_missing_section_raises(tmp_path: Path) -> None:
