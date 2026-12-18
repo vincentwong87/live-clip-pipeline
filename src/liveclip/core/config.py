@@ -22,6 +22,7 @@ from typing import Any, TypeVar, get_origin, get_type_hints
 from liveclip.package import TitleOverlay
 
 __all__ = [
+    "AccountConfig",
     "AnalyzeConfig",
     "AsrConfig",
     "CleanupConfig",
@@ -33,7 +34,6 @@ __all__ = [
     "GalleryConfig",
     "GapCompositeConfig",
     "GateConfig",
-    "HashtagConfig",
     "LedgerConfig",
     "MatchConfig",
     "PackageConfig",
@@ -45,8 +45,9 @@ __all__ = [
     "SubclipConfig",
     "TrimConfig",
     "UploadConfig",
+    "load_account_config",
     "load_config",
-    "load_hashtag_config",
+    "load_default_account",
     "load_step_config",
 ]
 
@@ -216,7 +217,9 @@ class AsrConfig:
     :param seed: 随机种子。**SenseVoice 推理含随机 LID 分支**，不固定种子则
         同一音频两次转写可能差 1–2 字、正词命中数在 25/27 间波动
         （见 :mod:`liveclip.asr` 的 docstring）。改这个值等于改转写结果
-    :param glossary_path: 术语表文档路径（STD-005）。``""`` = 用内置基线表
+    :param glossary_path: 术语表文档路径（STD-005）。``""`` = 用内置基线表。
+        ⚠️ **注入目标**：正常由 ``load_step_config`` 从 ``[accounts.<active>].glossary``
+        注入（账号级唯一真源，ADR-048 决策 6）；步骤段不再单独配。
     """
 
     enabled: bool = True
@@ -228,7 +231,7 @@ class AsrConfig:
     chunk_seconds: float = 180.0
     overlap_seconds: float = 15.0
     seed: int = 42
-    glossary_path: str = "docs/standards/005-fabric-glossary.md"
+    glossary_path: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,20 +590,36 @@ class PackageConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class HashtagConfig:
-    """**账号级 hashtag 固定格**（ADR-017「固定 5 格」回填，2026-12-14）。
+class AccountConfig:
+    """**账号配置实体**（ADR-048 决策 1）—— ``[accounts.<name>]`` 每账号一段。
 
-    ⚠️ **账号级策略，不硬编码** —— 换账号改 ``config.toml`` 的
-    ``[hashtag].base``，**代码 / prompt 零改动**。
-    ⚠️ **固定格本地拼，绝不经过 LLM** —— 让模型抄必漏地域词
-    （实测产出「四经绞罗/版型/省/女装」这种卖点词列表，缺地域词与宽泛词）。
-    ⇒ **LLM 只产出第 5 格「特有词」1 个**。
+    「账号 = 平台 × 地区」（品类固定 ⇒ 结构不含品类维度）。换账号 =
+    加一段 ``[accounts.<新账号>]`` + 传 ``--account 新账号``，代码 / prompt 零改动。
+    **默认值只在 dataclass 定义处** —— 段内字段省略即用默认。
 
-    :param base: 固定格（如 ``["香云纱", "丝绸", "新加坡", "马来西亚"]``）。
-        **空列表 = 不拼固定格**（行为同旧版）
+    :param platform: 平台身份标识。2.1 只实现 ``tiktok``，其它值加载即报
+        「平台 <x> 未实现」（分发点只在 :func:`load_account_config` 一处）
+    :param hashtag_base: **账号级 hashtag 固定格**（ADR-017 回填）。
+        固定格**本地拼，绝不经过 LLM**；**空元组 = 不拼固定格**（合法语义）
+    :param location: **发布位置**（账号级）。空 = 不填位置（合法语义）
+    :param location_expect: **位置候选的期望显示文本**。空 = 退回取第一条
+    :param schedule_slots: **错峰定时的时间槽**（``HH:MM``），依次交替使用
+    :param max_per_day: 每天最多排几条（账号级约束）
+    :param style: 风格默认值（包 E 消费；2.1 只建字段不接消费）
+    :param glossary: 词库**路径指针**（唯一真源，不复制内容；ADR-046/048）。
+        经 ``load_step_config`` 注入声明了 ``glossary_path`` 的步骤
+    :param language: 3.0 多语言预留，2.1 不启用（只建字段不接消费）
     """
 
-    base: tuple[str, ...] = ()
+    platform: str = "tiktok"
+    hashtag_base: tuple[str, ...] = ()
+    location: str = ""
+    location_expect: str = ""
+    schedule_slots: tuple[str, ...] = ("12:00", "20:00")
+    max_per_day: int = 1
+    style: str = "original"
+    glossary: str = "docs/standards/005-fabric-glossary.md"
+    language: str = "zh"
 
 
 @dataclass(frozen=True, slots=True)
@@ -654,7 +673,9 @@ class SubCopyConfig:
         ADR-007 教训：拍低了 reasoning 撞上限、content 返回空。
         文案是结构化输出，不需要分析任务那 8000 的 reasoning 余量
     :param max_retry: 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
-    :param glossary_path: 术语表文档路径（STD-005）。``""`` = 用内置基线表
+    :param glossary_path: 术语表文档路径（STD-005）。``""`` = 用内置基线表。
+        ⚠️ **注入目标**：正常由 ``load_step_config`` 从 ``[accounts.<active>].glossary``
+        注入（账号级唯一真源，ADR-048 决策 6）；步骤段不再单独配。
     :param resume: **续跑开关**。True 时读已有 ``copy.json``，跳过已成功的
         子片段，只补缺的。⚠️ **不重做已成功的** —— 一次 LLM 调用是真金白银，
         限流后重跑全量等于重复付费
@@ -694,7 +715,7 @@ class SubCopyConfig:
     max_tokens: int = 8000
     max_retry: int = 1
     reasoning_effort: str = ""
-    glossary_path: str = "docs/standards/005-fabric-glossary.md"
+    glossary_path: str = ""
     group_gap_seconds: float = 50.0
     max_group_duration: float = 60.0
     min_selling_points: int = 3
@@ -783,38 +804,29 @@ class Trim15ConcatConfig:
 
 @dataclass(frozen=True, slots=True)
 class UploadConfig:
-    """环节 5：上传准备（ADR-015）。
+    """环节 5：上传准备（ADR-015）—— **只放纯技术参数**。
 
-    :param account: 目标账号（**幂等键的一半**）
+    ⚠️ **账号级策略已迁出**（ADR-048）：目标账号 / 位置 / 错峰槽位 / 每天上限
+    全部在 ``[accounts.<name>]``（见 :class:`AccountConfig`），本类不再有
+    ``account`` / ``location`` / ``location_expect`` / ``schedule_slots`` /
+    ``max_per_day``。
+
     :param cover_seconds: 封面卡时长（秒）。**替换**原片前 N 秒，
         不是追加（ADR-014）
     :param cover_image_suffix: 封面图文件名后缀约定
     :param allow_reupload: **用户明确选择重发**的显式开关。
         默认 False —— 默认行为仍是不上传（spec §3.5）
     :param duration_tolerance: 时长校验容差（秒）
-    :param schedule_slots: **错峰定时的时间槽**（``HH:MM``），依次交替使用
-        （ADR-018 决策 4）
-    :param max_per_day: 每天最多排几条（ADR-018 决策 4：「一天一个」）
     :param mode: **发布 mode**（ADR-042 决策 2）—— ``recheck``（默认，停点发布前）
         / ``auto``（AI 点发布，**必须人显式授权**）。⚠️ **auto 不是默认** ——
-        批量自动发布只在人明确要时才开。
-    :param location: **发布位置**（账号级）。空 = 不填位置（字段本身可选）；
-        非空 ⇒ 填表时填（STD-009 §3.3）。换账号改这里，代码零改动。
-    :param location_expect: **位置候选的期望显示文本**（如 ``"滨海湾"``）。
-        ⚠️ 候选顺序会变（实测同一查询不同轮次首条不同）⇒ **必须按文本锁定
-        目标**，不能取第一条。空 = 退回取第一条（不推荐）。
+        批量自动发布只在人明确要时才开。⚠️ **运行模式，不是账号策略** ⇒ 留本处。
     """
 
-    account: str = ""
     cover_seconds: float = 0.5
     cover_image_suffix: str = ".cover.jpg"
     allow_reupload: bool = False
     duration_tolerance: float = 0.01
-    schedule_slots: tuple[str, ...] = ("12:00", "20:00")
-    max_per_day: int = 1
     mode: str = "recheck"
-    location: str = ""
-    location_expect: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1028,33 +1040,66 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ConfigError(f"配置文件 TOML 语法错误 ({path}): {exc}") from exc
 
 
-def load_hashtag_config(path: Path) -> HashtagConfig:
-    """读 ``config.toml`` 的**顶层** ``[hashtag]`` 段。
+def load_default_account(path: Path) -> str:
+    """读 ``config.toml`` 顶层 ``default_account``（ADR-048 决策 3 缺省指针）。
 
-    ⚠️ **账号级策略，不在 ``[steps.*]`` 下** —— hashtag 固定格不是某个步骤的
-    参数，而是**整个账号的策略**（换账号改这里，代码/prompt 零改动）。
+    CLI 不传 ``--account`` 时用它兜底。
 
-    :param path: ``config.toml`` 路径
-    :return: :class:`HashtagConfig`（段不存在 ⇒ 空固定格 = 旧行为）
-    :raises ConfigError: 段存在但字段非法
+    :raises ConfigError: 未配置 default_account（不静默用空账号）或类型非法
     """
     payload = load_config(path)
-    raw = payload.get("hashtag", {})
+    raw = payload.get("default_account")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raise ConfigError(
+            "未配置 default_account —— 必须在 config.toml 顶层指定默认账号，或 CLI 传 --account"
+        )
+    if not isinstance(raw, str):
+        raise ConfigError(
+            f"config.toml 的 default_account 必须是字符串，实际是 {type(raw).__name__}"
+        )
+    return raw
+
+
+#: 2.1 已实现的平台白名单（平台分发点只此一处，ADR-048 决策 7）
+_SUPPORTED_PLATFORMS: tuple[str, ...] = ("tiktok",)
+
+
+def load_account_config(path: Path, name: str) -> AccountConfig:
+    """读 ``config.toml`` 的 ``[accounts.<name>]`` 段（ADR-048 决策 1/3/7）。
+
+    ⚠️ **缺段硬报错，绝不静默回退到别的账号** —— 「不静默用错账号」的第一道机制。
+    ⚠️ **platform 分发点只此一处**：非 ``tiktok`` ⇒ 「平台 <x> 未实现」。
+
+    :param path: ``config.toml`` 路径
+    :param name: 账号名（``[accounts.<name>]`` 的 key，也是幂等键的一半）
+    :raises ConfigError: 缺段 / 段类型非法 / 字段非法 / 平台未实现
+    """
+    payload = load_config(path)
+    accounts = payload.get("accounts")
+    if not isinstance(accounts, dict) or name not in accounts:
+        raise ConfigError(f"未配置账号 {name}")
+    raw = accounts[name]
     if not isinstance(raw, dict):
-        raise ConfigError(f"config.toml 的 [hashtag] 必须是表，实际是 {type(raw).__name__}")
-    return _build(HashtagConfig, raw, "hashtag")
+        raise ConfigError(f"config.toml 的 [accounts.{name}] 必须是表，实际是 {type(raw).__name__}")
+    cfg = _build(AccountConfig, raw, f"accounts.{name}")
+    if cfg.platform not in _SUPPORTED_PLATFORMS:
+        raise ConfigError(f"平台 {cfg.platform} 未实现（2.1 只支持 tiktok）")
+    return cfg
 
 
 def load_step_config(
     path: Path,
     step_name: str,
     config_cls: type[_T],
+    account: str | None = None,
 ) -> _T:
     """从 ``config.toml`` 的 ``[steps.<step_name>]`` 段构造配置对象。
 
     段不存在则全部用默认值（不是错误 —— 配置只需写要改的）。
 
-    :raises ConfigError: 段存在但字段非法
+    :param account: 账号名（``[accounts.<name>]`` 的 key）。``None`` ⇒ 用
+        ``default_account`` 指向的账号段。仅用于把账号级字段注入步骤配置。
+    :raises ConfigError: 段存在但字段非法 / 需要账号注入但账号缺配
     """
     payload = load_config(path)
     steps = payload.get("steps", {})
@@ -1065,20 +1110,28 @@ def load_step_config(
         raise ConfigError(
             f"config.toml 的 [steps.{step_name}] 必须是表，实际是 {type(raw).__name__}"
         )
-    # ⚠️ **hashtag 固定格从顶层 [hashtag].base 喂进来**（ADR-017 回填）——
-    # 固定格是**账号级策略**，不在某个步骤段里（换账号只改一处）。
-    # ⚠️ **步骤段显式写了 hashtag_base 就以步骤段为准**（便于单步临时覆盖）。
-    has_base_field = any(f.name == "hashtag_base" for f in fields(config_cls))  # type: ignore[arg-type]
-    if has_base_field and "hashtag_base" not in raw:
-        top = payload.get("hashtag", {})
-        if isinstance(top, dict) and "base" in top:
-            raw = {**raw, "hashtag_base": top["base"]}
+    # ⚠️ **账号级字段注入**（ADR-048 决策 6）：hashtag 固定格 + 词库路径
+    # 的唯一真源是 `[accounts.<active>]`（active = 显式 account 或 default_account）。
+    # - ``hashtag_base`` 注入给声明了该字段的 config_cls（copy/subcopy）
+    # - ``glossary_path`` 注入给声明了该字段的 config_cls（asr/subcopy）
+    # ⚠️ **步骤段显式写了就以步骤段为准**（便于单步临时覆盖）。
+    names = {f.name for f in fields(config_cls)}  # type: ignore[arg-type]
+    has_base_field = "hashtag_base" in names
+    has_glossary_field = "glossary_path" in names
+    need_base = has_base_field and "hashtag_base" not in raw
+    need_glossary = has_glossary_field and "glossary_path" not in raw
+    if need_base or need_glossary:
+        active = account if account is not None else load_default_account(path)
+        acct = load_account_config(path, active)
+        if need_base:
+            raw = {**raw, "hashtag_base": acct.hashtag_base}
+        if need_glossary:
+            raw = {**raw, "glossary_path": acct.glossary}
     # ⚠️ **切组参数单一来源 = [steps.grouping]**（任务五 / T68）——
     # 只注入 config_cls 声明了的字段，且**步骤段显式写过则以步骤段为准**
     # （便于单步临时覆盖；config.toml 已删掉各步骤段里的重复值）。
     grouping = steps.get("grouping")
     if step_name != "grouping" and isinstance(grouping, dict):
-        names = {f.name for f in fields(config_cls)}  # type: ignore[arg-type]
         grouping_fields = {
             "group_gap_seconds": "gap_seconds",
             "max_group_duration": "max_group_duration",

@@ -6,6 +6,38 @@
 # 必须人审（spec §4.1「业务规则外置 + 人工确认」）。
 # 代码里的 dataclass 只是**默认值**，本文件省略即用默认 —— 默认值只有一处真相。
 
+# ═══ 账号配置（ADR-048）══════════════════════════════════════════════
+# 账号 = 平台 × 地区（品类固定）。换账号 = 加一段 [accounts.<新账号>] +
+# 传 `--account 新账号`（或改 default_account），**代码 / prompt 零改动**。
+# ⚠️ 账号级策略**只在这里**：hashtag 固定格 / 发布位置 / 错峰槽位 / 每天上限 /
+#    风格默认值 / 词库路径指针 —— 不再散落在 [steps.*] 里。
+# ⚠️ 缺段硬报错（「未配置账号 <name>」），绝不静默回退到别的账号。
+# ⚠️ 字段省略即用 AccountConfig dataclass 默认值（默认值只有一处真相）：
+#    hashtag_base=[]（不拼固定格）· location=""（不填位置）·
+#    schedule_slots=("12:00","20:00") · max_per_day=1 · style="original" ·
+#    glossary="docs/standards/005-fabric-glossary.md" · language="zh"（3.0 预留）
+default_account = "tiktok_xys"
+
+[accounts.tiktok_xys]
+# 平台身份标识。2.1 只实现 tiktok，其他值加载即报「平台 <x> 未实现」
+platform = "tiktok"
+# 账号级 hashtag 固定格（ADR-017）。固定格**本地拼、绝不经过 LLM**，LLM 只填特有词 1 个
+hashtag_base = ["香云纱", "丝绸", "新加坡", "马来西亚"]
+# 发布位置（账号级）。空 = 不填位置。⚠️ **查询串用中文目标名**（位置联想是
+# 前缀匹配：英文别名召出的全是 POI 名、中文区域名压根不出现；中文查首条即「滨海湾」）
+location = "滨海湾"
+# 位置候选的期望显示文本（⚠️ 候选顺序会变 ⇒ 必须按显示文本锁定，匹配不上报错停）
+location_expect = "滨海湾"
+# 错峰定时时间槽（ADR-018 决策 4）：依次交替使用
+schedule_slots = ["12:00", "20:00"]
+# 每天最多排几条（账号级约束，ADR-018 决策 4：「一天一个」）
+max_per_day = 1
+# 风格默认值（包 E 消费；2.1 只建字段不接消费）
+style = "original"
+# 词库路径指针（唯一真源，不复制内容）—— 注入 asr / subcopy 的 glossary_path
+glossary = "docs/standards/005-fabric-glossary.md"
+# language = "zh"        # 3.0 多语言预留，2.1 不启用
+
 [steps.download]
 # 分片大小（字节）。ADR-004 决策 5：单片重试代价小，812MB ≈ 102 片
 chunk_bytes = 8388608
@@ -131,8 +163,7 @@ overlap_seconds = 15.0
 # 不固定种子 ⇒ 同一音频两次转写可能差 1–2 字、正词命中在 25/27 间波动。
 # 固定它才有可复现性（实测 3 个不同 seed 下 4 样本均稳定命中 25）。
 seed = 42
-# 术语表文档路径（STD-005）。**空字符串 = 只用内置基线表**
-glossary_path = "docs/standards/005-fabric-glossary.md"
+# 术语表路径不在此配 —— 由账号级 [accounts.<active>].glossary 注入（ADR-048）
 
 [steps.analyze]
 # A-2b LLM 理解（ADR-034）。**复用既有 MiniMax 客户端，不新增依赖**
@@ -538,16 +569,6 @@ freshness_15_to_30_days = 0.95
 freshness_7_to_15_days = 0.90
 freshness_under_7_days = 0.80
 
-[hashtag]
-# 账号级 hashtag 固定格（ADR-017「固定 5 格」回填，2026-12-14）。
-# ⚠️ **换账号改这里，代码/prompt 零改动** —— 固定格是**账号级策略**，
-#    不是某个步骤的参数（所以放在顶层，不在 [steps.*] 下）。
-# ⚠️ **固定格本地拼，绝不经过 LLM** —— 让模型抄必漏地域词
-#    （实测产出「四经绞罗/版型/省/女装」这种卖点词列表，缺地域词与宽泛词）。
-# ⇒ **LLM 只产出第 5 格「特有词」1 个**（提不出就空，不编造）。
-# V1 单账号（tiktok 东南亚香云纱店）；多账号时再扩 [accounts.<name>] 结构。
-base = ["香云纱", "丝绸", "新加坡", "马来西亚"]
-
 [steps.copy]
 # 环节 2.6 文案生成（ADR-016）。**0 豆级** —— 只调 MiniMax 文本
 # 判定链四级：smartedit lang → analysis._source 转写标记 → **转写文本本身**
@@ -631,8 +652,7 @@ reasoning_effort = "low"
 max_tokens = 8000
 # 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
 max_retry = 1
-# 术语表文档路径（STD-005）。"" = 用内置基线表
-glossary_path = "docs/standards/005-fabric-glossary.md"
+# 术语表路径不在此配 —— 由账号级 [accounts.<active>].glossary 注入（ADR-048）
 
 # ── 相邻组聚类（prompt §3.1 / §12.1）────────────────────────────
 # ⚠️ **粒度 = dense 话题单元**（ADR-035 决策 8.1，2026-12-13 改）——
@@ -687,9 +707,8 @@ preset = "veryfast"
 crf = 20
 
 [steps.upload]
-# 环节 5 上传准备（ADR-015）。**纯本地，零浏览器**
-# 目标账号。**幂等键的一半** —— 判重键 = (source_sha256, account)
-account = ""
+# 环节 5 上传准备（ADR-015）。**纯本地，零浏览器** —— 只放纯技术参数。
+# ⚠️ 账号级策略（目标账号 / 位置 / 错峰槽位 / 每天上限）已迁到 [accounts.<name>]（ADR-048）
 # 封面卡时长（秒）。**替换**原片前 N 秒，不是追加（ADR-014）
 cover_seconds = 0.5
 # 封面图文件名约定：`_packaged/<key><suffix>`
@@ -698,27 +717,11 @@ cover_image_suffix = ".cover.jpg"
 allow_reupload = false
 # 时长校验容差（秒）—— 烧帧产物与原片时长差超过此值即判失败
 duration_tolerance = 0.01
-# **错峰定时的时间槽**（ADR-018 决策 4）。依次交替使用，改值不改代码
-schedule_slots = ["12:00", "20:00"]
-# 每天最多排几条（ADR-018 决策 4：「一天一个」）
-max_per_day = 1
-# **发布 mode**（ADR-042 决策 2）
+# **发布 mode**（ADR-042 决策 2）—— 运行模式，不是账号策略 ⇒ 留在本段
 #   recheck（默认）= 选文件→填表→定时后**停在点发布前**，回显表单给人看
 #   auto             = AI 点发布（**必须人显式授权**：CLI 还要加 --confirm）
 # ⚠️ **auto 不是默认** —— 批量自动发布只在人明确要时才开（ADR-042「最可能错的地方」）
 mode = "recheck"
-# **发布位置**（账号级）。换账号改这里，代码零改动。
-#   空 = 不填位置（位置字段本身可选）
-#   填了 ⇒ 填表流程会在 caption + hashtag 之后、开关之前填位置（STD-009 §3.3）
-# ⚠️ **查询串用中文目标名**（2026-12-15 实测）：位置联想是「增量前缀匹配」，
-#   英文别名（"Marina Bay"）召出来的全是 POI 名（「滨海湾金沙酒店」…），
-#   **中文区域名「滨海湾」压根不出现**；用中文查 ⇒ 首条即「滨海湾」（连测 5 轮 5/5 稳定）
-location = "滨海湾"
-# **位置候选的期望显示文本**（⚠️ 必填才有确定落点）
-#   候选顺序会随相关性/热度变（实测同一查询，不同轮次首条不同）
-#   ⇒ 必须按**显示文本**锁定目标，不能取第一条
-#   匹配不上 ⇒ 报错停（绝不静默退化成第一条）
-location_expect = "滨海湾"
 
 [steps.gate]
 # **AI 质检自动放行判据**（「上传点发布」条件关口，2026-12-16 D-2）——

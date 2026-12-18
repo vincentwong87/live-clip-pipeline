@@ -254,8 +254,8 @@ def _dispatch(
             cfg,
             report,
             only_styles=only_styles,
-            # ⚠️ **账号级 hashtag 固定格**（ADR-017 回填）—— 顶层
-            # ``[hashtag].base`` 已由 load_step_config 灌进 cfg。
+            # ⚠️ **账号级 hashtag 固定格**（ADR-017/048）—— 由 load_step_config
+            # 从 [accounts.<active>].hashtag_base 灌进 cfg（active=default_account）。
             hashtag_base=cfg.hashtag_base,
         )
     if args.step == "match":

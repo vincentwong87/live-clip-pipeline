@@ -42,7 +42,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from liveclip.core.config import ConfigError, UploadConfig, load_step_config
+from liveclip.core.config import (
+    AccountConfig,
+    ConfigError,
+    UploadConfig,
+    load_account_config,
+    load_default_account,
+    load_step_config,
+)
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.hashing import file_sha256
 from liveclip.core.workspace import Workspace
@@ -57,11 +64,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="环节 5 发布（TikTok Studio，CDP 自动化）")
     parser.add_argument("--root", default="data", type=Path, help="落盘根目录（默认 data）")
     parser.add_argument("--session", required=True, help="场次 ID（如 20261207）")
-    parser.add_argument("--account", default=None, help="目标账号（覆盖 config）")
+    parser.add_argument(
+        "--account",
+        default=None,
+        help=(
+            "账号配置 key（``[accounts.<name>]``）—— 省略用顶层 default_account；"
+            "缺段硬报错（ADR-048）"
+        ),
+    )
     parser.add_argument(
         "--location",
         default=None,
-        help=("发布位置（覆盖 config 的 ``[steps.upload].location``）—— 给空串 = 不填位置"),
+        help=("发布位置（覆盖账号配置的 ``[accounts.<name>].location``）—— 给空串 = 不填位置"),
     )
     parser.add_argument("--config", default=Path("config.toml"), type=Path, help="配置文件路径")
     parser.add_argument(
@@ -128,16 +142,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg: UploadConfig = load_step_config(args.config, "upload", UploadConfig)
+        # ⚠️ **--account 语义升级为账号配置 key**（ADR-048 决策 3）：
+        # 不传用 default_account 兜底；缺段硬报错，绝不静默回退到别的账号。
+        account = args.account if args.account is not None else load_default_account(args.config)
+        account_cfg: AccountConfig = load_account_config(args.config, account)
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
-        return EXIT_USAGE
-
-    account = args.account if args.account is not None else cfg.account
-    if not account:
-        print(
-            "参数错误：必须给目标账号（--account 或 config 的 [steps.upload].account）",
-            file=sys.stderr,
-        )
         return EXIT_USAGE
 
     mode = args.mode or cfg.mode
@@ -145,10 +155,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"参数错误：mode={mode!r} 非法（只支持 {'/'.join(PUBLISH_MODES)}）", file=sys.stderr)
         return EXIT_USAGE
 
-    # ⚠️ **位置是账号级配置**（STD-009 §3.3）—— 换账号改 config，代码零改动。
-    # 空 = 不填位置（字段本身可选）。
-    location = args.location if args.location is not None else cfg.location
-    location_expect = cfg.location_expect
+    # ⚠️ **位置是账号级配置**（STD-009 §3.3 / ADR-048）—— 读 [accounts.<account>]。
+    # 空 = 不填位置（字段本身可选）；--location 仍可显式覆盖。
+    location = args.location if args.location is not None else account_cfg.location
+    location_expect = account_cfg.location_expect
 
     packaged_dir = ws.clips / "_packaged"
     items = _collect_items(packaged_dir, args.only, ws.ledger / "edited.json")
@@ -165,7 +175,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"参数错误：{exc}", file=sys.stderr)
         return EXIT_USAGE
 
-    print(f"mode = {mode}   账号 = {account}   条目数 = {len(items)}")
+    print(
+        f"mode = {mode}   账号 = {account}   位置 = {location or '(不填)'}   条目数 = {len(items)}"
+    )
     if mode == "auto" and not args.confirm:
         print(
             "⚠️ auto 模式但**没给 --confirm** —— 本次只跑到点发布前"
