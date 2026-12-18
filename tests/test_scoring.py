@@ -311,6 +311,8 @@ def test_grouping_params_injected_from_tmp_config(tmp_path: Path) -> None:
     """改 [steps.grouping] 三个值 ⇒ 三个步骤类读到同一组新值（不各自带默认值）。"""
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
+        'default_account = "t"\n'
+        "[accounts.t]\n"
         "[steps.grouping]\ngap_seconds = 33.0\nmax_group_duration = 45.0\nmin_selling_points = 2\n",
         encoding="utf-8",
     )
