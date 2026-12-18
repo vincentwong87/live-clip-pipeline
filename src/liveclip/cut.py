@@ -31,6 +31,10 @@ __all__ = [
 ]
 
 
+#: hybrid seek 的前置缓冲（秒）—— 粗跳时提前多少秒喂给解码器，再 output seeking 裁掉
+_SEEK_BUFFER_SECONDS = 1.0
+
+
 class CutError(RuntimeError):
     """切片失败。"""
 
@@ -104,13 +108,27 @@ def cut_range(
 
     dest.parent.mkdir(parents=True, exist_ok=True)
 
+    # ⚠️ **hybrid seek（2026-12-19 实测，prompt-03-dense-fix-and-cut-duration）**：
+    # 源是 ts 拼接直播流、容器 PTS 在分片边界有台阶。纯 input seeking
+    # （``-ss`` 在 ``-i`` 前）会把**视频**解码起点落到更早关键帧且不丢弃
+    # 负 PTS 旧帧 ⇒ 视频时长放大（实测 [385.931, 399.779) 13.85s → 34.13s /
+    # 1018 帧 vs 415），音频却正确；纯 output seeking 时长正确但要从头解码
+    # （2280s 处单段 57.9s，不可接受）。
+    # ⇒ 先 input seeking 粗跳到 ``start - 缓冲``，再用 output seeking ``-ss 缓冲``
+    # 精裁 + ``-t`` 定时长：实测 buf=0.5/1.0/2.0 均把时长拉回期望（13.867s），
+    # 耗时与 input seeking 同量级（0.44–2.3s），音频解码 md5 与 output seeking
+    # 完全一致。取证见 data/spike/cut-duration/FINDINGS.md。
+    lead = max(0.0, start - _SEEK_BUFFER_SECONDS)
+    skip = min(_SEEK_BUFFER_SECONDS, start)
     args = [
         "-ss",
-        f"{start:.3f}",
-        "-t",
-        f"{end - start:.3f}",
+        f"{lead:.3f}",
         "-i",
         str(source),
+        "-ss",
+        f"{skip:.3f}",
+        "-t",
+        f"{end - start:.3f}",
     ]
     if reencode:
         # ⚠️ **统一 CFR 30fps + 归一化像素宽高比**（2026-12-17 真跑实锤）——

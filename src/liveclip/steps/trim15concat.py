@@ -66,8 +66,12 @@ TRIMMED_DIR_REL = "trimmed"
 # ── dense 风格挑句口径（包 E / 2026-12-18 定案）─────────────────────────
 #: 单气口时长上限（秒）—— 超长气口跳过（dense 要短平快）
 _DENSE_MAX_SENTENCE_SECONDS = 15.0
-#: 每组最少 / 最多含卖点气口数（不足 3 → 跳过该组，不猜）
-_DENSE_MIN_SENTENCES = 3
+#: 每组最少 / 最多含卖点气口数
+#: ⚠️ 2026-12-19 放宽：**≥1 个含卖点气口即出片**（原 3 → 1）。取证 2 已证
+#: 「一句多卖点」是常态（句 156 一句含 4+ 卖点），硬凑 3 个独立气口会把
+#: 卖点集中在 1–2 个气口的组全跳过（包 E 真跑 11/40 = 27.5%）。主判据是
+#: 「拼到 ≥18s」，气口数降为次要判据。
+_DENSE_MIN_SENTENCES = 1
 _DENSE_MAX_SENTENCES = 6
 #: 目标总时长（秒）—— 预留 ~20% smartedit 缩水余量（实测约 19–23%）
 _DENSE_TARGET_SECONDS = 18.0
@@ -110,9 +114,10 @@ def _dense_pick_sentences(
     2. 含卖点 = :func:`liveclip.trim15.match_level` 两级判据（复用，不重写）；
     3. 句时长 ``<= 15s``（超长气口跳过）；
     4. 非半截句（句末须有句末标点）；
-    5. 按时间升序取 3~6 个，满 6 或（已满 3 且）总时长 ≥18s 即停；不足 3 → 空；
+    5. 按时间升序取 1~6 个，满 6 或（已满 1 且）总时长 ≥18s 即停；不足 1 → 空；
+       拼接不足 18s 时仍产出并标 ``short_of_target``（不是「凑不够就跳过」）；
     6. 句 ``(start, end)`` 即切段区间（已是 B-3 换算后的容器轴，不再换算）；
-    7. clamp 到组区间（``e - s >= 0.5`` 才留），clamp 后不足 3 个 → 空。
+    7. clamp 到组区间（``e - s >= 0.5`` 才留），clamp 后不足 1 个 → 空。
     """
     words = tuple(getattr(group, "selling_points", ()) or ())
     if not words:
@@ -142,6 +147,7 @@ def _dense_pick_sentences(
         total += max(0.0, end - start)
         if len(picked) >= _DENSE_MAX_SENTENCES:
             break
+        # ≥1 个含卖点气口即可出片（主判据 = 拼到 ≥18s；满 6 或满 1 且 ≥18s 即停）
         if len(picked) >= _DENSE_MIN_SENTENCES and total >= _DENSE_TARGET_SECONDS:
             break
     if len(picked) < _DENSE_MIN_SENTENCES:
@@ -328,7 +334,7 @@ def run(
                 report.warning(
                     "trim15concat",
                     f"group{style_index:02d}",
-                    "组内无 ≥3 个含卖点气口 —— 跳过（不猜）",
+                    "组内无含卖点完整气口（≤15s 非半截句）—— 跳过（不猜）",
                 )
                 skipped += 1
                 continue

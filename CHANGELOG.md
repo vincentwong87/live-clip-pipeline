@@ -4,6 +4,9 @@
 > 为什么 → ADR；我怎么错了 → `.workbuddy/memory/` 工作日志；待拍板 → `docs/README.md`。
 > 单日条目 >8 条 → 合并成功能级描述，不逐文件罗列。
 
+## 2026-12-19
+- **2.1 dense 挑句判据放宽 + 切段放大修复（03，prompt-03-dense-fix-and-cut-duration）**：① `trim15concat._dense_pick_sentences` 最少气口数 3→1（满 6 或满 1 且 ≥18s 停，不足仍标 `short_of_target`；真跑 dense 成片 11/40 → 30/40（跳过 10 = 超长气口 7 / 半截句 2 / 两者兼有 1））；② `cut_range` 改 hybrid seek（`-ss start-1.0 -i src -ss 1.0 -t D`）—— 纯 input seeking 在 ts 拼接 PTS 台阶处视频多带旧帧（13.85s→34.13s/1018 帧），output seeking 正确但 2280s 处单段 57.9s；hybrid 时长回 13.867s / 耗时 0.67s；取证见 `data/spike/cut-duration/FINDINGS.md`；original 回归 39/39 组时长回到请求区间（修复前 13 组放大，最甚 g37 402.9s→54.2s），g3/g24 切点转写对齐 transcript delta 0.00s。
+
 ## 2026-12-18
 - **2.1 包 E：dense 风格（含卖点气口整段挑句）+ style 归类纠错（03，ADR-048 修订）**：`Trim15ConcatConfig.style`（original/dense 默认 original）；`trim15concat` dense 分支按 `group.selling_points` 全集 + `match_level` 两级判据筛「≤15s 且非半截句」气口，3~6 句凑 ≥18s（不足 3 跳过），trim_report 留 `style`/`picked_sentences`/`selling_points_hit`/`picked_seconds`/`short_of_target`；`AccountConfig` 删 `style`（移入 `[steps.trim15concat].style`）；`run_step`/`run_batch` 加 `--style` 覆盖。真跑见 `data/spike/dense/impl/FINDINGS.md`。
 - **2.1 包 D 账号配置收敛（03，ADR-048）**：新增 `AccountConfig` + `load_account_config`（缺段硬报错「未配置账号 <name>」、platform 非 tiktok 报「平台 <x> 未实现」）+ `load_default_account`；7 个账号级字段迁入 `[accounts.<name>]`（删 `[hashtag]`、`UploadConfig` 5 字段、步骤级 `glossary_path`×2，`HashtagConfig`/`load_hashtag_config` 删除）；`load_step_config(..., account=)` 把 `hashtag_base`/`glossary_path` 从账号段注入；`run_publish`/`run_upload_prepare` 的 `--account` 升级为账号配置 key（不传用 `default_account` 兜底）。
