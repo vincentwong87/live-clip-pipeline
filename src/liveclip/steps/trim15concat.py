@@ -81,6 +81,10 @@ _DENSE_MIN_SENTENCES = 1
 _DENSE_MAX_SENTENCES = 6
 #: 目标总时长（秒）—— 预留 ~20% smartedit 缩水余量（实测约 19–23%）
 _DENSE_TARGET_SECONDS = 18.0
+#: 成片总时长下限（秒）—— 对齐 B-2 `[steps.package].min_final_duration_seconds=15`
+#: （2026-12-19）：挑句层总时长 <15s 必被 package 判 dropped（白花 8 豆/组）⇒
+#: 直接跳过不出片。与 short_of_target(<18s) 不冲突：15–18s 仍产出并标注。
+_DENSE_MIN_OUT_SECONDS = 15.0
 #: 句末标点（半截句判据：去空白后末字符须在此集合内才保留）
 _SENTENCE_END_CHARS = "。！？；….!?;"
 
@@ -125,7 +129,8 @@ def _dense_pick_sentences(
        拼接不足 18s 时仍产出并标 ``short_of_target``（不是「凑不够就跳过」）；
     6. 句 ``(start, end)`` 即切段区间（已是 B-3 换算后的容器轴，不再换算）；
     7. 组边界**吸附**：气口与组区间有交集且组内占比 ≥50% ⇒ 整段用（不 clamp）；
-       否则丢弃；吸附后不足 1 个 → 空。
+       否则丢弃；吸附后不足 1 个 → 空；
+    8. 吸附后 parts 总时长 ``< 15.0s`` → 空（对齐 B-2 成片下限，防产出必 dropped 的组）。
     """
     words = tuple(getattr(group, "selling_points", ()) or ())
     if not words:
@@ -179,6 +184,10 @@ def _dense_pick_sentences(
     if len(kept) < _DENSE_MIN_SENTENCES:
         return _DensePick(parts=(), selling_points_hit=())
     parts = [(start, end) for start, end, _text in kept]
+
+    # ⚠️ 对齐 B-2：总时长 <15s 必被 package 判 dropped ⇒ 挑句层直接跳过（省豆）
+    if sum(e - s for s, e in parts) < _DENSE_MIN_OUT_SECONDS:
+        return _DensePick(parts=(), selling_points_hit=())
 
     # ⚠️ 命中卖点只按**实际保留的气口**算（吸附丢弃的不算，否则成片没这段却报命中）
     hit: list[str] = []
@@ -353,7 +362,7 @@ def run(
                 report.warning(
                     "trim15concat",
                     f"group{style_index:02d}",
-                    "组内无合格含卖点完整气口（密度/半截句/跨组吸附过滤后为空）—— 跳过（不猜）",
+                    "组内无合格含卖点完整气口（密度/半截句/跨组吸附/总时长<15s 过滤后为空）—— 跳过（不猜）",
                 )
                 skipped += 1
                 continue
