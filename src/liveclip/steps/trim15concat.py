@@ -63,9 +63,15 @@ __all__ = ["TRIMMED_DIR_REL", "run"]
 #: 精剪成片的落盘子目录（选片目录内）。
 TRIMMED_DIR_REL = "trimmed"
 
-# ── dense 风格挑句口径（包 E / 2026-12-18 定案）─────────────────────────
-#: 单气口时长上限（秒）—— 超长气口跳过（dense 要短平快）
-_DENSE_MAX_SENTENCE_SECONDS = 15.0
+# ── dense 风格挑句口径（包 E / 2026-12-18 定案；2026-12-19 密度过滤+吸附）──
+#: 气口级卖点密度下限（distinct 卖点数 / 气口时长）—— 平均 10s 不足 1 个卖点
+#: 即过滤。**替代原「单气口 ≤15s」一刀切**（取证 2 已证「一句多卖点」的超长
+#: 气口是常态，≤15s 会把含 4+ 卖点的长气口整句丢掉）。
+_DENSE_MIN_DENSITY = 0.10
+#: 跨组气口吸附阈值：组内交集占该气口时长 ≥50% ⇒ 整段用（不 clamp 成碎片）；
+#: 否则丢弃（该气口主体属于别的组）。**替代原硬 clamp** —— 硬 clamp 会把跨组
+#: 气口切成碎片（实测 group36 4.11s 气口 clamp 后只剩 0.69s）。
+_GROUP_OVERLAP_KEEP_RATIO = 0.5
 #: 每组最少 / 最多含卖点气口数
 #: ⚠️ 2026-12-19 放宽：**≥1 个含卖点气口即出片**（原 3 → 1）。取证 2 已证
 #: 「一句多卖点」是常态（句 156 一句含 4+ 卖点），硬凑 3 个独立气口会把
@@ -77,15 +83,14 @@ _DENSE_MAX_SENTENCES = 6
 _DENSE_TARGET_SECONDS = 18.0
 #: 句末标点（半截句判据：去空白后末字符须在此集合内才保留）
 _SENTENCE_END_CHARS = "。！？；….!?;"
-#: clamp 后最短保留段（秒）—— 与 original 分支一致
-_MIN_PART_SECONDS = 0.5
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _DensePick:
     """dense 挑句结果。
 
-    :param parts: 选中气口的切段区间（容器轴绝对秒，已 clamp 到组区间）
+    :param parts: 选中气口的切段区间（容器轴绝对秒；跨组气口按吸附规则整段保留，
+        可能略超出组区间）
     :param selling_points_hit: 被选中气口命中的卖点词（组内卖点全集子集，保序）
     """
 
@@ -112,12 +117,15 @@ def _dense_pick_sentences(
 
     1. 卖点词全集 = ``group.selling_points``（**不是 Top3**）；
     2. 含卖点 = :func:`liveclip.trim15.match_level` 两级判据（复用，不重写）；
-    3. 句时长 ``<= 15s``（超长气口跳过）；
+    3. 气口级卖点密度 ``distinct 卖点数 / 气口时长 >= 0.10``（2026-12-19 起替代
+       「≤15s」上限；distinct 命中数同按 :func:`match_level` 口径，同一卖点重复
+       命中只算 1；分母是气口完整时长 ``end - start``）；
     4. 非半截句（句末须有句末标点）；
     5. 按时间升序取 1~6 个，满 6 或（已满 1 且）总时长 ≥18s 即停；不足 1 → 空；
        拼接不足 18s 时仍产出并标 ``short_of_target``（不是「凑不够就跳过」）；
     6. 句 ``(start, end)`` 即切段区间（已是 B-3 换算后的容器轴，不再换算）；
-    7. clamp 到组区间（``e - s >= 0.5`` 才留），clamp 后不足 1 个 → 空。
+    7. 组边界**吸附**：气口与组区间有交集且组内占比 ≥50% ⇒ 整段用（不 clamp）；
+       否则丢弃；吸附后不足 1 个 → 空。
     """
     words = tuple(getattr(group, "selling_points", ()) or ())
     if not words:
@@ -131,12 +139,18 @@ def _dense_pick_sentences(
         # 只认与该组区间有交集的气口（组外/别组的句子不拿）；跨边界由下方 clamp 防御
         if end <= group_start or start >= group_end:
             continue
-        if end - start > _DENSE_MAX_SENTENCE_SECONDS:
-            continue
         text = str(sentence.text)
         if not _is_complete_sentence(text):
             continue
-        if not any(match_level(word, text) > 0 for word in words):
+        duration = end - start
+        if duration <= 0:
+            continue
+        distinct_hit = sum(1 for word in words if match_level(word, text) > 0)
+        if distinct_hit == 0:
+            # 原「含卖点」判据（语义不变）
+            continue
+        if distinct_hit / duration < _DENSE_MIN_DENSITY:
+            # 气口级密度过滤（替代 ≤15s 上限）
             continue
         candidates.append((start, end, text))
 
@@ -153,20 +167,25 @@ def _dense_pick_sentences(
     if len(picked) < _DENSE_MIN_SENTENCES:
         return _DensePick(parts=(), selling_points_hit=())
 
-    parts: list[tuple[float, float]] = []
-    for start, end, _text in picked:
-        s = max(start, group_start)
-        e = min(end, group_end)
-        if e - s >= _MIN_PART_SECONDS:
-            parts.append((s, e))
-    if len(parts) < _DENSE_MIN_SENTENCES:
+    kept: list[tuple[float, float, str]] = []
+    for start, end, text in picked:
+        overlap = min(end, group_end) - max(start, group_start)
+        if overlap <= 0:
+            continue
+        # 气口主体在组内（≥50%）→ 整段用（保留完整气口，不 clamp 成碎片）
+        if overlap / (end - start) >= _GROUP_OVERLAP_KEEP_RATIO:
+            kept.append((start, end, text))
+        # 否则丢弃（该气口主要属于别的组）
+    if len(kept) < _DENSE_MIN_SENTENCES:
         return _DensePick(parts=(), selling_points_hit=())
+    parts = [(start, end) for start, end, _text in kept]
 
+    # ⚠️ 命中卖点只按**实际保留的气口**算（吸附丢弃的不算，否则成片没这段却报命中）
     hit: list[str] = []
     for word in words:
         if word in hit:
             continue
-        if any(match_level(word, text) > 0 for _s, _e, text in picked):
+        if any(match_level(word, text) > 0 for _s, _e, text in kept):
             hit.append(word)
     return _DensePick(parts=tuple(parts), selling_points_hit=tuple(hit))
 
@@ -334,7 +353,7 @@ def run(
                 report.warning(
                     "trim15concat",
                     f"group{style_index:02d}",
-                    "组内无含卖点完整气口（≤15s 非半截句）—— 跳过（不猜）",
+                    "组内无合格含卖点完整气口（密度/半截句/跨组吸附过滤后为空）—— 跳过（不猜）",
                 )
                 skipped += 1
                 continue
