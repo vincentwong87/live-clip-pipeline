@@ -605,7 +605,6 @@ class AccountConfig:
     :param location_expect: **位置候选的期望显示文本**。空 = 退回取第一条
     :param schedule_slots: **错峰定时的时间槽**（``HH:MM``），依次交替使用
     :param max_per_day: 每天最多排几条（账号级约束）
-    :param style: 风格默认值（包 E 消费；2.1 只建字段不接消费）
     :param glossary: 词库**路径指针**（唯一真源，不复制内容；ADR-046/048）。
         经 ``load_step_config`` 注入声明了 ``glossary_path`` 的步骤
     :param language: 3.0 多语言预留，2.1 不启用（只建字段不接消费）
@@ -617,7 +616,6 @@ class AccountConfig:
     location_expect: str = ""
     schedule_slots: tuple[str, ...] = ("12:00", "20:00")
     max_per_day: int = 1
-    style: str = "original"
     glossary: str = "docs/standards/005-fabric-glossary.md"
     language: str = "zh"
 
@@ -788,6 +786,10 @@ class Trim15ConcatConfig:
     :param preset: ffmpeg 编码预设
     :param crf: ffmpeg 质量参数
     :param reencode: True = 重编码（GOP 对齐可靠，RES-023 §2.3 实测必须）
+    :param style: **剪辑风格**（ADR-048 修订 2026-12-18）—— ``original`` =
+        Top3×15s 滑窗（默认）；``dense`` = 含卖点气口整段。⚠️ 属**本次需求级**
+        （和 ``mode`` 同构），不是账号策略 ⇒ 放步骤配置不放 ``[accounts.*]``。
+        只支持这两档，非法值在消费处硬报错。
     """
 
     enabled: bool = True
@@ -800,6 +802,7 @@ class Trim15ConcatConfig:
     preset: str = "veryfast"
     crf: int = 20
     reencode: bool = True
+    style: str = "original"
 
 
 @dataclass(frozen=True, slots=True)

@@ -189,6 +189,16 @@ def build_parser() -> argparse.ArgumentParser:
             "影响 download 并发 / asr 分片长度 / ffmpeg 预设"
         ),
     )
+    parser.add_argument(
+        "--style",
+        choices=["original", "dense"],
+        default=None,
+        help=(
+            "**trim15concat 剪辑风格覆盖**（ADR-048 修订 2026-12-18）—— "
+            "original=Top3×15s 滑窗；dense=含卖点气口整段。"
+            "不传 ⇒ 不透传，交给 run_step 读 config [steps.trim15concat].style"
+        ),
+    )
     return parser
 
 
@@ -729,6 +739,20 @@ def _recut_tail(
     if _match_mode(args.config) == "manual" and not args.apply_labels:
         match_gate = GATE_MATCH_LABEL
 
+    trim15_argv = [
+        "scripts/run_step.py",
+        "trim15concat",
+        "--root",
+        root,
+        "--config",
+        config,
+        "--session",
+        session,
+    ]
+    # --style 只在显式传了才透传（不带参 ⇒ 交给 run_step 读 config）
+    if getattr(args, "style", None):
+        trim15_argv += ["--style", args.style]
+
     return [
         (
             STEP_RECUT_CANDIDATES,
@@ -790,16 +814,7 @@ def _recut_tail(
         ),
         (
             STEP_TRIM15CONCAT,
-            [
-                "scripts/run_step.py",
-                "trim15concat",
-                "--root",
-                root,
-                "--config",
-                config,
-                "--session",
-                session,
-            ],
+            trim15_argv,
             "",
             [
                 segments / "analysis_llm.json",

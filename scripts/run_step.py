@@ -123,6 +123,16 @@ def build_parser() -> argparse.ArgumentParser:
             "影响 download 并发 / asr 分片长度 / ffmpeg 预设"
         ),
     )
+    parser.add_argument(
+        "--style",
+        choices=["original", "dense"],
+        default=None,
+        help=(
+            "**trim15concat 步骤专用**：剪辑风格覆盖（ADR-048 修订 2026-12-18）—— "
+            "original=Top3×15s 滑窗；dense=含卖点气口整段。不传 ⇒ 读 config 的 "
+            "[steps.trim15concat].style"
+        ),
+    )
     return parser
 
 
@@ -169,6 +179,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
+
+    # ── --style 覆盖（仅 trim15concat；不传 ⇒ 读 config）──────────────
+    if args.step == "trim15concat" and args.style is not None:
+        cfg = replace(cfg, style=args.style)
 
     # ── tier 覆盖旋钮（CLI > 环境变量 > 自动探测 > config）──────────
     # config.toml 的现有值作为 mid/high 基线；low 档才降 ASR 片长 + 换预设。

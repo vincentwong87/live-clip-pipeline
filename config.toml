@@ -5,16 +5,17 @@
 # **阈值全部外置到这里**（ADR-011 决策 3）：改这些值等于改业务判据，
 # 必须人审（spec §4.1「业务规则外置 + 人工确认」）。
 # 代码里的 dataclass 只是**默认值**，本文件省略即用默认 —— 默认值只有一处真相。
+# 剪辑风格属**本次需求级**（与 mode 同构）—— 落 `[steps.trim15concat].style`，不在账号段。
 
 # ═══ 账号配置（ADR-048）══════════════════════════════════════════════
 # 账号 = 平台 × 地区（品类固定）。换账号 = 加一段 [accounts.<新账号>] +
 # 传 `--account 新账号`（或改 default_account），**代码 / prompt 零改动**。
 # ⚠️ 账号级策略**只在这里**：hashtag 固定格 / 发布位置 / 错峰槽位 / 每天上限 /
-#    风格默认值 / 词库路径指针 —— 不再散落在 [steps.*] 里。
+#    词库路径指针 —— 不再散落在 [steps.*] 里。
 # ⚠️ 缺段硬报错（「未配置账号 <name>」），绝不静默回退到别的账号。
 # ⚠️ 字段省略即用 AccountConfig dataclass 默认值（默认值只有一处真相）：
 #    hashtag_base=[]（不拼固定格）· location=""（不填位置）·
-#    schedule_slots=("12:00","20:00") · max_per_day=1 · style="original" ·
+#    schedule_slots=("12:00","20:00") · max_per_day=1 ·
 #    glossary="docs/standards/005-fabric-glossary.md" · language="zh"（3.0 预留）
 default_account = "tiktok_xys"
 
@@ -32,8 +33,6 @@ location_expect = "滨海湾"
 schedule_slots = ["12:00", "20:00"]
 # 每天最多排几条（账号级约束，ADR-018 决策 4：「一天一个」）
 max_per_day = 1
-# 风格默认值（包 E 消费；2.1 只建字段不接消费）
-style = "original"
 # 词库路径指针（唯一真源，不复制内容）—— 注入 asr / subcopy 的 glossary_path
 glossary = "docs/standards/005-fabric-glossary.md"
 # language = "zh"        # 3.0 多语言预留，2.1 不启用
@@ -684,6 +683,9 @@ rate_limit_backoff_seconds = 60.0
 
 [steps.trim15concat]
 # 阶段 2 · 形态侧：**组内 Top3 卖点 × 15s 精剪 + concat**（ADR-028 转正 / ADR-044）
+#
+# 剪辑风格（ADR-048 修订 2026-12-18）：original=Top3×15s 滑窗；dense=含卖点气口整段
+style = "original"
 #
 # ⚠️ **切组参数（gap / max_group_duration / min_selling_points）统一在
 # [steps.grouping]** —— 本段不再重复写（任务五收敛；注入由 load_step_config 完成）。
