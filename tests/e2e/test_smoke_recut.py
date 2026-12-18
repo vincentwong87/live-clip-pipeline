@@ -56,7 +56,7 @@ def _kaipai_trap_guard() -> Iterator[None]:
 
 @pytest.fixture
 def fixture(tmp_path: Path, ffmpeg_path: str) -> SmokeFixture:
-    """造一个完整的 smoke 场次（临时 data 根 + 真实 config.toml）。"""
+    """造一个完整的 smoke 场次（临时 data 根 + 真实 config.toml 副本 + smoke_account 账号段）。"""
     root = tmp_path / "data"
     repo_root = Path(__file__).resolve().parents[2]
     config = repo_root / "config.toml"

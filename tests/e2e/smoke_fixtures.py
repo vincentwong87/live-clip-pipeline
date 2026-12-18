@@ -29,6 +29,7 @@ recut/<session>/match/match_result.json ← 匹配结果（params.mode 必填！
 from __future__ import annotations
 
 import subprocess
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -190,12 +191,27 @@ def build_fixture(
     """造一个完整的 smoke 场次。
 
     :param root: ``data`` 根目录
-    :param config: config.toml 路径（原样用，不改）
+    :param config: 仓库 config.toml 路径（只读 —— 复制到临时目录并追加
+        ``[accounts.smoke_account]`` 后给子进程用）
     :param ffmpeg_path: imageio-ffmpeg 的二进制路径
     :param video_duration: 源视频时长
     :param group_start: 组起始绝对秒
     :param group_end: 组结束绝对秒
     """
+    # 临时 config 副本：真实 config.toml + 测试专用账号段
+    # （ADR-048：``--account`` 必须是 ``[accounts.<name>]`` 配置 key，缺段硬报错 EXIT_USAGE）
+    config_text = config.read_text(encoding="utf-8")
+    loaded_accounts = tomllib.loads(config_text).get("accounts", {})
+    accounts = loaded_accounts if isinstance(loaded_accounts, dict) else {}
+    if "smoke_account" not in accounts:
+        config_text = (
+            config_text.rstrip("\n")
+            + "\n\n# e2e 临时账号（ADR-048：--account 必须是 [accounts.<name>] 配置 key）\n"
+            + '[accounts.smoke_account]\nplatform = "tiktok"\n'
+        )
+    fixture_config = root.parent / "config.smoke.toml"
+    fixture_config.write_text(config_text, encoding="utf-8")
+
     # 临时款图库 —— cover 的商品图来源（不打桩就会读真实 data/cache/feishu_img）
     gallery_dir = root / "cache" / "feishu_img"
     gallery_dir.mkdir(parents=True, exist_ok=True)
@@ -205,7 +221,7 @@ def build_fixture(
     fixture = SmokeFixture(
         root=root,
         session=SESSION,
-        config=config,
+        config=fixture_config,
         group_start=group_start,
         group_end=group_end,
         gallery_dir=gallery_dir,

@@ -272,7 +272,10 @@ def build_timeline(raw_path: Path, parts_dir: Path, out_path: Path) -> Timeline:
             codec = audio.codec_context
             sample_rate = int(codec.sample_rate or getattr(audio, "rate", 0) or 0)
             samples_per_frame = int(getattr(codec, "frame_size", 0) or 0)
-            time_base = float(audio.time_base)
+            raw_tb = audio.time_base
+            if raw_tb is None:
+                raise TimelineBuildError(f"raw 音频流缺 time_base：{raw_path}")
+            time_base = float(raw_tb)
             pts_list: list[float] = []
             for frame in container.decode(audio):
                 if frame.pts is None:
