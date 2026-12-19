@@ -3,6 +3,9 @@
 > 规则：一天一段，只写「改了什么」+ 指针。为什么 → ADR；证据 → RES；待拍板 → `docs/README.md`；过程细节 → `.workbuddy/memory/` 日志。
 > 只保留对主线有影响的事项，一条一行。
 
+## 2026-12-20
+- **2.1 库外组放行出片 + 成片下限 15→3s（03，prompt-03-dense-out-of-library-release）**：`run_package._matched_skus` 放行 `out_of_library`（款号记「待确认」占位，B-5），`manual_pending` 仍跳过；`package.py` 三处 `min_final_duration` 默认 15→3s + `config.toml` `[steps.package].min_final_duration_seconds` 15→3（运行时真源，02 授权同步改）+ `PackageConfig` 默认同步；挑句层 15s 地板不动。dry-run：待处理 2 条（g04 confirmed + g07 待确认）。3 条旧单测按旧默认写的红 → proposal 交 04（03 未碰 tests）。
+
 ## 2026-12-19
 - **2.1 词库迭代闭环首跑（03，prompt-03-glossary-iterate）**：apply CLI 收词 23 个（asr_mapping 2：中缎→重缎、并裂→冰裂；term 21 个新增+强类分类，其中 15 个按清单正词经 edit --word 落库、6 个词面一致走 confirm）+ reject 其余 97 个 pending；STD-005 +21 行、台账 +141 条；重跑 dense scoring 未命中词 122→103 唯一（128→108 次），「中缎」消失、15 个新词命中、6 个正词（金线提花/泡泡设计/不挑身材/敦煌元素/西域元素/骆驼元素）因原话是变体未命中。取证 `data/spike/dense/glossary-iterate/FINDINGS.md`。
 - **2.1 dense 选片打分 A 方案（03，prompt-03-dense-scoring-a-impl）**：抽公共模块 `src/liveclip/dense_anchor.py`（卖点锚定子句纯计算，trim15concat 与 scoring 共用同一套规则）；`scoring` 加 `style` 分支（dense：`duration_fit` 看「dense 精剪预估时长」= 保留子句总时长，分段配置化 `[steps.scoring].dense_duration_*`；original 一字未改）；`scripts/run_step.py` / `scripts/run_batch.py` 的 `--style` 同时透传 scoring。验收：dense Top7 ≥15s 组 1/7→5/7（g04/g09/g08/g26/g07/g03/g31，与 scoring-ab 取证逐组一致），original 输出与改前逐字节一致，g8 复现 19.318s 不变。

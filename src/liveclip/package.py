@@ -613,7 +613,7 @@ def package_clip(
     wait_timeout: float = 600.0,
     raw_clip: Path | None = None,
     ledger_writer: Any = None,
-    min_final_duration: float = 15.0,
+    min_final_duration: float = 3.0,
 ) -> PackageResult:
     """包装一条切片。
 
@@ -656,7 +656,9 @@ def package_clip(
     :param min_final_duration: **成片时长下限（秒，2.1 B-2）** —— 成片实测
         时长低于此值判异常 **直接丢弃**（返回 ``status="dropped"``，不记账、
         不产出、不停批）；``<= 0`` 关闭该校验。⚠️ 与 prescreen P3 / preselect R6
-        是不同阶段的判据，各自独立
+        是不同阶段的判据，各自独立。
+        2026-12-20 由 15s 改为 3s：只兜「完全不可用」废片，卡在剪辑前
+        （挑句层 ``_DENSE_MIN_OUT_SECONDS=15s``，B-2）
     :raises PackageError: 任一步失败
     """
     if not clip.exists():
@@ -794,7 +796,7 @@ def _finalize_package(
     ledger_writer: Any,
     session_id: str | None,
     task_ids: tuple[str, ...],
-    min_final_duration: float = 15.0,
+    min_final_duration: float = 3.0,
 ) -> PackageResult:
     """**成片落地那一步**：时长下限校验 → 拷贝 → 可选标题覆盖 → 写 meta → 记账。
 
@@ -1103,7 +1105,7 @@ def package_many(
     template_material_id: str | None = None,
     wait_timeout: float = 600.0,
     ledger_path: Path | None = None,
-    min_final_duration: float = 15.0,
+    min_final_duration: float = 3.0,
 ) -> list[PackageResult]:
     """**顺序**包装多条（ADR-013 决策 6 Step 6：不并发）。
 
@@ -1112,7 +1114,8 @@ def package_many(
         False 时继续下一条
     :param ledger_path: 台账文件路径。给了就在成功后写进去
     :param min_final_duration: 成片时长下限（秒，2.1 B-2）—— 透传 ``package_clip``；
-        低于下限的成片返回 ``dropped``（照常 append 进结果、**不停批**）
+        低于下限的成片返回 ``dropped``（照常 append 进结果、**不停批**）。
+        2026-12-20 由 15s 改为 3s：只兜废片，卡在剪辑前（挑句层 15s）
     """
     writer = _make_ledger_writer(ledger_path) if ledger_path else None
 

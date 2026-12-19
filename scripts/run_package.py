@@ -474,7 +474,7 @@ def _load_items_from_recut(
     | ``clip`` | ``<recut>/trimmed/group<NN>_精剪.mp4``（精剪成片，ADR-044 步骤序）→ 缺失时回落 ``<recut>/group<NN>_素材.mp4``（粗剪素材） |
     | ``ledger_key`` | ``<session>@<start:.3f>`` —— **与 ``run_cover.py`` 同口径** |
     | ``style_index`` | 组号（= ``quality_score.json`` 的 ``group_id``） |
-    | ``style_code`` | ``match/match_result.json`` 里 ``confirmed`` 的款号 —— **回绑** |
+    | ``style_code`` | ``match/match_result.json`` 里 ``confirmed`` 的款号 —— **回绑**；``out_of_library`` 记「待确认」占位（B-5）；``manual_pending`` 跳过 |
     | ``title`` / ``subtitle`` | 空 —— **不动画面**（用户 2026-12-08 定） |
 
     ⚠️ **款号回绑**（ADR-038 的 ``manual``/``llm`` 两档产出落在这里）：
@@ -541,10 +541,14 @@ def _load_items_from_recut(
         sku = skus.get(group_id, "")
         # 多款号 sku（斜杠分隔）照常出片记账，1.0 口径（plan §6.7 B-4，2026-12-19 定案）。
         # 未来若要「账本款号唯一」再在此处加拦截，触发条件 = 下游选品/上架依赖单一款号。
-        # ⚠️ **出片候选集 = match confirmed ∧ dedup kept**（prompt-03-v2-wrapup 任务三 /
-        # T68）：没有 confirmed 款号（含被同款去重丢弃的组）⇒ 不出片。
+        # ⚠️ **出片候选集 = match（confirmed ∪ out_of_library）∧ dedup kept**
+        # （prompt-03-v2-wrapup 任务三 / T68；2026-12-20 B-5 放行库外组）：
+        #   - confirmed ⇒ 用匹配款号；
+        #   - out_of_library ⇒ 照常出片，款号记「待确认」占位、事后补（B-5）；
+        #   - manual_pending 等 ⇒ 维持人工关口不绕过（ADR-047）⇒ 跳过；
+        #   - 被同款去重丢弃的组 ⇒ 跳过。
         if not sku:
-            print(f"⏭ 跳过 group{group_id:02d}：不在出片候选集（match 无 confirmed 款号）")
+            print(f"⏭ 跳过 group{group_id:02d}：不在出片候选集（match 未放行款号）")
             continue
         out.append(
             {
@@ -675,8 +679,9 @@ def _apply_visual_description_as_subtitle(items: list[dict[str, object]]) -> Non
 def _matched_skus(recut_dir: Path) -> dict[int, str]:
     """读匹配结果 → ``{组号: 款号}``。
 
-    ⚠️ **只认 ``confirmed``** —— ``manual_pending``（还没标）与
-    ``no_match``（库外）都不算归属（**宁可空着，不猜**）。
+    ⚠️ 放行 ``confirmed`` + ``out_of_library``（库外组，款号记「待确认」占位、
+    事后补，B-5 / 2026-12-20 定案）；``manual_pending`` 等维持人工关口跳过
+    （ADR-047）—— 不猜款号、不绕过人工确认。
     """
     path = recut_dir / "match" / "match_result.json"
     if not path.exists():
@@ -693,10 +698,16 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
         assignment = row.get("assignment") or {}
         if not isinstance(assignment, dict):
             continue
-        if assignment.get("status") != "confirmed":
-            continue
-        sku = str(assignment.get("sku", "") or "").strip()
-        if not sku:
+        status = assignment.get("status")
+        if status == "confirmed":
+            sku = str(assignment.get("sku", "") or "").strip()
+            if not sku:
+                continue
+        elif status == "out_of_library":
+            # 库外：款号库里无此款 ⇒ 照常出片，款号记「待确认」占位，事后补（B-5）
+            sku = "待确认"
+        else:
+            # manual_pending 等：维持人工关口，不绕过（ADR-047）
             continue
         try:
             gid = int(row["group_id"])

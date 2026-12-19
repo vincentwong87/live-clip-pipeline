@@ -601,6 +601,7 @@ class PackageConfig:
         smartedit 成片实测时长低于此值判异常 **直接丢弃**（``dropped``）：
         不记账、不产出、不停批。⚠️ 与 prescreen P3（粗切段 15s）、
         preselect R6（卖点密集区间 20s）是**不同阶段**的判据，各自独立。
+        2026-12-20 由 15s 改为 3s：只兜废片，卡在剪辑前（挑句层 15s，B-2）。
     """
 
     enable_quick_cut: int = 1
@@ -609,7 +610,7 @@ class PackageConfig:
     wait_timeout: float = 600.0
     dry_run: bool = True
     overlay: TitleOverlay = field(default_factory=TitleOverlay)
-    min_final_duration_seconds: float = 15.0
+    min_final_duration_seconds: float = 3.0
 
 
 @dataclass(frozen=True, slots=True)
