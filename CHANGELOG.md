@@ -4,6 +4,7 @@
 > 只保留对主线有影响的事项，一条一行。
 
 ## 2026-12-19
+- **2.1 词库迭代闭环首跑（03，prompt-03-glossary-iterate）**：apply CLI 收词 23 个（asr_mapping 2：中缎→重缎、并裂→冰裂；term 21 个新增+强类分类，其中 15 个按清单正词经 edit --word 落库、6 个词面一致走 confirm）+ reject 其余 97 个 pending；STD-005 +21 行、台账 +141 条；重跑 dense scoring 未命中词 122→103 唯一（128→108 次），「中缎」消失、15 个新词命中、6 个正词（金线提花/泡泡设计/不挑身材/敦煌元素/西域元素/骆驼元素）因原话是变体未命中。取证 `data/spike/dense/glossary-iterate/FINDINGS.md`。
 - **2.1 dense 选片打分 A 方案（03，prompt-03-dense-scoring-a-impl）**：抽公共模块 `src/liveclip/dense_anchor.py`（卖点锚定子句纯计算，trim15concat 与 scoring 共用同一套规则）；`scoring` 加 `style` 分支（dense：`duration_fit` 看「dense 精剪预估时长」= 保留子句总时长，分段配置化 `[steps.scoring].dense_duration_*`；original 一字未改）；`scripts/run_step.py` / `scripts/run_batch.py` 的 `--style` 同时透传 scoring。验收：dense Top7 ≥15s 组 1/7→5/7（g04/g09/g08/g26/g07/g03/g31，与 scoring-ab 取证逐组一致），original 输出与改前逐字节一致，g8 复现 19.318s 不变。
 - **2.1 dense 风格**：卖点锚定子句精剪 + 硬切快接；挑句加密度过滤与组边界吸附；补齐 <15s 跳过、切段放大修复（03）。
 - **2.1 package**：撤销 B-4 多款号 sku 拦截，恢复 1.0 口径（判据证伪，见 plan §6.7）。
