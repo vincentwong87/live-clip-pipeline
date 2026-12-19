@@ -5,6 +5,7 @@
 > 单日条目 >8 条 → 合并成功能级描述，不逐文件罗列。
 
 ## 2026-12-19
+- **2.1 dense 风格：卖点锚定子句精剪 + 硬切快接（03，prompt-03-dense-sellpoint-precut-impl）**：① `asr.Sentence` 增 `char_timestamps`（字级时间戳随句落 `transcript.json`；旧产物缺字段/对齐失败=NULL 退化句级锚定）；② `trim15concat._dense_pick_sentences` 重写为「两级匹配（strict 子串→loose 助词切分+同音字表，零新依赖）→ 字级核心区间前后延伸到句末标点/停顿>300ms（解码轴毫秒比较，防 1.005 换算误判边界）→ 同子句合并 → 组区间吸附≥50% → 时序硬切拼接」，删密度过滤/气口数/半截句旧判据；dense `_DENSE_TARGET_SECONDS` 18→20（short_of_target 阈值）/`_DENSE_MIN_OUT_SECONDS` 15 不变；③ g8 验证：6/6 卖点锚到、3 子句（2.04/8.19/9.09s，总 19.32s，成片 19.37s），original 3 组输出 md5 逐字节一致零退化，旧 transcript 不 crash 退化为整句；取证 `data/spike/dense/precut-impl/FINDINGS.md`。
 - **2.1 package：撤销 B-4 多款号 sku 拦截（判据证伪，见 plan §6.7；03，prompt-03-b4-revert-guard）**：多款号（斜杠分隔）sku 照 1.0 口径照常出片记账（smartedit 契约不收 sku，历史已有 2 条斜杠 sku 成功成片），`run_package._load_items_from_recut` 删除拦截段并留扩展注释指针；此前 prompt-03-b4-multi-sku-guard 拦截未提交即撤。
 - **2.1 dense 挑句：成片下限 <15s 直接跳过（03，prompt-03-dense-e2e-run §1）**：`_dense_pick_sentences` 吸附后 parts 总时长 `< _DENSE_MIN_OUT_SECONDS=15.0`（对齐 `[steps.package].min_final_duration_seconds`）返回空，防产物必被 B-2 判 dropped；真跑场 7719888801599179541 dense 成功 32→14 组（拦下 18 个 <15s 组，其中 15–18s 保留 5 组仍产出）。
 - **2.1 dense 挑句：密度过滤 + 组边界吸附（03，prompt-03-dense-density-filter）**：删「单气口 ≤15s」（`_DENSE_MAX_SENTENCE_SECONDS`）与硬 clamp（`_MIN_PART_SECONDS`），改气口级密度 `distinct 卖点数/时长 ≥0.10`（`_DENSE_MIN_DENSITY`）+ 跨组气口组内占比 ≥0.5 整段保留否则丢弃（`_GROUP_OVERLAP_KEEP_RATIO`）；`selling_points_hit` 只按实际保留气口计；真跑 dense 40 组成功 30→32、跳过 10→8（g17/g36/g39 碎片组转为跳过）、成片时长全=parts 和；original 39 组逐组一致零退化；取证 `data/spike/dense/density/FINDINGS.md`。

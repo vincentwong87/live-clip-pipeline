@@ -686,7 +686,7 @@ rate_limit_backoff_seconds = 60.0
 [steps.trim15concat]
 # 阶段 2 · 形态侧：**组内 Top3 卖点 × 15s 精剪 + concat**（ADR-028 转正 / ADR-044）
 #
-# 剪辑风格（ADR-048 修订 2026-12-18）：original=Top3×15s 滑窗；dense=含卖点气口整段
+# 剪辑风格（ADR-048 / plan §6.6 2026-12-19 修订）：original=Top3×15s 滑窗；dense=卖点锚定子句精剪+硬切快接
 style = "original"
 #
 # ⚠️ **切组参数（gap / max_group_duration / min_selling_points）统一在

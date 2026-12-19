@@ -25,7 +25,9 @@ ADR-031 实测：FunASR SenseVoice 的错词（`送锦`/`花螺`/`丝巾角落`�
 
 SenseVoice 返回的 ``timestamp`` 是**逐字**的 ``[[start_ms, end_ms], ...]``，
 与去掉 rich 标签后的文本**逐字对齐**（实测 100s 音频：588 字 ↔ 588 个时间戳）。
-⇒ 本模块把逐字时间戳**合并成句级**（按标点切句），供 A-2b / 句边界用。
+⇒ 本模块把逐字时间戳**合并成句级**（按标点切句），供 A-2b / 句边界用；
+同时把**字级时间戳**（``Sentence.char_timestamps``）随句落盘到 ``transcript.json``
+（dense 卖点锚定子句精剪用；旧产物无此字段 ⇒ 下游退化为句级锚定）。
 """
 
 from __future__ import annotations
@@ -112,13 +114,16 @@ _CLAUSE_BREAK = "，,、：:"
 
 @dataclass(frozen=True, slots=True)
 class Sentence:
-    """一句（句级时间戳 + 文本）。
+    """一句（句级时间戳 + 文本 + 字级时间戳）。
 
     :param index: 句序号（从 1 开始）
     :param start: 起始秒
     :param end: 结束秒
     :param text: 原始文本（**未校正**、未归一）
     :param text_corrected: STD-005 词表层校正后的文本
+    :param char_timestamps: **字级时间戳** —— 与 ``text`` 逐字对齐的
+        ``[(start_ms, end_ms) | None, ...]``（空格无时间戳 = ``None``）；
+        ``None`` = 对齐失败 / 旧产物（下游退化为句级锚定）。
     """
 
     index: int
@@ -126,15 +131,22 @@ class Sentence:
     end: float
     text: str
     text_corrected: str
+    char_timestamps: tuple[tuple[int, int] | None, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "index": self.index,
             "start": self.start,
             "end": self.end,
             "text": self.text,
             "text_corrected": self.text_corrected,
+            "char_timestamps": (
+                [list(span) if span is not None else None for span in self.char_timestamps]
+                if self.char_timestamps is not None
+                else None
+            ),
         }
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,7 +569,18 @@ def transcribe_chunks(
         chunk_sentences = _build_sentences(
             text, timestamps, table, words, time_limit_ms=time_limit_ms
         )
+        chunk_offset_ms = round(offset / rate * 1000.0)
         for sentence in chunk_sentences:
+            char_spans = (
+                tuple(
+                    (span[0] + chunk_offset_ms, span[1] + chunk_offset_ms)
+                    if span is not None
+                    else None
+                    for span in sentence.char_timestamps
+                )
+                if sentence.char_timestamps is not None
+                else None
+            )
             sentences.append(
                 Sentence(
                     index=len(sentences) + 1,
@@ -565,6 +588,7 @@ def transcribe_chunks(
                     end=round(sentence.end + offset / rate, 3),
                     text=sentence.text,
                     text_corrected=sentence.text_corrected,
+                    char_timestamps=char_spans,
                 )
             )
 
@@ -655,6 +679,7 @@ def _dedupe_boundary_sentences(
             end=sentence.end,
             text=sentence.text,
             text_corrected=sentence.text_corrected,
+            char_timestamps=sentence.char_timestamps,
         )
         for index, sentence in enumerate(kept, start=1)
     ]
@@ -833,7 +858,7 @@ def _build_sentences(
         # 旧口径：字符数与时间戳数必须严格相等
         chars = list(text)
         if not timestamps or len(timestamps) != len(chars):
-            # 退化为整段一句
+            # 退化为整段一句（对齐失败 ⇒ 字级时间戳置空）
             start = _ts_start(timestamps)
             end = _ts_end(timestamps)
             return (
@@ -843,6 +868,7 @@ def _build_sentences(
                     end=end,
                     text=text,
                     text_corrected=correct_text(text, table),
+                    char_timestamps=None,
                 ),
             )
         aligned = [(int(ts[0]), int(ts[1])) for ts in timestamps]
@@ -859,6 +885,8 @@ def _build_sentences(
 
     sentences: list[Sentence] = []
     buf: list[str] = []
+    # 与 buf 逐字对齐的字级时间戳（空格 = None）—— 切句时按句带走
+    buf_spans: list[tuple[int, int] | None] = []
     buf_start_ms: int | None = None
     buf_end_ms: int | None = None
 
@@ -866,11 +894,13 @@ def _build_sentences(
         if span is None:
             # 空格：进文本但不进时间轴
             buf.append(char)
+            buf_spans.append(None)
             continue
         if buf_start_ms is None:
             buf_start_ms = span[0]
         buf_end_ms = span[1]
         buf.append(char)
+        buf_spans.append((span[0], span[1]))
 
         if char in _SENTENCE_END:
             chunk = "".join(buf)
@@ -881,9 +911,11 @@ def _build_sentences(
                     end=round((buf_end_ms or 0) / 1000.0, 3),
                     text=chunk,
                     text_corrected=correct_text(chunk, table),
+                    char_timestamps=tuple(buf_spans),
                 )
             )
             buf = []
+            buf_spans = []
             buf_start_ms = None
             buf_end_ms = None
 
@@ -897,6 +929,7 @@ def _build_sentences(
                 end=round((buf_end_ms or 0) / 1000.0, 3),
                 text=chunk,
                 text_corrected=correct_text(chunk, table),
+                char_timestamps=tuple(buf_spans),
             )
         )
 
