@@ -239,6 +239,14 @@ docs/assets-inventory.md                     # 资产盘点清单（长期维护
 4. **dense 分段配置化**：config.toml `[steps.scoring]` 加 dense 时长分段参数，不写死。
 5. **验收（零豆）**：重跑 scoring，验证 dense 组 Top7 里 ≥15s 组数 1/7 → 5/7（对齐纯对比取证）；**original 零退化**（original 打分路径不动，分值/md5 不变）。
 
+**A 改造实现验收（2026-12-19，03 完成，commit `f770db8`，验收全绿）**：
+
+- **dense Top7 达标**：重跑 scoring `--style dense`，Top7 里 ≥15s 组数 = **5/7**（g04/g09/g08/g07/g03）；且 40 组 `final_score` 与纯对比取证 default 变体**逐组全等（0 差异）**、`dense_estimate_seconds` 与 stage1_stats `subclause_total_s` **完全相等（差 0）** ⇒ 抽公共模块后「scoring 预估」与「trim15 实剪」同一套规则，预估准。
+- **original 零退化**：重跑 scoring（config 默认 `style="original"`），40 条 scores **deep equal**、`scoring_report.md` **字节相同**、`unmatched_words.json` 同（122）⇒「步骤不变只变参数」守住。
+- **trim15 行为不变**：fixture 重跑 `trim15concat --style dense`，`trim_report.json` 重构前后 **deep equal**，g8 = 3 子句 19.318s、6/6 卖点、bytes 11309566 不变。
+- **静态/单测**：ruff/mypy 绿，`pytest` **140 passed**。取证 `data/spike/dense/scoring-a-impl/FINDINGS.md`。
+- **落点**：`src/liveclip/dense_anchor.py`（公共模块）+ `scoring.py`（`score_duration_fit_dense` + style 分支）+ `config.toml`（`style` + 7 个 `dense_duration_*`）+ `run_batch/run_step`（`--style` 透传 scoring）。
+
 ### 6.7 缺陷修复（B-1 / B-2 / B-3 / B-4）
 
 - **B-1 分辨率硬淘汰**：prescreen 新增第 5 信号「分辨率」作硬淘汰判据 P4 —— 逐关键帧采样、**时长加权取众数** = 主流分辨率；段编码高度低于主流高度即淘汰并留痕（沿用 N-13 可强制保留）。**放弃拉伸**（低分辨率拉伸糊 + 变形）。落点：`resolution.py` 原语 + prescreen 内核 + 编排层。
