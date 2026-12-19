@@ -215,7 +215,15 @@ docs/assets-inventory.md                     # 资产盘点清单（长期维护
 - **步骤不变、只变参数（架构定调）**：dense 与 original **共用同一条 recut 步骤链**（`recut_candidates → subcopy → scoring → match → trim15concat → package → cover`），步骤一个不变；变的只是**参数**——`trim15concat` 的 `style` 分支、`scoring` 的打分逻辑（如时长维度）、词库、各类阈值。这与 ADR-044 决策 1「主链路共用」、§6.6「确认流程风格无关」一脉相承。
 - **上一轮错误（02 认）**：`prompt-03-dense-full-e2e.md` 把 `scoring` + `match` 从 dense 端到端里砍掉，理由是「match 是款号确认、风格无关、2.0 已验证」。错在把 match 的两个职责混为一谈——它既做**选片（按打分取 Top N，`MatchConfig.top_n=7`）**，又做款号匹配；只盯着「款号确认」就整步砍掉，把「选片」也一起丢了。结果「7 组全送剪辑」是「挑句层 15s 卡完正好剩 7 组」的巧合，**不是** match 选片选出的 Top 7。用户点破：**无论阈值多少、候选多少组，送剪辑的都该先评分筛 Top 5–7**。
 - **正确做法**：dense 端到端走**完整 recut 线**（`run_batch.py --line recut --style dense`）——scoring 打分 40 组 → match 取 Top 7 → trim15 `--style dense` 只剪这 7 组 → package。不管 dense 挑句产出多少组，match 都只取 Top 7 送剪辑。上一轮 56 豆验证的是「dense 挑句→成片」段，选片段确实漏了。
-- **连带问题（不阻塞，待数据）**：scoring「时长适配」维度按 original 设计（`30–60s=10，<20s=4`），dense 精剪后成片天然 8–27s，该维对 dense 组全线偏低、基本无区分度（= 10% 权重在 dense 上浪费）。属「参数级变化」、不改步骤结构；ADR-036「相对排序 > 绝对值」兜底不阻塞，完整场次数据回来后再定 dense 是否单独调时长维度。
+- **连带问题已坐实（2026-12-19 full-pipeline 端到端数据）**：scoring「时长适配」维度按 original 设计（`30–60s=10，<20s=4`），dense 精剪后成片天然 8–27s。完整链路端到端跑出 **0 成片**——scoring 选 Top7 全是长组（25–54s，因时长维度奖励长组），这 7 组做 dense 精剪后 6/7 组 <15s 被挑句层地板卡掉，唯一过地板的 g04（15.3s）缩水后 14.3s 又撞成片层 drop。**数据坐实**：`组时长 vs 精剪时长 pearson=0.265`（弱相关，「长组≠卖点句密」），精剪时长分布最高 27.7s、≥20s 仅 4 组、**≥30s 为 0 组** ⇒ original「30–60s 理想区间」对 dense 彻底失效。
+
+**dense 选片打分 A/B 方案（2026-12-19，用户拍板先试 A）**：
+
+- **问题定性**：这是「打分维度」问题，不是「阈值」问题。阈值只是地板，真正该做的是 scoring 对 dense 用**对的时长口径**打分 → match 取 Top N。
+- **A 方案（用户拍板先试）**：scoring「时长适配」维度对 dense 从「组时长」换成「**dense 精剪预估时长**」（= 卖点锚定子句总时长 `subclause_total_s`）。纯本地可算——卖点词在 `analysis_llm.json`、ASR 句在 transcript、复用 trim15 同一套锚定规则，scoring 阶段就能算准，不用真剪、不用 LLM。**时长维度分段需为 dense 重定**（原 30–60s 失效）：精剪 <15s=0（挑句层会跳）、15–18s 低分（缩水后贴线）、18–30s 满分、>30s 轻微递减。
+- **B 方案（兜底，A 不行再换）**：dense 直接删掉「时长适配」这维，10% 权重重新分摊到其余 7 维。更简单，但少了「时长够不够」硬约束，可能选出「卖点多但全是 1s 碎句」的组。
+- **先纯对比取证、不走剪辑（用户 2026-12-19 定）**：零豆零剪辑零 LLM，一个 spike 脚本读 `quality_score.json`（40 组现成 `dim_scores`+`final_score`）+ `stage1_stats.json`（40 组 `subclause_total_s`），只把 `duration_fit` 换源重算、其余 7 维复用，重排 Top7，对比两套选片（重叠几组 / A 版是否选中上一轮精剪够长的组）。判据：A 版 Top7 的 `subclause_total_s` 是否普遍 ≥15s（能过挑句层地板）。**有效再落 scoring 正式改造**。
+- **词库更新是独立并行线（不混做）**：词库提升「锚定精度/字面保留」（ASR 纠错 loose→strict / A-2b 卖点提取 / S-1 闭环 122 未命中候选），**不解决**「选片反相关 → 0 成片」。纯对比取证阶段不需词库；词库更新等 S-1 候选（`data/spike/dense/full-e2e/s1_baseline.json`）人审完再走。
 
 ### 6.7 缺陷修复（B-1 / B-2 / B-3 / B-4）
 
