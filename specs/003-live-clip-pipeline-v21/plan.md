@@ -210,6 +210,13 @@ docs/assets-inventory.md                     # 资产盘点清单（长期维护
 - **注释已补（02 直改，2026-12-19）**：`src/liveclip/core/config.py:790`、`scripts/run_step.py:132`、`scripts/run_batch.py:198` **三处**注释「dense=含卖点气口整段」旧定义已改为「dense=卖点锚定子句精剪 + 硬切快接」（original 注释「Top3×15s 滑窗」是 2.0 现状描述、无误不动；第三处 run_batch.py 是 02 自查补漏，原「注释待补」只记了两处）。
 - **单测交 04**：`char_timestamps` 落盘 / 两级匹配 / 子句延伸 / 合并 / 吸附 / 旧 transcript 退化，统一补（用户定最后）。
 
+**dense 架构定位（2026-12-19，用户定调，纠正上一轮端到端砍链路的错误）**：
+
+- **步骤不变、只变参数（架构定调）**：dense 与 original **共用同一条 recut 步骤链**（`recut_candidates → subcopy → scoring → match → trim15concat → package → cover`），步骤一个不变；变的只是**参数**——`trim15concat` 的 `style` 分支、`scoring` 的打分逻辑（如时长维度）、词库、各类阈值。这与 ADR-044 决策 1「主链路共用」、§6.6「确认流程风格无关」一脉相承。
+- **上一轮错误（02 认）**：`prompt-03-dense-full-e2e.md` 把 `scoring` + `match` 从 dense 端到端里砍掉，理由是「match 是款号确认、风格无关、2.0 已验证」。错在把 match 的两个职责混为一谈——它既做**选片（按打分取 Top N，`MatchConfig.top_n=7`）**，又做款号匹配；只盯着「款号确认」就整步砍掉，把「选片」也一起丢了。结果「7 组全送剪辑」是「挑句层 15s 卡完正好剩 7 组」的巧合，**不是** match 选片选出的 Top 7。用户点破：**无论阈值多少、候选多少组，送剪辑的都该先评分筛 Top 5–7**。
+- **正确做法**：dense 端到端走**完整 recut 线**（`run_batch.py --line recut --style dense`）——scoring 打分 40 组 → match 取 Top 7 → trim15 `--style dense` 只剪这 7 组 → package。不管 dense 挑句产出多少组，match 都只取 Top 7 送剪辑。上一轮 56 豆验证的是「dense 挑句→成片」段，选片段确实漏了。
+- **连带问题（不阻塞，待数据）**：scoring「时长适配」维度按 original 设计（`30–60s=10，<20s=4`），dense 精剪后成片天然 8–27s，该维对 dense 组全线偏低、基本无区分度（= 10% 权重在 dense 上浪费）。属「参数级变化」、不改步骤结构；ADR-036「相对排序 > 绝对值」兜底不阻塞，完整场次数据回来后再定 dense 是否单独调时长维度。
+
 ### 6.7 缺陷修复（B-1 / B-2 / B-3 / B-4）
 
 - **B-1 分辨率硬淘汰**：prescreen 新增第 5 信号「分辨率」作硬淘汰判据 P4 —— 逐关键帧采样、**时长加权取众数** = 主流分辨率；段编码高度低于主流高度即淘汰并留痕（沿用 N-13 可强制保留）。**放弃拉伸**（低分辨率拉伸糊 + 变形）。落点：`resolution.py` 原语 + prescreen 内核 + 编排层。
