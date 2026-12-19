@@ -539,6 +539,8 @@ def _load_items_from_recut(
             )
             continue
         sku = skus.get(group_id, "")
+        # 多款号 sku（斜杠分隔）照常出片记账，1.0 口径（plan §6.7 B-4，2026-12-19 定案）。
+        # 未来若要「账本款号唯一」再在此处加拦截，触发条件 = 下游选品/上架依赖单一款号。
         # ⚠️ **出片候选集 = match confirmed ∧ dedup kept**（prompt-03-v2-wrapup 任务三 /
         # T68）：没有 confirmed 款号（含被同款去重丢弃的组）⇒ 不出片。
         if not sku:

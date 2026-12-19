@@ -5,6 +5,7 @@
 > 单日条目 >8 条 → 合并成功能级描述，不逐文件罗列。
 
 ## 2026-12-19
+- **2.1 package：撤销 B-4 多款号 sku 拦截（判据证伪，见 plan §6.7；03，prompt-03-b4-revert-guard）**：多款号（斜杠分隔）sku 照 1.0 口径照常出片记账（smartedit 契约不收 sku，历史已有 2 条斜杠 sku 成功成片），`run_package._load_items_from_recut` 删除拦截段并留扩展注释指针；此前 prompt-03-b4-multi-sku-guard 拦截未提交即撤。
 - **2.1 dense 挑句：成片下限 <15s 直接跳过（03，prompt-03-dense-e2e-run §1）**：`_dense_pick_sentences` 吸附后 parts 总时长 `< _DENSE_MIN_OUT_SECONDS=15.0`（对齐 `[steps.package].min_final_duration_seconds`）返回空，防产物必被 B-2 判 dropped；真跑场 7719888801599179541 dense 成功 32→14 组（拦下 18 个 <15s 组，其中 15–18s 保留 5 组仍产出）。
 - **2.1 dense 挑句：密度过滤 + 组边界吸附（03，prompt-03-dense-density-filter）**：删「单气口 ≤15s」（`_DENSE_MAX_SENTENCE_SECONDS`）与硬 clamp（`_MIN_PART_SECONDS`），改气口级密度 `distinct 卖点数/时长 ≥0.10`（`_DENSE_MIN_DENSITY`）+ 跨组气口组内占比 ≥0.5 整段保留否则丢弃（`_GROUP_OVERLAP_KEEP_RATIO`）；`selling_points_hit` 只按实际保留气口计；真跑 dense 40 组成功 30→32、跳过 10→8（g17/g36/g39 碎片组转为跳过）、成片时长全=parts 和；original 39 组逐组一致零退化；取证 `data/spike/dense/density/FINDINGS.md`。
 - **2.1 dense 挑句判据放宽 + 切段放大修复（03，prompt-03-dense-fix-and-cut-duration）**：① `trim15concat._dense_pick_sentences` 最少气口数 3→1（满 6 或满 1 且 ≥18s 停，不足仍标 `short_of_target`；真跑 dense 成片 11/40 → 30/40（跳过 10 = 超长气口 7 / 半截句 2 / 两者兼有 1））；② `cut_range` 改 hybrid seek（`-ss start-1.0 -i src -ss 1.0 -t D`）—— 纯 input seeking 在 ts 拼接 PTS 台阶处视频多带旧帧（13.85s→34.13s/1018 帧），output seeking 正确但 2280s 处单段 57.9s；hybrid 时长回 13.867s / 耗时 0.67s；取证见 `data/spike/cut-duration/FINDINGS.md`；original 回归 39/39 组时长回到请求区间（修复前 13 组放大，最甚 g37 402.9s→54.2s），g3/g24 切点转写对齐 transcript delta 0.00s。
