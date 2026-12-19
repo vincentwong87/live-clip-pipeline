@@ -225,6 +225,20 @@ docs/assets-inventory.md                     # 资产盘点清单（长期维护
 - **先纯对比取证、不走剪辑（用户 2026-12-19 定）**：零豆零剪辑零 LLM，一个 spike 脚本读 `quality_score.json`（40 组现成 `dim_scores`+`final_score`）+ `stage1_stats.json`（40 组 `subclause_total_s`），只把 `duration_fit` 换源重算、其余 7 维复用，重排 Top7，对比两套选片（重叠几组 / A 版是否选中上一轮精剪够长的组）。判据：A 版 Top7 的 `subclause_total_s` 是否普遍 ≥15s（能过挑句层地板）。**有效再落 scoring 正式改造**。
 - **词库更新是独立并行线（不混做）**：词库提升「锚定精度/字面保留」（ASR 纠错 loose→strict / A-2b 卖点提取 / S-1 闭环 122 未命中候选），**不解决**「选片反相关 → 0 成片」。纯对比取证阶段不需词库；词库更新等 S-1 候选（`data/spike/dense/full-e2e/s1_baseline.json`）人审完再走。
 
+**纯对比取证结论 + A 定案（2026-12-19，用户拍板「按 A 推进」）**：
+
+- **A 有效**：A 版 Top7 里 `subclause_total_s ≥15s` 组数 **1/7 → 5/7**，对分段鲁棒（换 3 套分段 Top7 重叠 6–7/7）。取证 `data/spike/dense/scoring-ab/FINDINGS.md`（03 完成，commit `770e237`）。
+- **B 已证伪（02 旗舰预判 + 数据证实）**：删 `duration_fit` 维（10% 权重 7 维重归一化）后，Top7 里 ≥15s 组数 = **1/7，与现状相同**，还混进 g06（组时长 13.9s 超短组）。原因两条：①「精剪够 15s」是硬约束，删时长维度 = 无维度兜它；② `selling_density` / `unit_switch` 本就是「除以组时长」，删时长维度后天然奖励更短组。**定案：不落 B，A 推进。**
+- **A 残留 2 组（g26/g31 <15s）非问题**：scoring 职责 = 相对排序（选 5/7 够长已够好），「精剪够 15s」的硬兜底在**挑句层地板**（零豆本地计算），g26/g31 在挑句层被零豆拦掉、不白花豆。
+
+**A 落正式改造方案（2026-12-19，02 定，交 03）**：
+
+1. **抽公共模块**：把 trim15 的「卖点锚定子句精剪 → 子句总时长」纯计算逻辑（`_load_dense_sentences` 字级时间戳 / `_match_word` 两级匹配+同音 / `_extend_subclause` 子句边界 / 合并重叠）抽成公共函数，scoring 与 trim15 **共用同一套规则**（预估 = 实剪，DRY + STD-010 载体无关）。
+2. **scoring 加 style 分支**：`score_duration_fit` 输入按 style 分支——dense 用「精剪预估时长 + dense 分段（<15=0 / 15–18=4 / 18–30=10 / >30 递减）」，original 用「组时长 + 30–60s 分段」不变。
+3. **style 传递同构**：`run_batch --style` 透传 scoring（现只透传 trim15），scoring 也支持 `--style`、不传读 config（与 trim15 同构）。
+4. **dense 分段配置化**：config.toml `[steps.scoring]` 加 dense 时长分段参数，不写死。
+5. **验收（零豆）**：重跑 scoring，验证 dense 组 Top7 里 ≥15s 组数 1/7 → 5/7（对齐纯对比取证）；**original 零退化**（original 打分路径不动，分值/md5 不变）。
+
 ### 6.7 缺陷修复（B-1 / B-2 / B-3 / B-4）
 
 - **B-1 分辨率硬淘汰**：prescreen 新增第 5 信号「分辨率」作硬淘汰判据 P4 —— 逐关键帧采样、**时长加权取众数** = 主流分辨率；段编码高度低于主流高度即淘汰并留痕（沿用 N-13 可强制保留）。**放弃拉伸**（低分辨率拉伸糊 + 变形）。落点：`resolution.py` 原语 + prescreen 内核 + 编排层。
