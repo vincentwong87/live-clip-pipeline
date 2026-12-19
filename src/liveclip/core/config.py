@@ -787,7 +787,7 @@ class Trim15ConcatConfig:
     :param crf: ffmpeg 质量参数
     :param reencode: True = 重编码（GOP 对齐可靠，RES-023 §2.3 实测必须）
     :param style: **剪辑风格**（ADR-048 修订 2026-12-18）—— ``original`` =
-        Top3×15s 滑窗（默认）；``dense`` = 含卖点气口整段。⚠️ 属**本次需求级**
+        Top3×15s 滑窗（默认）；``dense`` = 卖点锚定子句精剪 + 硬切快接。⚠️ 属**本次需求级**
         （和 ``mode`` 同构），不是账号策略 ⇒ 放步骤配置不放 ``[accounts.*]``。
         只支持这两档，非法值在消费处硬报错。
     """

@@ -129,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "**trim15concat 步骤专用**：剪辑风格覆盖（ADR-048 修订 2026-12-18）—— "
-            "original=Top3×15s 滑窗；dense=含卖点气口整段。不传 ⇒ 读 config 的 "
+            "original=Top3×15s 滑窗；dense=卖点锚定子句精剪+硬切快接。不传 ⇒ 读 config 的 "
             "[steps.trim15concat].style"
         ),
     )
