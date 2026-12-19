@@ -51,6 +51,11 @@ from liveclip.core.errors import HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
+from liveclip.dense_anchor import (
+    DenseSentence,
+    dense_estimated_seconds,
+    load_dense_sentences,
+)
 from liveclip.glossary import (
     correct_text,
     load_carrier_words,
@@ -136,6 +141,31 @@ def score_duration_fit(duration: float, cfg: ScoreConfig) -> float:
             cfg.duration_long_score_min,
         )
     return cfg.duration_overlong_score
+
+
+def score_duration_fit_dense(duration: float, cfg: ScoreConfig) -> float:
+    """维度 1「时长适配」—— **dense 风格**（plan §6.6 A 方案，2026-12-19 定案）。
+
+    输入 = **dense 精剪预估时长**（卖点锚定子句总时长，容器轴秒；见
+    :func:`liveclip.dense_anchor.dense_estimated_seconds`），不再是组时长。
+    分段（值全部来自 config.toml ``[steps.scoring].dense_duration_*``）：
+
+    - ``< floor``（默认 15s）→ ``under_floor_score``（0，挑句层会跳过）
+    - ``floor ≤ t < ideal_min``（15–18s）→ ``short_score``（4，能出片但缩水后贴线）
+    - ``ideal_min ≤ t ≤ ideal_max``（18–30s）→ 10
+    - ``> ideal_max`` → 从 10 起每超 1s 减 ``long_decay``（0.2），下限 ``long_floor``（3）
+    """
+    if duration < cfg.dense_duration_floor:
+        return cfg.dense_duration_under_floor_score
+    if duration < cfg.dense_duration_ideal_min:
+        return cfg.dense_duration_short_score
+    if duration <= cfg.dense_duration_ideal_max:
+        return 10.0
+    return max(
+        cfg.dense_duration_long_floor,
+        10.0
+        - (duration - cfg.dense_duration_ideal_max) * cfg.dense_duration_long_decay,
+    )
 
 
 def score_selling_density(union_count: int, duration: float, cfg: ScoreConfig) -> float:
@@ -536,6 +566,9 @@ def _baseline_label(path: Path | None) -> str:
 def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
     """跑一遍选片打分（正式 step 契约：Workspace / ScoreConfig / ReportWriter）。"""
     del report  # 本步骤不产 warning（纯计算，结果全在报告 md 里）
+    style = cfg.style
+    if style not in ("original", "dense"):
+        raise HardFailure(f"未知打分风格 {style!r}（仅支持 original/dense）")
     checklist_path = ws.recut / "quality_checklist.json"
     evidence_dir = ws.segments
     out_dir = ws.recut / "scoring"
@@ -554,7 +587,8 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
     checklist = _read_json(checklist_path)
 
     units, starts = _load_units(evidence_dir)
-    sentences = parse_transcript_sentences(_read_json(evidence_dir / "transcript.json"))
+    transcript_payload = _read_json(evidence_dir / "transcript.json")
+    sentences = parse_transcript_sentences(transcript_payload)
     kept_groups, _orphan_groups = _build_groups(
         units,
         starts,
@@ -563,6 +597,22 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
         min_selling_points=min_selling_points,
     )
     group_by_style = {g.style_index: g for g in kept_groups}
+
+    # ── dense 风格：精剪预估时长需要的锚定句（含字级时间戳、容器轴）──────
+    # 时间轴口径同 trim15concat（B-3）：load_timeline 缺失 ⇒ 恒等降级（混轴，
+    # 与 trim15concat 的降级行为一致），只打印提示、不阻断。
+    dense_sentences: tuple[DenseSentence, ...] = ()
+    timeline: Any = None
+    if style == "dense":
+        from liveclip.timeline import load_timeline
+
+        timeline = load_timeline(ws.raw / f"{ws.session_id}.mp4")
+        if timeline is None:
+            print(
+                "[scoring] ⚠️ 缺少时间轴映射表（<raw>.timeline.json）—— "
+                "dense 精剪预估按混轴口径计算（与 trim15concat 降级一致）"
+            )
+        dense_sentences = load_dense_sentences(transcript_payload, timeline)
 
     upload_history, ledger_note = _load_upload_history(ws.ledger)
     strong_words = load_strong_selling_points()
@@ -626,11 +676,27 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
         # ── 进题速度 ─────────────────────────────────────────────────
         entry_offset = _first_selling_offset(group, units, sentences, group_start)
 
+        # ── dense 精剪预估时长（plan §6.6 A 方案）—— 只喂 duration_fit 一维 ──
+        # 其余 7 维仍用组时长 duration（口径不动）；预估 = 卖点锚定子句总时长，
+        # 与 trim15concat 实剪共用 dense_anchor（未过 15s 地板）。
+        dense_estimate_s: float | None = None
+        if style == "dense":
+            dense_estimate_s = dense_estimated_seconds(
+                group=group,
+                sentences=dense_sentences,
+                group_start=group.start,
+                group_end=group.end,
+                timeline=timeline,
+            )
+        duration_fit_input = (
+            dense_estimate_s if dense_estimate_s is not None else duration
+        )
+
         # ── 八维原始值 ───────────────────────────────────────────────
         density_rate = union_count / duration * 60.0
         switch_rate = unit_count / duration * 60.0
         raw: dict[str, float] = {
-            "duration_fit": duration,
+            "duration_fit": duration_fit_input,
             "selling_density": density_rate,
             "topic_entry": entry_offset if entry_offset is not None else -1.0,
             "unit_switch": switch_rate,
@@ -641,8 +707,14 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
         }
 
         # ── 八维分（0–10）────────────────────────────────────────────
+        # duration_fit：original 走原函数（一字未改）；dense 走精剪预估分段
+        duration_fit_score = (
+            score_duration_fit_dense(duration_fit_input, cfg)
+            if style == "dense"
+            else score_duration_fit(duration, cfg)
+        )
         dim_scores = {
-            "duration_fit": score_duration_fit(duration, cfg),
+            "duration_fit": duration_fit_score,
             "selling_density": score_selling_density(union_count, duration, cfg),
             "topic_entry": score_topic_entry(entry_offset, cfg),
             "unit_switch": score_unit_switch(unit_count, duration, cfg),
@@ -677,32 +749,55 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
         if entry.get("verdict") in ("❌ 故障", "❌ 孤组"):
             notes.append(f"质检硬淘汰（{entry.get('verdict')}）—— match 选组时剔除")
 
-        rows.append(
-            {
-                "group_id": style_index,
-                "group_range": group_range,
-                "sku": sku,
-                "verdict": entry.get("verdict"),
-                "duration": duration,
-                "unit_count": unit_count,
-                "union_count": union_count,
-                "raw": {k: round(v, 4) for k, v in raw.items()},
-                "dim_scores": {k: round(v, 3) for k, v in dim_scores.items()},
-                "quality_score": round(quality, 2),
-                "freshness_factor": factor,
-                "days_since_publish": days,
-                "final_score": round(quality * factor, 2),
-                "corrected_points": [{"raw": raw, "fixed": fixed} for raw, fixed in corrected],
-                "strong_hits": match["strong_hits"],
-                "carrier_hits": match["carrier_hits"],
-                "weak_hits": match["weak_hits"],
-                "unmatched_words": match["unmatched"],
-                "over_n": over_n,
-                "notes": notes,
-            }
-        )
+        row: dict[str, Any] = {
+            "group_id": style_index,
+            "group_range": group_range,
+            "sku": sku,
+            "verdict": entry.get("verdict"),
+            "duration": duration,
+            "unit_count": unit_count,
+            "union_count": union_count,
+            "raw": {k: round(v, 4) for k, v in raw.items()},
+            "dim_scores": {k: round(v, 3) for k, v in dim_scores.items()},
+            "quality_score": round(quality, 2),
+            "freshness_factor": factor,
+            "days_since_publish": days,
+            "final_score": round(quality * factor, 2),
+            "corrected_points": [{"raw": raw, "fixed": fixed} for raw, fixed in corrected],
+            "strong_hits": match["strong_hits"],
+            "carrier_hits": match["carrier_hits"],
+            "weak_hits": match["weak_hits"],
+            "unmatched_words": match["unmatched"],
+            "over_n": over_n,
+            "notes": notes,
+        }
+        if dense_estimate_s is not None:
+            # dense 风格留痕：duration_fit 的输入值（精剪预估时长，秒）
+            row["dense_estimate_seconds"] = round(dense_estimate_s, 3)
+        rows.append(row)
 
     rows.sort(key=lambda r: r["final_score"], reverse=True)
+
+    params_payload: dict[str, Any] = {
+        "gap_seconds": gap_seconds,
+        "max_group_duration": max_group_duration,
+        "weights": weights,
+        "strong_word_count": len(strong_words),
+        "carrier_word_count": len(carrier_words),
+        "weak_word_count": len(weak_words),
+    }
+    if style == "dense":
+        # 仅 dense 落盘风格与分段（original 输出保持原样，零变更）
+        params_payload["style"] = style
+        params_payload["dense_duration"] = {
+            "floor": cfg.dense_duration_floor,
+            "under_floor_score": cfg.dense_duration_under_floor_score,
+            "short_score": cfg.dense_duration_short_score,
+            "ideal_min": cfg.dense_duration_ideal_min,
+            "ideal_max": cfg.dense_duration_ideal_max,
+            "long_decay": cfg.dense_duration_long_decay,
+            "long_floor": cfg.dense_duration_long_floor,
+        }
 
     out_dir.mkdir(parents=True, exist_ok=True)
     score_path = out_dir / "quality_score.json"
@@ -714,14 +809,7 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
                 "probe": False,
                 "note": "正式 step（原 probe_scoring 搬迁，初值未改）；阈值/权重/词库全是初值"
                 "（ADR-036 / prompt §27.3 第 5 条）",
-                "params": {
-                    "gap_seconds": gap_seconds,
-                    "max_group_duration": max_group_duration,
-                    "weights": weights,
-                    "strong_word_count": len(strong_words),
-                    "carrier_word_count": len(carrier_words),
-                    "weak_word_count": len(weak_words),
-                },
+                "params": params_payload,
                 "ledger_note": ledger_note,
                 "scores": rows,
             },

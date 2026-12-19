@@ -194,9 +194,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["original", "dense"],
         default=None,
         help=(
-            "**trim15concat 剪辑风格覆盖**（ADR-048 修订 2026-12-18）—— "
-            "original=Top3×15s 滑窗；dense=卖点锚定子句精剪 + 硬切快接。"
-            "不传 ⇒ 不透传，交给 run_step 读 config [steps.trim15concat].style"
+            "**trim15concat / scoring 风格覆盖**（ADR-048 修订 2026-12-18；plan §6.6）"
+            "—— original=Top3×15s 滑窗 / 时长适配看组时长；dense=卖点锚定子句精剪 + "
+            "硬切快接 / 时长适配看 dense 精剪预估时长。不传 ⇒ 不透传，交给 run_step 读 "
+            "config [steps.trim15concat].style / [steps.scoring].style"
         ),
     )
     return parser
@@ -753,6 +754,20 @@ def _recut_tail(
     if getattr(args, "style", None):
         trim15_argv += ["--style", args.style]
 
+    # scoring 也吃 --style（plan §6.6 A 方案：dense 时 duration_fit 看精剪预估时长）
+    scoring_argv = [
+        "scripts/run_step.py",
+        "scoring",
+        "--root",
+        root,
+        "--config",
+        config,
+        "--session",
+        session,
+    ]
+    if getattr(args, "style", None):
+        scoring_argv += ["--style", args.style]
+
     return [
         (
             STEP_RECUT_CANDIDATES,
@@ -793,16 +808,7 @@ def _recut_tail(
         ),
         (
             STEP_SCORING,
-            [
-                "scripts/run_step.py",
-                "scoring",
-                "--root",
-                root,
-                "--config",
-                config,
-                "--session",
-                session,
-            ],
+            scoring_argv,
             "",
             [recut / "quality_checklist.json"],
         ),

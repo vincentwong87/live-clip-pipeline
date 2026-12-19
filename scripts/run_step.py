@@ -128,9 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["original", "dense"],
         default=None,
         help=(
-            "**trim15concat 步骤专用**：剪辑风格覆盖（ADR-048 修订 2026-12-18）—— "
-            "original=Top3×15s 滑窗；dense=卖点锚定子句精剪+硬切快接。不传 ⇒ 读 config 的 "
-            "[steps.trim15concat].style"
+            "**trim15concat / scoring 步骤专用**：剪辑 / 打分风格覆盖"
+            "（ADR-048 修订 2026-12-18；plan §6.6 A 方案 2026-12-19）—— "
+            "original=Top3×15s 滑窗 / 时长适配看组时长；dense=卖点锚定子句精剪+硬切快接 / "
+            "时长适配看 dense 精剪预估时长。不传 ⇒ 读 config 的 "
+            "[steps.trim15concat].style / [steps.scoring].style"
         ),
     )
     return parser
@@ -180,8 +182,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
 
-    # ── --style 覆盖（仅 trim15concat；不传 ⇒ 读 config）──────────────
-    if args.step == "trim15concat" and args.style is not None:
+    # ── --style 覆盖（trim15concat / scoring；不传 ⇒ 读 config）────────
+    if args.step in ("trim15concat", "scoring") and args.style is not None:
         cfg = replace(cfg, style=args.style)
 
     # ── tier 覆盖旋钮（CLI > 环境变量 > 自动探测 > config）──────────

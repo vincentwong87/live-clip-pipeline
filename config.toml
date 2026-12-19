@@ -503,6 +503,13 @@ weight_repeat = 0.3
 # （ADR-037 决策 1「配置方便人改，不方便代码」：运行参数 → config.toml；知识数据 → md）。
 # ⚠️ **权重合计必须 = 1.0**（步骤启动时校验，不对就报错停）。
 #
+# 打分风格（plan §6.6 A 方案 2026-12-19 定案）：
+#   original = 时长适配看「组时长」（现状分段 30–60s 满分，不改）；
+#   dense    = 时长适配看「dense 精剪预估时长」（= 卖点锚定子句总时长，与 trim15concat 共用
+#              liveclip.dense_anchor 同一套锚定规则）；其余 7 维仍用组时长。
+# 与 [steps.trim15concat].style 同构：CLI --style > 这里 > 默认(original)。
+style = "original"
+#
 # ── 八维权重（校准后：节奏 50% > 内容 40% > 时长 10%）────────────────
 weight_duration_fit = 0.10
 weight_selling_density = 0.15
@@ -556,6 +563,17 @@ duration_long_score_max = 7.0
 duration_long_score_min = 3.0
 # >90s 恒 2 分
 duration_overlong_score = 2.0
+
+# ── dense 风格时长适配分段（plan §6.6 A 方案 / 纯对比取证 scoring-ab）──────
+# < floor → under_floor_score；floor–ideal_min → short_score（贴线）；
+# ideal_min–ideal_max → 10；> ideal_max 每超 1s − long_decay，下限 long_floor
+dense_duration_floor = 15.0
+dense_duration_under_floor_score = 0.0
+dense_duration_short_score = 4.0
+dense_duration_ideal_min = 18.0
+dense_duration_ideal_max = 30.0
+dense_duration_long_decay = 0.2
+dense_duration_long_floor = 3.0
 
 # 进题速度：第一个卖点出现点。**<5s 满分**（第 1 轮未改）
 entry_fast = 5.0

@@ -509,6 +509,19 @@ class ScoreConfig:
     :param duration_long_score_max: 递减段起点分
     :param duration_long_score_min: 递减段终点分
     :param duration_overlong_score: 超长段固定分
+    :param style: **打分风格**（plan §6.6 A 方案，2026-12-19 定案）——
+        ``original`` = 时长适配看「组时长」（现状，分段不改）；
+        ``dense`` = 时长适配看「dense 精剪预估时长」（卖点锚定子句总时长，
+        见 :func:`liveclip.dense_anchor.dense_estimated_seconds`）。
+        与 ``[steps.trim15concat].style`` 同构（CLI ``--style`` > 这里 > 默认）
+    :param dense_duration_floor: dense 时长适配地板（秒）—— 精剪预估低于它记 under_floor_score
+      （默认 15s = 挑句层地板 ``_DENSE_MIN_OUT_SECONDS`` / 成片下限 B-2）
+    :param dense_duration_under_floor_score: 低于地板的得分（默认 0）
+    :param dense_duration_short_score: 地板–ideal_min 之间的「贴线」得分（默认 4）
+    :param dense_duration_ideal_min: dense 时长适配理想区间下沿（秒，默认 18）
+    :param dense_duration_ideal_max: dense 时长适配理想区间上沿（秒，默认 30）
+    :param dense_duration_long_decay: 超出 ideal_max 后每超 1 秒扣分（默认 0.2）
+    :param dense_duration_long_floor: 超长段得分下限（默认 3）
     :param entry_fast: 进题速度满分线（秒）
     :param entry_slow: 进题速度下限（秒），超过此恒 3 分
     :param entry_slow_score: 进题速度下限分数
@@ -548,6 +561,16 @@ class ScoreConfig:
     duration_long_score_max: float = 7.0
     duration_long_score_min: float = 3.0
     duration_overlong_score: float = 2.0
+
+    # ── dense 风格（plan §6.6 A 方案）：时长适配看「dense 精剪预估时长」──
+    style: str = "original"
+    dense_duration_floor: float = 15.0
+    dense_duration_under_floor_score: float = 0.0
+    dense_duration_short_score: float = 4.0
+    dense_duration_ideal_min: float = 18.0
+    dense_duration_ideal_max: float = 30.0
+    dense_duration_long_decay: float = 0.2
+    dense_duration_long_floor: float = 3.0
 
     entry_fast: float = 5.0
     entry_slow: float = 20.0

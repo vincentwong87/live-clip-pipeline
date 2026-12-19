@@ -4,6 +4,7 @@
 > 只保留对主线有影响的事项，一条一行。
 
 ## 2026-12-19
+- **2.1 dense 选片打分 A 方案（03，prompt-03-dense-scoring-a-impl）**：抽公共模块 `src/liveclip/dense_anchor.py`（卖点锚定子句纯计算，trim15concat 与 scoring 共用同一套规则）；`scoring` 加 `style` 分支（dense：`duration_fit` 看「dense 精剪预估时长」= 保留子句总时长，分段配置化 `[steps.scoring].dense_duration_*`；original 一字未改）；`scripts/run_step.py` / `scripts/run_batch.py` 的 `--style` 同时透传 scoring。验收：dense Top7 ≥15s 组 1/7→5/7（g04/g09/g08/g26/g07/g03/g31，与 scoring-ab 取证逐组一致），original 输出与改前逐字节一致，g8 复现 19.318s 不变。
 - **2.1 dense 风格**：卖点锚定子句精剪 + 硬切快接；挑句加密度过滤与组边界吸附；补齐 <15s 跳过、切段放大修复（03）。
 - **2.1 package**：撤销 B-4 多款号 sku 拦截，恢复 1.0 口径（判据证伪，见 plan §6.7）。
 

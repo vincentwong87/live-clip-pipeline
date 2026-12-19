@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import re
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +52,11 @@ from liveclip.core.match_result import dedup_dropped_group_ids
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
+from liveclip.dense_anchor import (
+    DensePick,
+    dense_pick_sentences,
+    load_dense_sentences,
+)
 from liveclip.trim15 import (
     plan_trim_windows,
     split_trim_ranges,
@@ -64,318 +68,14 @@ __all__ = ["TRIMMED_DIR_REL", "run"]
 TRIMMED_DIR_REL = "trimmed"
 
 # ── dense 风格：卖点锚定子句精剪 + 硬切快接（plan §6.6 / 2026-12-19 定案）──
-#: 跨组子句吸附阈值：子句与组区间交集占该子句时长 ≥50% ⇒ 整句用（不 clamp）；
-#: 否则丢弃（该子句主体属于别的组）。沿用原「组边界吸附」思路，改为子句级。
-_GROUP_OVERLAP_KEEP_RATIO = 0.5
+# ⚠️ 锚定纯计算（卖点匹配 / 子句延伸 / 合并 / 吸附）已抽到公共模块
+#    ``liveclip.dense_anchor``（prompt-03-dense-scoring-a-impl 任务 1）——
+#    scoring 的 dense 精剪预估时长与这里**共用同一套规则**。本文件只留 trim 侧常量。
 #: 目标总时长（秒）—— 预留 ~25% smartedit 缩水余量（实测缩水 16.8%~35.4%）
 _DENSE_TARGET_SECONDS = 20.0
 #: 成片总时长下限（秒）—— 对齐 B-2 `[steps.package].min_final_duration_seconds=15`：
 #: 拼接子句总时长 <15s 必被 package 判 dropped（白花 8 豆/组）⇒ 直接跳过不出片。
 _DENSE_MIN_OUT_SECONDS = 15.0
-#: 子句边界：字级停顿阈值（毫秒）—— 相邻字间隙 > 它即视为子句边界。
-#: ⚠️ 在**解码音频轴毫秒整数**域比较（ASR 原始时间戳），不换算到容器轴 ——
-#: 换算会把恰好 300ms 的间隙放大成 301.5ms（时间轴因子 1.005）⇒ 误判成边界。
-_DENSE_PAUSE_MS = 300
-#: 句末标点（子句边界之一，与 asr._SENTENCE_END 同口径）
-_SENTENCE_END_CHARS = "。！？!?；;…～~"
-#: 宽松匹配：助词/虚词切分（卖点词是转述不是摘抄，需切分后逐段匹配）
-_FUNC_WORDS = ("就是", "其实", "比较", "或者", "一个")
-_FUNC_CHARS = "的地得了是和很"
-_PUNCT_CHARS = "，、。！？；：…～~"
-_SPLIT_RE = re.compile(
-    "|".join(re.escape(w) for w in _FUNC_WORDS)
-    + "|["
-    + re.escape(_FUNC_CHARS + _PUNCT_CHARS)
-    + "\\s]+"
-)
-_MIN_FRAG_LEN = 2
-#: 同音/近音容错表（对称）—— ASR 同音错字（重缎↔中缎/中断、丰实↔松实、女↔你）。
-#: ⚠️ 为何用字表不用 pypinyin：**零新依赖**（pypinyin 不在依赖里，prompt 任务 3
-#: 要求「用最便宜、零新依赖的方案」）。只覆盖已实测的 ASR 同音对，不扩泛化。
-_NEAR_HOMOPHONES: dict[str, str] = {
-    "重": "中",
-    "中": "重",
-    "丰": "松",
-    "松": "丰",
-    "女": "你",
-    "你": "女",
-    "缎": "断锻段",
-    "断": "缎锻段",
-    "锻": "缎断段",
-    "段": "缎断锻",
-}
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _DensePick:
-    """dense 挑句（卖点锚定子句精剪）结果。
-
-    :param parts: 选中子句的切段区间（容器轴绝对秒，时间升序；已合并重叠子句）
-    :param selling_points_hit: 实际保留子句锚到的卖点词（组内卖点全集子集，保序）
-    """
-
-    parts: tuple[tuple[float, float], ...]
-    selling_points_hit: tuple[str, ...]
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _TimedChar:
-    """带字级时间戳的一个字（解码音频轴毫秒整数，ASR 原始口径）。"""
-
-    char: str
-    start_ms: int
-    end_ms: int
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _DenseSentence:
-    """dense 锚定用的句子（容器轴绝对秒）。
-
-    :param start: 句起始秒（容器轴）
-    :param end: 句结束秒（容器轴）
-    :param text: 校正后文本（已去空白；与 ``chars`` 逐字对齐）
-    :param chars: 字级时间戳序列（与 ``text`` 等长，解码音频轴毫秒）；``None`` =
-        无字级时间戳（旧 transcript.json / 字级对齐失败）⇒ 退化为句级锚定。
-    """
-
-    start: float
-    end: float
-    text: str
-    chars: tuple[_TimedChar, ...] | None
-
-
-def _near_equal(a: str, b: str) -> bool:
-    if a == b:
-        return True
-    return b in _NEAR_HOMOPHONES.get(a, "") or a in _NEAR_HOMOPHONES.get(b, "")
-
-
-def _find_near(frag: str, text: str, start: int = 0) -> int:
-    """在 ``text`` 里从 ``start`` 起逐字（含同音容错）查找 ``frag``，返回首下标，找不到 -1。"""
-    n = len(frag)
-    if n == 0:
-        return -1
-    for i in range(start, len(text) - n + 1):
-        if all(_near_equal(frag[k], text[i + k]) for k in range(n)):
-            return i
-    return -1
-
-
-def _split_fragments(word: str) -> list[str]:
-    return [seg for seg in _SPLIT_RE.split(word) if len(seg) >= _MIN_FRAG_LEN]
-
-
-def _match_word(word: str, text: str) -> tuple[str, int, int] | None:
-    """卖点词两级匹配：strict 子串 → loose（整词同音 → 助词切分逐片段同音）。
-
-    :return: ``(level, start_idx, end_idx)``；不命中 ``None``
-    """
-    pos = text.find(word)
-    if pos >= 0:
-        return "strict", pos, pos + len(word)
-    pos = _find_near(word, text, 0)
-    if pos >= 0:
-        return "loose", pos, pos + len(word)
-    frags = _split_fragments(word)
-    if not frags:
-        return None
-    spans: list[tuple[int, int]] = []
-    cursor = 0
-    for frag in frags:
-        idx = _find_near(frag, text, cursor)
-        if idx < 0:
-            return None
-        spans.append((idx, idx + len(frag)))
-        cursor = idx + len(frag)
-    return "loose", spans[0][0], spans[-1][1]
-
-
-def _extend_subclause(chars: tuple[_TimedChar, ...], c0: int, c1: int) -> tuple[int, int]:
-    """卖点核心区间 ``[c0, c1)`` 前后延伸到最近句末标点或停顿 → 子句 ``[lo, hi)``。"""
-    lo = c0
-    i = c0 - 1
-    while i >= 0:
-        if chars[i + 1].start_ms - chars[i].end_ms > _DENSE_PAUSE_MS:
-            break
-        if chars[i].char in _SENTENCE_END_CHARS:
-            lo = i + 1
-            break
-        lo = i
-        i -= 1
-
-    hi = c1
-    i = c1
-    while i < len(chars):
-        if chars[i].start_ms - chars[i - 1].end_ms > _DENSE_PAUSE_MS:
-            break
-        hi = i + 1
-        if chars[i].char in _SENTENCE_END_CHARS:
-            break
-        i += 1
-    return lo, hi
-
-
-def _to_container_seconds(timeline: Any, seconds: float) -> float:
-    if timeline is None:
-        return seconds
-    return float(timeline.to_container_pts(seconds))
-
-
-def _load_dense_sentences(
-    payload: Any,
-    timeline: Any,
-) -> tuple[_DenseSentence, ...]:
-    """从 ``transcript.json`` 原始结构构建 dense 锚定句（含字级时间戳、容器轴）。
-
-    ⚠️ **向后兼容**：旧 transcript.json 无 ``char_timestamps`` 字段 / 长度对不上
-    ⇒ ``chars=None``（下游退化为句级锚定，不 crash）。
-    """
-    rows = payload.get("sentences") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
-        return ()
-    out: list[_DenseSentence] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        raw_text = str(row.get("text") or "")
-        corrected = str(row.get("text_corrected") or row.get("text") or "").strip()
-        if not corrected:
-            continue
-        try:
-            start = _to_container_seconds(timeline, float(row["start"]))
-            end = _to_container_seconds(timeline, float(row["end"]))
-        except (KeyError, TypeError, ValueError) as exc:
-            raise CopyError(f"transcript.json 里的句子结构不完整：{exc}") from exc
-
-        text = re.sub(r"\s+", "", corrected)
-        chars: tuple[_TimedChar, ...] | None = None
-        spans = row.get("char_timestamps")
-        if isinstance(spans, list) and len(spans) == len(raw_text):
-            built: list[_TimedChar] = []
-            ok = True
-            for ch, span in zip(raw_text, spans, strict=True):
-                if span is None:
-                    continue
-                if not isinstance(span, (list, tuple)) or len(span) != 2:
-                    ok = False
-                    break
-                try:
-                    s_ms = float(span[0])
-                    e_ms = float(span[1])
-                except (TypeError, ValueError):
-                    ok = False
-                    break
-                built.append(
-                    _TimedChar(
-                        char=ch,
-                        start_ms=round(s_ms),
-                        end_ms=round(e_ms),
-                    )
-                )
-            if ok and len(built) == len(text):
-                chars = tuple(built)
-        out.append(_DenseSentence(start=start, end=end, text=text, chars=chars))
-    return tuple(out)
-
-
-def _dense_pick_sentences(
-    *,
-    group: Any,
-    sentences: tuple[_DenseSentence, ...],
-    group_start: float,
-    group_end: float,
-    timeline: Any = None,
-) -> _DensePick:
-    """dense 风格挑句：**卖点锚定子句精剪 + 硬切快接**（plan §6.6 / 2026-12-19）。
-
-    口径：
-
-    1. 卖点词全集 = ``group.selling_points``（**不是 Top3**）；
-    2. 每个卖点词在**与组区间有交集的句子**里按时间序找首个命中（两级匹配：
-       strict 子串 → loose 助词切分 + 同音容错）→ 核心字区间；
-    3. 核心区间前后延伸到最近句末标点或字级停顿（>0.3s）→ 子句
-       （无字级时间戳时退化为**整句**子句）；
-    4. 多卖点落同一子句 → 按时间区间并集合并（不重复剪）；
-    5. **组区间吸附**：子句与组区间交集占子句时长 ≥50% ⇒ 整句保留，否则丢弃；
-    6. 保留子句按时间升序拼接；总时长 <15.0s（B-2 成片下限）→ 空中止（不猜）。
-    """
-    words = tuple(getattr(group, "selling_points", ()) or ())
-    if not words:
-        return _DensePick(parts=(), selling_points_hit=())
-
-    relevant = sorted(
-        (
-            s
-            for s in sentences
-            if s.end > group_start and s.start < group_end and s.text
-        ),
-        key=lambda s: (s.start, s.end),
-    )
-    if not relevant:
-        return _DensePick(parts=(), selling_points_hit=())
-
-    # (start, end, matched_word) 的原始子句区间
-    raw: list[tuple[float, float, str]] = []
-    for word in words:
-        for sentence in relevant:
-            found = _match_word(word, sentence.text)
-            if found is None:
-                continue
-            _level, c0, c1 = found
-            chars = sentence.chars
-            if chars is not None and len(chars) == len(sentence.text):
-                lo, hi = _extend_subclause(chars, c0, c1)
-                # 子句边界在解码音频轴（毫秒整数）算完后换算到容器轴（B-3）
-                sub_start = _to_container_seconds(timeline, chars[lo].start_ms / 1000.0)
-                sub_end = _to_container_seconds(timeline, chars[hi - 1].end_ms / 1000.0)
-            else:
-                # 无字级时间戳 ⇒ 退化为句级锚定（整句）
-                sub_start = sentence.start
-                sub_end = sentence.end
-            if sub_end > sub_start:
-                raw.append((sub_start, sub_end, word))
-            break  # 同一卖点词只取首个命中（时间序）
-
-    if not raw:
-        return _DensePick(parts=(), selling_points_hit=())
-
-    # 合并重叠子句（多个卖点落同一子句 → 并集，不重复剪）
-    raw.sort(key=lambda item: (item[0], item[1]))
-    merged: list[dict[str, Any]] = []
-    for sub_start, sub_end, word in raw:
-        if merged and sub_start < merged[-1]["end"]:
-            merged[-1]["end"] = max(merged[-1]["end"], sub_end)
-            merged[-1]["words"].append(word)
-        else:
-            merged.append(
-                {"start": sub_start, "end": sub_end, "words": [word]}
-            )
-
-    # 组区间吸附：子句主体在组内（≥50%）→ 整句保留；否则丢弃
-    kept: list[dict[str, Any]] = []
-    for item in merged:
-        start = float(item["start"])
-        end = float(item["end"])
-        overlap = min(end, group_end) - max(start, group_start)
-        if overlap <= 0:
-            continue
-        if overlap / (end - start) >= _GROUP_OVERLAP_KEEP_RATIO:
-            kept.append(item)
-    if not kept:
-        return _DensePick(parts=(), selling_points_hit=())
-
-    parts = tuple((float(item["start"]), float(item["end"])) for item in kept)
-    total = sum(e - s for s, e in parts)
-    # ⚠️ 对齐 B-2：总时长 <15s 必被 package 判 dropped ⇒ 挑句层直接跳过（省豆）
-    if total < _DENSE_MIN_OUT_SECONDS:
-        return _DensePick(parts=(), selling_points_hit=())
-
-    kept_words = {w for item in kept for w in item["words"]}
-    hit_words: list[str] = []
-    for word in words:
-        if word in kept_words and word not in hit_words:
-            hit_words.append(word)
-    return _DensePick(parts=parts, selling_points_hit=tuple(hit_words))
 
 
 def _read_json(path: Path) -> Any:
@@ -476,7 +176,7 @@ def run(
     else:
         sentences = convert_sentences(sentences, timeline)
     # dense 锚定句（含字级时间戳；旧 transcript 无字级字段 ⇒ 退化为句级锚定）
-    dense_sentences = _load_dense_sentences(transcript_payload, timeline)
+    dense_sentences = load_dense_sentences(transcript_payload, timeline)
 
     if not units:
         raise HardFailure(f"{analysis_path} 里没有 dense 话题单元 —— 无可精剪内容")
@@ -530,16 +230,17 @@ def run(
         style_index = group.style_index
         material = source  # ⚠️ 源视频（全局时间轴）—— 不是局部组素材
         dest = out_dir / f"group{style_index:02d}_精剪.mp4"
-        dense_pick: _DensePick | None = None
+        dense_pick: DensePick | None = None
 
         if cfg.style == "dense":
             # ── dense 风格：卖点锚定子句精剪 + 硬切快接（plan §6.6 / 2026-12-19）──
-            dense_pick = _dense_pick_sentences(
+            dense_pick = dense_pick_sentences(
                 group=group,
                 sentences=dense_sentences,
                 group_start=group.start,
                 group_end=group.end,
                 timeline=timeline,
+                min_out_seconds=_DENSE_MIN_OUT_SECONDS,
             )
             if not dense_pick.parts:
                 report.warning(
