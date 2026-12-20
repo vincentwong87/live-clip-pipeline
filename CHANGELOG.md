@@ -4,6 +4,7 @@
 > 只保留对主线有影响的事项，一条一行。
 
 ## 2026-12-20
+- **2.1 跨次排期避撞（03，prompt-03-cross-run-schedule-collision）**：`run_upload_prepare` 新增 `_occupied_from_ledger`（读账本 `scheduled_at > now` 的记录，naive 按 +08:00、统一换算 `_BUSINESS_TZ`，脏串/空串跳过，不过滤 status）；步骤 3.5 `occupied = --occupied 文件 + 账本未来预约`。dry-run（合成账本 @ 12-21 12:00 已约）：5 条依次 12-20 20:00、**跳过 12-21 12:00** → 12-22 20:00、12-23 12:00…，每天 ≤ max_per_day=1。
 - **仓库治理：spike 取证脚本迁 `archive/spikes/` + STD-011 脚本生命周期**：13 个 `spike_*.py` 从 `scripts/` `git mv` 到 `archive/spikes/`（`scripts/` 仅保留 31 个正式 CLI 入口；archive 已被 ruff/mypy/pytest 排除，CI lint 恢复绿）；新增 STD-011（一次性取证脚本不入 `scripts/`、转正须补类型+单测过门禁）；同步 `pyproject.toml` 注释、`plan.md` / `timeline.py` 路径引用；顺带 `ruff format` 修掉 `f770db8` 遗留的 2 处未格式化文件（`dense_anchor.py` / `steps/scoring.py`，纯格式）。
 - **2.1 库外组放行出片 + 成片下限 15→3s（03，prompt-03-dense-out-of-library-release）**：`run_package._matched_skus` 放行 `out_of_library`（款号记「待确认」占位，B-5），`manual_pending` 仍跳过；`package.py` 三处 `min_final_duration` 默认 15→3s + `config.toml` `[steps.package].min_final_duration_seconds` 15→3（运行时真源，02 授权同步改）+ `PackageConfig` 默认同步；挑句层 15s 地板不动。dry-run：待处理 2 条（g04 confirmed + g07 待确认）。3 条旧单测按旧默认写的红 → proposal 交 04（03 未碰 tests）。
 
