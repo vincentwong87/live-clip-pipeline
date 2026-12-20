@@ -676,8 +676,8 @@ def _patch_package_cli(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_package_clip_dropped_when_final_shorter_than_minimum(
     monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
-    """成片 <15s → dropped：不记账、无成片、无 meta。"""
-    clip = make_video(duration=3.0, name="src_drop.mp4")
+    """成片 <3s（默认下限）→ dropped：不记账、无成片、无 meta。"""
+    clip = make_video(duration=1.0, name="src_drop.mp4")
     _patch_package_cli(monkeypatch)
     source_bytes = clip.read_bytes()
 
@@ -712,7 +712,7 @@ def test_package_clip_dropped_does_not_overwrite_existing_output(
     monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """dropped 不覆盖旧成片 —— 旧文件内容保持不变。"""
-    clip = make_video(duration=3.0, name="src_drop_keep.mp4")
+    clip = make_video(duration=1.0, name="src_drop_keep.mp4")
     _patch_package_cli(monkeypatch)
     source_bytes = clip.read_bytes()
 
@@ -791,6 +791,53 @@ def test_package_clip_probe_failure_skips_duration_check(
     assert result.status == "packaged"
 
 
+def test_package_clip_default_min_final_duration_is_3s(
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """默认下限 3.0s：恰好 3.0s 成片照常 packaged（判据是 < 不是 <=），钉住新默认。"""
+    clip = make_video(duration=3.0, name="src_default_ok.mp4")
+    _patch_package_cli(monkeypatch)
+    source_bytes = clip.read_bytes()
+
+    def fake_download(url: str, out_dir: Path, **kw: Any) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        target.write_bytes(source_bytes)
+        return target
+
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    out_dir = tmp_path / "pkg_default_ok"
+    result = package_clip(clip, out_dir, ledger_key="kdefaultok", title="标题")
+
+    assert result.status == "packaged"
+    assert result.output_path is not None
+    assert result.output_path.exists()
+
+
+def test_package_clip_dropped_below_3s_default(
+    monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
+) -> None:
+    """默认下限 3.0s：1.0s 成片 ⇒ dropped，原因写明 3.0s 阈值（钉住新默认值）。"""
+    clip = make_video(duration=1.0, name="src_default_drop.mp4")
+    _patch_package_cli(monkeypatch)
+    source_bytes = clip.read_bytes()
+
+    def fake_download(url: str, out_dir: Path, **kw: Any) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "raw.mp4"
+        target.write_bytes(source_bytes)
+        return target
+
+    monkeypatch.setattr("liveclip.package.download_artifact", fake_download)
+
+    out_dir = tmp_path / "pkg_default_drop"
+    result = package_clip(clip, out_dir, ledger_key="kdefaultdrop", title="标题")
+
+    assert result.status == "dropped"
+    assert "1.0s < 3.0s" in result.message
+
+
 def test_package_result_ok_only_for_packaged_and_dry_run() -> None:
     """ok 只对 packaged / dry_run 为 True；dropped 等为 False。"""
     clip = Path("x.mp4")
@@ -805,7 +852,7 @@ def test_package_many_records_only_packaged_when_some_dropped(
     monkeypatch: pytest.MonkeyPatch, make_video: MakeVideo, tmp_path: Path
 ) -> None:
     """[dropped, packaged] → 2 条结果、不停批、台账只记 packaged 那条。"""
-    clip = make_video(duration=3.0, name="src_mix.mp4")
+    clip = make_video(duration=1.0, name="src_mix.mp4")
     _patch_package_cli(monkeypatch)
     source_bytes = clip.read_bytes()
     calls = {"n": 0}
@@ -814,7 +861,7 @@ def test_package_many_records_only_packaged_when_some_dropped(
         calls["n"] += 1
         out_dir.mkdir(parents=True, exist_ok=True)
         target = out_dir / "raw.mp4"
-        # 第一条真实短字节 ⇒ probe 成功且 <15s ⇒ dropped；
+        # 第一条真实短字节 ⇒ probe 成功且 <3s ⇒ dropped；
         # 第二条假字节 ⇒ probe 失败跳过校验 ⇒ packaged
         target.write_bytes(source_bytes if calls["n"] == 1 else b"not-a-video")
         return target
