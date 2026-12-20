@@ -8,9 +8,9 @@ package_clip / probe），把句号列表与目录参数化，跑两个控制变
 - C（条件追加，仅当 A、B 都缩水时跑）：组 31 连续句 228+229+230+231+233 ≈ 41.3s
 
 用法：
-  uv run python scripts/spike_dense_shrink_retest.py build A
-  uv run python scripts/spike_dense_shrink_retest.py submit A     # 扣 8 豆，每样本仅一次
-  uv run python scripts/spike_dense_shrink_retest.py report A
+  uv run python archive/spikes/spike_dense_shrink_retest.py build A
+  uv run python archive/spikes/spike_dense_shrink_retest.py submit A     # 扣 8 豆，每样本仅一次
+  uv run python archive/spikes/spike_dense_shrink_retest.py report A
 """
 
 from __future__ import annotations

@@ -275,11 +275,7 @@ def anchor_dense_subclauses(
         return DensePick(parts=(), selling_points_hit=())
 
     relevant = sorted(
-        (
-            s
-            for s in sentences
-            if s.end > group_start and s.start < group_end and s.text
-        ),
+        (s for s in sentences if s.end > group_start and s.start < group_end and s.text),
         key=lambda s: (s.start, s.end),
     )
     if not relevant:

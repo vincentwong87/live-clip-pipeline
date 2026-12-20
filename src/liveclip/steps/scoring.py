@@ -163,8 +163,7 @@ def score_duration_fit_dense(duration: float, cfg: ScoreConfig) -> float:
         return 10.0
     return max(
         cfg.dense_duration_long_floor,
-        10.0
-        - (duration - cfg.dense_duration_ideal_max) * cfg.dense_duration_long_decay,
+        10.0 - (duration - cfg.dense_duration_ideal_max) * cfg.dense_duration_long_decay,
     )
 
 
@@ -688,9 +687,7 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
                 group_end=group.end,
                 timeline=timeline,
             )
-        duration_fit_input = (
-            dense_estimate_s if dense_estimate_s is not None else duration
-        )
+        duration_fit_input = dense_estimate_s if dense_estimate_s is not None else duration
 
         # ── 八维原始值 ───────────────────────────────────────────────
         density_rate = union_count / duration * 60.0

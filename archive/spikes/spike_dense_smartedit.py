@@ -6,9 +6,9 @@
 3. 调 ``package_clip``（smartedit 8 豆，只跑 1 次）→ 记输入/成片时长 + 缩水率
 
 用法：
-  uv run python scripts/spike_dense_smartedit.py build
-  uv run python scripts/spike_dense_smartedit.py submit     # 扣 8 豆，只跑一次
-  uv run python scripts/spike_dense_smartedit.py report
+  uv run python archive/spikes/spike_dense_smartedit.py build
+  uv run python archive/spikes/spike_dense_smartedit.py submit     # 扣 8 豆，只跑一次
+  uv run python archive/spikes/spike_dense_smartedit.py report
 """
 
 from __future__ import annotations

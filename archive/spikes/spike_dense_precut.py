@@ -1,7 +1,7 @@
 """prompt-03-dense-sellpoint-precut-spike 一次性探针：dense 卖点锚定子句精剪（g8）。
 
 用法：
-  uv run python scripts/spike_dense_precut.py
+  uv run python archive/spikes/spike_dense_precut.py
 
 零豆、零 LLM、全本地。只取证，不改任何生产代码。
 

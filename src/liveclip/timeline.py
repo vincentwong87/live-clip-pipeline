@@ -223,7 +223,7 @@ def _part_index(path: Path) -> int:
 def build_timeline(raw_path: Path, parts_dir: Path, out_path: Path) -> Timeline:
     """从已合并的 ``raw.mp4`` + ``.parts/`` 分片生成逐片映射表，落 ``out_path``。
 
-    生成算法（复用 ``scripts/spike_drift_linearity.py`` 已跑通的方法）：
+    生成算法（复用 ``archive/spikes/spike_drift_linearity.py`` 已跑通的方法）：
 
     1. PyAV demux ``seg_*.ts`` 逐片数**音频包数**（零解码）。
     2. 每片解码时长 = 包数 × ``samples_per_frame`` / ``sample_rate``，累积得

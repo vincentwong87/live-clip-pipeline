@@ -11,7 +11,7 @@
 
 用法::
 
-    uv run python scripts/spike_dense_scoring_ab.py
+    uv run python archive/spikes/spike_dense_scoring_ab.py
 """
 
 from __future__ import annotations

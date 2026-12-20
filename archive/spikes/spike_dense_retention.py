@@ -14,7 +14,7 @@
 产出：``data/spike/dense/e2e/retention/retention.json``（逐短语明细 + 汇总）。
 
 用法：
-  uv run python scripts/spike_dense_retention.py
+  uv run python archive/spikes/spike_dense_retention.py
 """
 
 from __future__ import annotations

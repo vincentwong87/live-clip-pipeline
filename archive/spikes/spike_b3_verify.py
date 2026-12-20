@@ -6,7 +6,7 @@
   clips/        验证 1 的旧切法/新切法 clips
   burn/         验证 2 的烧帧成片
 
-用法：uv run python scripts/spike_b3_verify.py [--skip-burn]
+用法：uv run python archive/spikes/spike_b3_verify.py [--skip-burn]
 """
 
 from __future__ import annotations

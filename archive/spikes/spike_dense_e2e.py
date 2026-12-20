@@ -1,9 +1,9 @@
 """prompt-03-dense-e2e-run 一次性探针：dense 成片抽样（package + ASR 卖点保留）。
 
 用法：
-  uv run python scripts/spike_dense_e2e.py submit <group>
-  uv run python scripts/spike_dense_e2e.py analyze <group>
-  uv run python scripts/spike_dense_e2e.py report
+  uv run python archive/spikes/spike_dense_e2e.py submit <group>
+  uv run python archive/spikes/spike_dense_e2e.py analyze <group>
+  uv run python archive/spikes/spike_dense_e2e.py report
 """
 
 from __future__ import annotations
