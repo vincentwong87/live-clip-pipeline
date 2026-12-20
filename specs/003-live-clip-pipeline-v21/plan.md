@@ -261,6 +261,8 @@ docs/assets-inventory.md                     # 资产盘点清单（长期维护
 
 **2026-12-20 补：`keep_top_n` 截断纳入库外组** —— match 过滤落地后，`_build_dedup` 的 `keep_top_n` 截断候选集 = `dedup["kept"]`（只含 confirmed），`out_of_library` 组游离在 kept/dropped 之外 ⇒ 库外组一多即突破出片上限。修复：截断候选集扩为 `confirmed 去重保留 ∪ out_of_library`，统一按 `final_score` 截 `keep_top_n`，超出进 `dropped`。
 
+**2026-12-20 定：`keep_top_n = 5`**（原 7）。理由：库外组 = 款号待补的**正式候选**（出片本不需款号，款号只服务跨场去重 + 下游选品），与 confirmed 一视同仁进「打分排序取 Top N」，不设「放行/不放行」二元开关；若过滤+去重后跑出来太少，大概率是直播质量 / 词库 / 代码 bug，不应放宽到 7 去掩盖。
+
 ---
 
 ## 附录 A. 当前未决项
