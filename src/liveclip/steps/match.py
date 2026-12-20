@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,7 @@ from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
 from liveclip.match import Confirmed
+from liveclip.upload import UploadLedger, UploadStatus
 
 __all__ = ["LabelInput", "parse_labels", "run"]
 
@@ -64,6 +65,13 @@ VALID_MODES = ("manual", "llm", "embedding")
 
 #: 段1 每组抽多少张候选帧（等间隔覆盖全片，不做质量判断）
 DEFAULT_CANDIDATE_FRAMES = 6
+
+#: 账本时间串未带时区时的默认业务时区（+08:00，Asia/Shanghai）——
+#: 解析口径对齐 ``reconcile_upload._is_scheduled_in_future``
+_BUSINESS_TZ = timezone(timedelta(hours=8))
+
+#: 上传账本相对 ``ws.ledger`` 的文件名（单 JSON 对象 ``{"records": [...]}``）
+UPLOAD_LEDGER_NAME = "upload.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,7 +238,7 @@ def _run_manual(
                 group_id=group_id,
             )
 
-    dedup = _dedup_by_sku(results)
+    dedup = _build_dedup(ws, cfg, results)
 
     # 段1 才出「待标注清单」—— 段2 是补标，清单已被消化，不必重写。
     pending_path: Path | None = None
@@ -621,7 +629,7 @@ def _run_llm(
             report.warning("match", label, f"匹配失败（款号保持为空，不阻断）: {exc}")
             continue
 
-    dedup = _dedup_by_sku(results)
+    dedup = _build_dedup(ws, cfg, results)
 
     out_path = _write_result(
         recut_dir,
@@ -875,6 +883,144 @@ def _dedup_by_sku(results: list[dict[str, Any]]) -> dict[str, Any]:
     return {"kept": sorted(kept), "dropped": dropped}
 
 
+# ── 7 天发过款硬过滤（2026-12-20 用户定：发布历史新鲜度从 scoring 调权移到 match）──
+
+
+def _parse_ledger_ts(raw: str) -> datetime | None:
+    """解析账本时间串 → 业务时区 aware datetime；空串/脏格式 → ``None``。
+
+    口径对齐 ``reconcile_upload._is_scheduled_in_future``：
+    ``Z`` → ``+00:00``；naive（无时区）→ 按 ``+08:00`` 解释。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_BUSINESS_TZ)
+    return when.astimezone(_BUSINESS_TZ)
+
+
+def _load_recent_published_skus(
+    ledger: Path | UploadLedger, now: datetime, days: int
+) -> dict[str, str]:
+    """读账本，返回 7 天曝光窗口内「发过 / 将发」的款 → ``{sku: 淘汰原因}``。
+
+    判据（对每条 record，``style_code`` 命中即查；V1 单账号、不区分 account）：
+    - ``status ∈ {SUCCEEDED, SUBMITTED_UNVERIFIED}`` 且 ``updated_at ∈ [now-days, now]``
+      ⇒ 发过；
+    - ``status == PENDING`` 且 ``scheduled_at ∈ [now, now+days]`` ⇒ 将发（预约中）；
+    - ``FAILED`` / 其他 ⇒ 不算；时间戳空串/脏格式 ⇒ 跳过该条（不卡整批）。
+    账本缺失/损坏 ⇒ 空 dict（首场无历史，零淘汰）。
+
+    :param ledger: 账本路径（``ws.ledger / "upload.json"``）或已加载的 ``UploadLedger``
+    :param now: 参照时间（naive 按 +08:00 解释）
+    :param days: 曝光窗口天数（``cfg.recent_publish_days``；``<= 0`` 关闭过滤）
+    """
+    if days <= 0:
+        return {}
+    if isinstance(ledger, UploadLedger):
+        book = ledger
+    else:
+        try:
+            book = UploadLedger.load(ledger)
+        except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError):
+            return {}
+
+    reference = now if now.tzinfo is not None else now.replace(tzinfo=_BUSINESS_TZ)
+    reference = reference.astimezone(_BUSINESS_TZ)
+    published_statuses = {UploadStatus.SUCCEEDED, UploadStatus.SUBMITTED_UNVERIFIED}
+
+    out: dict[str, str] = {}
+    for record in book.records:
+        sku = (record.style_code or "").strip()
+        if not sku or sku in out:
+            continue
+        if record.status in published_statuses:
+            when = _parse_ledger_ts(record.updated_at)
+            if when is not None and reference - timedelta(days=days) <= when <= reference:
+                out[sku] = f"7 天内已发（{record.status.value}，updated_at={record.updated_at}）"
+        elif record.status == UploadStatus.PENDING:
+            when = _parse_ledger_ts(record.scheduled_at)
+            if when is not None and reference <= when <= reference + timedelta(days=days):
+                out[sku] = f"7 天内已发（预约中，scheduled_at={record.scheduled_at}）"
+    return out
+
+
+def _filter_recent_published(
+    results: list[dict[str, Any]], recent_skus: dict[str, str]
+) -> list[dict[str, Any]]:
+    """把「7 天内发过/将发」的**已确认**款号淘汰 → dropped 条目列表。
+
+    只查 ``assignment.status == "confirmed"`` —— ``out_of_library`` /
+    ``needs_confirm`` / ``manual_pending`` 无确定款号，一律放行。
+    """
+    out: list[dict[str, Any]] = []
+    if not recent_skus:
+        return out
+    for row in results:
+        assignment = row.get("assignment", {})
+        if assignment.get("status") != "confirmed":
+            continue
+        sku = str(assignment.get("sku", "") or "").strip()
+        if not sku or sku not in recent_skus:
+            continue
+        out.append(
+            {
+                "group_id": int(row["group_id"]),
+                "sku": sku,
+                "reason": recent_skus[sku],
+            }
+        )
+    return out
+
+
+def _build_dedup(ws: Workspace, cfg: MatchConfig, results: list[dict[str, Any]]) -> dict[str, Any]:
+    """同款去重 + 7 天发过款硬过滤 + ``keep_top_n`` 截断 → ``{kept, dropped}``。
+
+    顺序：先剔「7 天内发过/将发」的已确认款 → 剩余做同款去重 → ``kept`` 按
+    ``final_score`` 降序取前 ``cfg.keep_top_n``，超出也进 ``dropped``
+    （``dedup_dropped_group_ids`` 只读 ``dropped[].group_id``，两类自动都跳过）。
+    """
+    recent = _load_recent_published_skus(
+        ws.ledger / UPLOAD_LEDGER_NAME,
+        datetime.now().astimezone(),
+        cfg.recent_publish_days,
+    )
+    recent_dropped = _filter_recent_published(results, recent)
+    recent_ids = {int(row["group_id"]) for row in recent_dropped}
+
+    remaining = [row for row in results if int(row["group_id"]) not in recent_ids]
+    dedup = _dedup_by_sku(remaining)
+    dropped: list[dict[str, Any]] = [*dedup["dropped"], *recent_dropped]
+
+    by_id = {int(row["group_id"]): row for row in results}
+
+    def _score(gid: int) -> float:
+        row = by_id.get(gid) or {}
+        return float(row.get("final_score") or 0.0)
+
+    kept = sorted((int(gid) for gid in dedup["kept"]), key=_score, reverse=True)
+    limit = cfg.keep_top_n
+    if limit > 0 and len(kept) > limit:
+        for gid in kept[limit:]:
+            row = by_id.get(gid) or {}
+            sku = str((row.get("assignment") or {}).get("sku", "") or "")
+            dropped.append(
+                {
+                    "group_id": gid,
+                    "sku": sku,
+                    "reason": f"超出出片上限（keep_top_n={limit}）",
+                }
+            )
+        kept = kept[:limit]
+
+    return {"kept": sorted(kept), "dropped": dropped}
+
+
 # ── 落盘 ────────────────────────────────────────────────────────────────
 
 
@@ -907,6 +1053,8 @@ def _write_result(
             # 「interactive」= 段2 交互补标已回填。llm 档为空。
             "labels_source": labels_source,
             "top_n": cfg.top_n,
+            "recent_publish_days": cfg.recent_publish_days,
+            "keep_top_n": cfg.keep_top_n,
             "frame_interval": cfg.frame_interval,
             "retry_frame_interval": cfg.retry_frame_interval,
             "retry_on_no_match": cfg.retry_on_no_match,
