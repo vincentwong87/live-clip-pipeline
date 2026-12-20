@@ -23,7 +23,7 @@ uv run pytest && uv run ruff check . && uv run mypy
 |---|---|---|
 | 本地 ASR 模型 `iic/SenseVoiceSmall` | 转写 | `config.toml [steps.asr]`（首次需下载权重） |
 | MiniMax M3.1-Flash / M4 | 分析、文案、匹配、封面视觉 | `~/.workbuddy/models.json` |
-| 飞书自建应用 + Base/表 ID | 选品表只读 | 环境变量 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_BASE_ID` / `FEISHU_TABLE_ID` |
+| 飞书自建应用 + Base/表 ID | 选品表只读 | `~/.workbuddy/secrets.env`（STD-012，环境变量作临时覆盖） |
 | 开拍服务 | 成片包装（8 豆/条）、封面出图（15 豆/条） | `config.toml [steps.package]` / `[steps.cover]` |
 | TikTok 账号 + Chrome（9222 端口已登录） | 发布 | 见 [docs/README.md](docs/README.md)「运行前置」 |
 | 回放直链 | 下载 | 环境变量 `LIVECLIP_REPLAY_URL` / `LIVECLIP_REPLAY_ID` |

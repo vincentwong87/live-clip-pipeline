@@ -28,6 +28,7 @@
 | [STD-009](standards/009-tiktok-publish-sop.md) | 发布操作手册（TikTok Studio 半自动上传） | 环节 5「选文件→填表→定时→点发布」全部机制：`DOM.setFileInputFiles` 注入绕 user activation / Draft.js 填值（execCommand 与 Meta+A 无效，Selection API 全选 + insertText）/ **hashtag 必须真实鼠标点击候选**（`.click()` 与 Enter 无效）/ Draft.js state-DOM 不同步唯一解法=刷新 / HITL 点发布 |
 | [STD-010](standards/010-carrier-independence.md) | 执行载体无关原则 | **所有能力必须能脱离 AI 对话界面、用 CLI 独立运行；AI 只是驱动 CLI 的可选便利、不是依赖**。五条硬规则：① 所有能力有 CLI 入口；② 人工环节载体 = CLI；③ 产出物人机可读；④ 设计不假设 AI 载体；⑤ 去掉 AI 功能不减。判据：「没有 AI 界面，人怎么完成这一步？」答不出 = 违规。2026-12-17 用户定（源于 ADR-047 修正） |
 | [STD-011](standards/011-script-lifecycle.md) | 脚本生命周期（正式 CLI vs 一次性取证） | **`scripts/` 只放正式交付 CLI（受 ruff/mypy/pytest 全部门禁）；一次性取证/探针脚本落 `archive/spikes/`（脱门禁、write-only 终态、不保证可运行）**；禁止用「忽略 `scripts/` 门禁」替代分目录；转正须补齐类型注解 + 单测 + 过门禁。2026-12-20 用户定（起因：13 个 `spike_*.py` 进 `scripts/` 打红 CI lint） |
+| [STD-012](standards/012-credential-management.md) | 凭证管理（分级 + 唯一权威位置 + 防丢失 + 防泄露） | **凭证必须有固定载体（仓库外唯一权威文件或工具登录态），禁止裸环境变量；密钥永不进 git**。飞书 → `~/.workbuddy/secrets.env`（chmod 600），MiniMax → `~/.workbuddy/models.json`。防泄露靠「仓库外」物理隔离，防丢失靠「固定位置」+ 目录清理/迁移时检查凭证载体。2026-12-20 用户定（起因：飞书凭证只走环境变量、随 archive 清理 + 工作区迁移两次丢失） |
 
 ## knowledge（领域知识库 · 只读外部资产）
 
