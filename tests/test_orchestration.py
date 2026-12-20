@@ -609,16 +609,15 @@ def test_matched_skus_excludes_unconfirmed_and_dropped(tmp_path: Path) -> None:
 
 
 def test_matched_skus_releases_out_of_library_as_pending(tmp_path: Path) -> None:
-    """B-5：库外组照常出片 —— 款号记「待确认」占位；manual_pending 仍跳过（不猜）。
-
-    ⚠️ 只断言 ``run_package._matched_skus``（B-5 改的是 package 侧）；
-    ``run_cover._matched_skus`` 仍只认 confirmed —— 同口径分歧已交 02 定夺。
+    """B-5：库外组照常出片 —— package/cover 同口径（confirmed 记款号、
+    out_of_library 记「待确认」、manual_pending 仍跳过不猜）。
     """
     recut = tmp_path / "recut" / "s1"
     _write_match_with_dedup(recut, with_out_of_library=True)
-    skus = RPK._matched_skus(recut)
-    assert skus == {1: "A100", 2: "A200", 5: "待确认"}
-    assert 3 not in skus
+    for module in (RPK, RCV):
+        skus = module._matched_skus(recut)
+        assert skus == {1: "A100", 2: "A200", 5: "待确认"}
+        assert 3 not in skus
 
 
 def test_matched_cover_secs_only_non_null_and_not_dropped(tmp_path: Path) -> None:

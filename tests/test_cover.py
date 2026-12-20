@@ -17,8 +17,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -467,3 +469,87 @@ def test_resolve_cover_reference_plain_sku(tmp_path: Path) -> None:
 def test_resolve_cover_reference_missing_sku_returns_none(tmp_path: Path) -> None:
     assert resolve_cover_reference("NOPE-001", gallery_dir=tmp_path) is None
     assert resolve_cover_reference("", gallery_dir=tmp_path) is None
+
+
+# ── run_cover._matched_skus：款号回绑口径（与 run_package 同口径）───────────
+
+
+def _load_run_cover() -> Any:
+    path = Path(__file__).resolve().parents[1] / "scripts" / "run_cover.py"
+    spec = importlib.util.spec_from_file_location("liveclip_test_cover_script_run_cover", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_RUN_COVER = _load_run_cover()
+
+
+def _write_cover_match_result(
+    recut: Path, *, groups: list[dict[str, Any]], dropped: tuple[int, ...] = ()
+) -> None:
+    match_dir = recut / "match"
+    match_dir.mkdir(parents=True, exist_ok=True)
+    kept = [
+        {"group_id": int(row["group_id"])} for row in groups if int(row["group_id"]) not in dropped
+    ]
+    payload = {
+        "groups": groups,
+        "dedup": {"kept": kept, "dropped": [{"group_id": gid} for gid in dropped]},
+    }
+    (match_dir / "match_result.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def test_run_cover_matched_skus_confirmed_and_out_of_library(tmp_path: Path) -> None:
+    recut = tmp_path / "recut" / "s1"
+    _write_cover_match_result(
+        recut,
+        groups=[
+            {"group_id": 1, "assignment": {"status": "confirmed", "sku": "A100"}},
+            {"group_id": 2, "assignment": {"status": "out_of_library", "sku": "待确认"}},
+        ],
+    )
+    assert _RUN_COVER._matched_skus(recut) == {1: "A100", 2: "待确认"}
+
+
+def test_run_cover_matched_skus_skips_manual_pending_and_needs_confirm(
+    tmp_path: Path,
+) -> None:
+    recut = tmp_path / "recut" / "s1"
+    _write_cover_match_result(
+        recut,
+        groups=[
+            {"group_id": 1, "assignment": {"status": "confirmed", "sku": "A100"}},
+            {"group_id": 2, "assignment": {"status": "manual_pending", "sku": ""}},
+            {"group_id": 3, "assignment": {"status": "needs_confirm", "sku": "A100"}},
+            {"group_id": 4, "assignment": {"status": "confirmed", "sku": "  "}},
+        ],
+    )
+    assert _RUN_COVER._matched_skus(recut) == {1: "A100"}
+
+
+def test_run_cover_matched_skus_excludes_dedup_dropped(tmp_path: Path) -> None:
+    recut = tmp_path / "recut" / "s1"
+    _write_cover_match_result(
+        recut,
+        groups=[
+            {"group_id": 1, "assignment": {"status": "confirmed", "sku": "A100"}},
+            {"group_id": 2, "assignment": {"status": "out_of_library", "sku": "待确认"}},
+            {"group_id": 3, "assignment": {"status": "confirmed", "sku": "B200"}},
+        ],
+        dropped=(2, 3),
+    )
+    assert _RUN_COVER._matched_skus(recut) == {1: "A100"}
+
+
+def test_run_cover_matched_skus_missing_or_corrupt_returns_empty(tmp_path: Path) -> None:
+    recut = tmp_path / "recut" / "s1"
+    assert _RUN_COVER._matched_skus(recut) == {}
+    match_dir = recut / "match"
+    match_dir.mkdir(parents=True, exist_ok=True)
+    (match_dir / "match_result.json").write_text("{not valid json", encoding="utf-8")
+    assert _RUN_COVER._matched_skus(recut) == {}
