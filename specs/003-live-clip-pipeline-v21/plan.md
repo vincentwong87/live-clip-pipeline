@@ -257,6 +257,10 @@ docs/assets-inventory.md                     # 资产盘点清单（长期维护
 - **B-4 多款号 sku 不拦截（2026-12-19 定案，撤销原「止血」）**：dense 组可跨多款号，match 的 llm 档对跨款号组产出**斜杠 sku**（如 `101-CMC26001/CMC26002`）。原判「斜杠 sku 触发 smartedit 渲染失败」**已证伪**——smartedit 契约不收 sku（仅 `--video-file / --enable-quick-cut / --lang / --template-material-id`），sku 只进本地台账；且账本 `edited.json` 已有 2 条斜杠 sku 成功成片（`@572.900`、`@2592.300`，1.0 真实产出）。g5 失败（`rendering_video 65%`，复现 2 次）真因未解，嫌疑 = g5 素材内容或随机模板，与 sku 无关。**定案：不拦截**，斜杠 sku 照常出片记账（1.0 口径）；账本多款表达沿用斜杠分隔（对应 P-25），多条款共享 video_id 留 3.0。**扩展余地**：未来若要账本款号唯一，在 package 阶段 `_load_items_from_recut` 读 sku 后加拦截即可，触发条件 = 下游选品/上架依赖单一款号时。
 - **B-5 库外组放行出片（2026-12-20 定案）**：match 判 `out_of_library`（款号库里无此款）的组，**照常出片**、款号记「待确认」占位、事后补款号。**根因与边界**：smartedit 契约不收 sku（出片本不需要款号），sku 只进本地台账（跨场去重 + 下游选品）；package 原逻辑 `_matched_skus` 只认 `confirmed`，把 `out_of_library`（库里真没有、人标也标不出）和 `manual_pending`（还没标、人标完就有）**混为一谈一起卡** ⇒ 库外优质组（g07/g09/g08，精剪 19–27s）被「库里没货」的数据问题卡死、白剪。**定案：只放行 `out_of_library`**（sku 记「待确认」），`manual_pending` 维持人工关口（ADR-047）不绕过。补款号两条路：① 补库后重跑 match 回绑；② `--set-sku` 人工补台账（ADR-013）。**代价**（已知、接受）：库外片款号挂账待补期间，跨场同款去重暂时失效、下游选品拿不到款号。
 
+**2026-12-20 补：cover 侧 `run_cover._matched_skus` 同步对称放行**（confirmed 记款号、`out_of_library` 记「待确认」、`manual_pending` 跳过），消除 package/cover 两处 `_matched_skus` 的口径漂移。⚠️ 定位是**口径一致性**，非「让库外组出封面」——cover 的 sku 用于查商品图，「待确认」查不到图 ⇒ `--vision` 仍跳过、默认（开拍）模式走切片帧兜底（库外组缺商品图属 T45 范畴，另行处理）。
+
+**2026-12-20 补：`keep_top_n` 截断纳入库外组** —— match 过滤落地后，`_build_dedup` 的 `keep_top_n` 截断候选集 = `dedup["kept"]`（只含 confirmed），`out_of_library` 组游离在 kept/dropped 之外 ⇒ 库外组一多即突破出片上限。修复：截断候选集扩为 `confirmed 去重保留 ∪ out_of_library`，统一按 `final_score` 截 `keep_top_n`，超出进 `dropped`。
+
 ---
 
 ## 附录 A. 当前未决项
