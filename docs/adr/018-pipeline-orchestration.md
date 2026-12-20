@@ -79,6 +79,7 @@ ADR-006 决策 2 原结论「**编排由人做，不写编排层**」，理由�
 > - **config 落点**：`schedule_slots` 改为 `["19:00"]`，顺延语义 = `max_per_day = 1` + 跨天顺延（`scheduled_at` 按「今天起下一个可用日期的 19:00」排）。
 > - ⚠️ **实现依赖 T49**（定时发布的 TimePicker 滚轮机制未通，[T49](../../README.md) / RES-042 §4）—— auto 顺延的「定时发布」动作依赖它，**T49 未通前 auto 顺延只能排期、发不出去**。
 > - **2026-12-16 用户定：多款批次自动预约（auto 顺延）→ 3.0**，2.0 只保留单条 `--at` 定时（recheck 立即发布、不定时）。auto 顺延的完整实现随 3.0 + T49 一起做。
+> - **2026-12-20 补：跨次排期避撞（读账本历史预约）**。原实现 `occupied` 只来自「同一次 `run_batch` 里上一场的报告」（`run_batch._write_occupied`），**跨多次运行会撞车**——昨天排的槽位，今天新排时账本 `scheduled_at` 不被读取，会从 now 重新起排撞上已约槽位。补全：`run_upload_prepare` 排期前读账本里 `scheduled_at` 落在**未来**（> now）的记录（naive 时间按 +08:00 解释，口径对齐 `reconcile_upload._is_scheduled_in_future`），转成 occupied 与 `--occupied` 文件合并传入。**边界（本轮不做）**：「当天已发过（scheduled_at 已过 / SUCCEEDED）→ 当天再排一条」的**跨次超频**不防——它需改 `assign_schedule_slots` 算法（加「某天已满」输入），非「避槽位」能解，留待用户定。
 
 ### 决策 5：人工关口清单（1.0 vs 2.0）
 
