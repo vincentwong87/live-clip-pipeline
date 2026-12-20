@@ -302,6 +302,10 @@ class UploadLedger:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> UploadLedger:
+        # ⚠️ 根节点非 object（[] / "x" / 1）⇒ 抛 ValueError（不抛 AttributeError）
+        # —— 调用方（如 match._load_recent_published_skus）捕获 ValueError 后降级为空账本
+        if not isinstance(payload, dict):
+            raise ValueError(f"上传账本根节点必须是 object，得到 {type(payload).__name__}")
         rows: list[Any] = list(payload.get("records", []) or [])
         return cls(records=tuple(UploadRecord.from_dict(r) for r in rows))
 

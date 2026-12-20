@@ -956,12 +956,13 @@ class MatchConfig:
         证据链对不上账（RES-036 §4 实测：42 组两次 full 调用一次误匹配、
         一次判无匹配）。**分辨率优先于页数**（推翻了 ADR-007 决策 5 的 48 格/页）
     :param candidate_cell_px: 候选拼图单格边长（px）。默认 460
-    :param top_n: 一次匹配多少个组（默认 7）—— 留缓冲给「同款去重后置」
+    :param top_n: 一次匹配多少个组（默认 10）—— 留缓冲给「同款去重 + 7 天发过款过滤」
     :param recent_publish_days: 发过款硬过滤窗口（天，默认 7）——
         ``upload.json`` 账本里 7 天内「已发过 / 预约中」的款号在 match 侧直接淘汰
         （2026-12-20 用户定，发布历史新鲜度从 scoring 调权移到 match 硬过滤）
-    :param keep_top_n: 过滤 + 同款去重后最终保留的出片组上限（默认 7）——
-        按 ``final_score`` 降序截断，超出进 ``dedup.dropped``
+    :param keep_top_n: 过滤 + 同款去重后最终保留的出片组上限（默认 5，2026-12-20 用户定）——
+        按 ``final_score`` 降序截断，超出进 ``dedup.dropped``。**5 就是上限**：
+        跑出来太少大概率是直播质量 / 词库 / 代码 bug，不应放宽去掩盖
     :param frame_interval: 抽帧间隔（秒）。**1.0 = 全片密集抽帧**（ADR-038 决策 2）
     :param retry_frame_interval: **已废弃**（ADR-038 决策 6）——「无匹配」时的加密抽帧间隔（秒）。
         保留仅为兼容既有 config.toml（删字段会让旧配置报未知字段）
@@ -978,9 +979,9 @@ class MatchConfig:
     frames_per_call: int = 6  # 已停用（ADR-038），仅保留兼容
     candidates_per_page: int = 16
     candidate_cell_px: int = 460
-    top_n: int = 7
+    top_n: int = 10
     recent_publish_days: int = 7
-    keep_top_n: int = 7
+    keep_top_n: int = 5
     frame_interval: float = 1.0
     retry_frame_interval: float = 0.5
     retry_on_no_match: bool = False  # 已废弃（ADR-038 决策 6）

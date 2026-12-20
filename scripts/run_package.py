@@ -33,7 +33,7 @@ from typing import Any
 
 from liveclip.core.config import ConfigError, PackageConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.core.match_result import dedup_dropped_group_ids
+from liveclip.core.match_result import dedup_dropped_group_ids, load_match_result
 from liveclip.core.visual_description import (
     MATCH_RESULT_REL,
     load_group_ranges,
@@ -683,12 +683,8 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
     事后补，B-5 / 2026-12-20 定案）；``manual_pending`` 等维持人工关口跳过
     （ADR-047）—— 不猜款号、不绕过人工确认。
     """
-    path = recut_dir / "match" / "match_result.json"
-    if not path.exists():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    payload = load_match_result(recut_dir)
+    if payload is None:
         return {}
     dropped = dedup_dropped_group_ids(recut_dir)
     out: dict[int, str] = {}

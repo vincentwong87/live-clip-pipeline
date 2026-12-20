@@ -33,7 +33,7 @@ from typing import Any
 
 from liveclip.core.config import CoverConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.core.match_result import dedup_dropped_group_ids
+from liveclip.core.match_result import dedup_dropped_group_ids, load_match_result
 from liveclip.core.visual_description import (
     MATCH_RESULT_REL,
     load_group_ranges,
@@ -619,12 +619,8 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
     ⚠️ cover 侧 sku 用于 ``resolve_cover_reference`` 查商品图 ——「待确认」查不到
     图：默认（开拍）模式走切片帧兜底，``--vision`` 模式无商品图会被跳过（预期行为）。
     """
-    path = recut_dir / "match" / "match_result.json"
-    if not path.exists():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    payload = load_match_result(recut_dir)
+    if payload is None:
         return {}
     dropped = dedup_dropped_group_ids(recut_dir)
     out: dict[int, str] = {}
