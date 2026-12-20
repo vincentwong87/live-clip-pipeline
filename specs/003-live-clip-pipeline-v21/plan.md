@@ -263,6 +263,10 @@ docs/assets-inventory.md                     # 资产盘点清单（长期维护
 
 **2026-12-20 定：`keep_top_n = 5`**（原 7）。理由：库外组 = 款号待补的**正式候选**（出片本不需款号，款号只服务跨场去重 + 下游选品），与 confirmed 一视同仁进「打分排序取 Top N」，不设「放行/不放行」二元开关；若过滤+去重后跑出来太少，大概率是直播质量 / 词库 / 代码 bug，不应放宽到 7 去掩盖。
 
+**2026-12-20 定：subcopy 的 basis 校验改「按句吸附」**（e2e-full-recheck 暴露）。**根因**：`build_style_inputs` 筛素材句用「与组区间有重叠即可」（`> 0.0`），允许句子的 start/end 横跨组边界；但 `check_style_copy` 第一道校验要求「basis 严格落在组区间 ±0.5s」——两口径自相矛盾，dense 组聚类边界与素材句边界错位 2~28s ⇒ subcopy 20/27（74%）失败、失败组不入 copy.json。**定案**：basis 合法范围从「组区间（`material.start/end`）」改为「**素材句范围**（`material.sentences` 的 min start ~ max end）」，对齐真实素材句；第二道「能在素材句找到对应句」（`_basis_matches_material`）保留，防编造红线不破。落点：`copy.py::check_style_copy`（ADR-016 决策 4 演进）。
+
+**2026-12-20 定：package/cover 条目源解耦 copy.json + 卖点词兜底标题**（e2e-full-recheck 暴露）。**根因**：dense 线出片由 scoring+match+trim15 决定，文案只是发布标题；但 `run_package._load_items_from_recut` 与 `run_cover._load_copy` 条目源 = copy.json，把「文案清单」当成「成片清单」⇒ subcopy 失败 → copy.json 缺组 → 有精剪成片但无文案的组（g8/g9/g11）被漏掉 → package 0 候选。**定案**：① 条目源改为 `trimmed/` 精剪成片 + match 款号（遍历主体 = trimmed/ 目录的 `groupXX_精剪.mp4`，款号 `_matched_skus` 回绑、dedup dropped 跳过）；② copy.json 降级为**可选标题源**——有文案用文案，无文案用 `trim_report.json` 的 `selling_points_hit` 前 N 词拼接兜底标题（≤40 字、hashtags 用固定格不含特有词）。出片不再被文案阻塞。落点：`scripts/run_package.py` + `scripts/run_cover.py`（ADR-044 决策 1 演进）。
+
 ---
 
 ## 附录 A. 当前未决项

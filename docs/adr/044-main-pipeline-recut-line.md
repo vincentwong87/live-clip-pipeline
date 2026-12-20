@@ -44,6 +44,10 @@ subclip（续切 → subclips.json，ADR-035）
 → upload_prepare【关口2】
 ```
 
+> ⚠️ **2026-12-20 supersede（部分）**：决策 1 的「package = copy.json 文案 + match 款号」把**文案清单当成了成片清单**。
+> **根因**：dense 线出片由 scoring+match+trim15 决定，文案（subcopy 产出）只是发布标题、不是出片前提；但 `run_package._load_items_from_recut` 与 `run_cover._load_copy` 的**条目源 = copy.json**，导致 subcopy 失败 → copy.json 缺组 → 有精剪成片但无文案的组被漏掉（e2e-full-recheck 里 g8/g9/g11 精剪成功却不在 copy.json → package 0 候选）。
+> ⇒ 改**条目源 = `trimmed/` 精剪成片 + match 款号**，copy.json 降级为**可选标题源**：有文案用文案，无文案用**卖点词兜底标题**（`trim_report.json` 的 `selling_points_hit` 前 N 词拼接）。出片不再被文案阻塞。
+
 ### 决策 2：match 的位置 = scoring 之后、trim15 之前
 
 match 的输入是 `scoring/quality_score.json`（组号口径 = `group_id`），**不是** preselect.json。所以「match 插 preselect 后」的说法不成立——match 属于 recut 线，插在 scoring 之后、精剪成片之前。
