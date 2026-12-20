@@ -75,6 +75,27 @@ ADR-002 决策 3 当时拍的是「`floor ∧ quota` 双闸门」——低于绝
 
 **最终选片分 = 质量分 × 调权系数**，按此排 top，人挑 3–5 条。
 
+> **⚠️ 2026-12-20 演进：决策 4「同款发布间隔调权」被「match 硬过滤」取代（用户定）。**
+>
+> 原设计「质量分 × 发布间隔系数」**从未生效**，两处落点错：
+> ① **时序**——款号在 match 才确认，scoring 在 match 之前，scoring 阶段拿不到
+> 款号（`plan.json` 的 `segments[].style_code` 本场恒空），`factor` 恒 1.0；
+> ② **数据源**——`_load_upload_history` 读 `upload.jsonl`（实际 `upload.json`）、
+> 字段 `sku`（实际 `style_code`）、格式 jsonl（实际单 JSON 对象 `{"records":[…]}`）。
+> 且「降权」对「避免重复发同款」这个**确定性诉求**无效——高质量老款乘 0.8 仍霸榜。
+>
+> **取代方案**：把「发布历史新鲜度」从 scoring 移到 **match**（款号确认后），
+> 由「软降权」改为「硬过滤」：
+> - 7 天曝光窗口内「已发过（succeeded / submitted_unverified，`updated_at` 在过去 7 天）
+>   或预约中（pending，`scheduled_at` 在未来 7 天）」的款 → **直接淘汰**；
+> - 无确定款号（库外 / 待确认 / 未标注）→ **放行**（当从未发布）；
+> - 过滤结果复用 `dedup.dropped` 通道（reason 区分），下游 trim15concat / package /
+>   cover 零改动自动跳过；
+> - `match.top_n` 7→10（匹配候选池放大，容纳过滤损耗），新增 `match.keep_top_n=7`
+>   （出片上限，过滤+去重后按 score 截断）；
+> - scoring 侧旧调权代码与 `[steps.scoring]` 的 freshness 系数**暂留不删**（已因
+>   数据源缺失天然不生效，无副作用），留待后续清理。
+
 ### 5. 全局词库（单一权威来源，多模块复用）—— 2026-12-13 用户拍「词库需整个项目复用，不只打分」
 
 > 词库从「打分私有的强卖点词表」升级为**全局资产**：`glossary.py` 是唯一权威来源，
