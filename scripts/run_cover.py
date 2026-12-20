@@ -612,7 +612,12 @@ def _matched_cover_secs(recut_dir: Path) -> dict[int, float]:
 def _matched_skus(recut_dir: Path) -> dict[int, str]:
     """读匹配结果 → ``{组号: 款号}``（**与 ``run_package._matched_skus`` 同口径**）。
 
-    ⚠️ 只认 ``confirmed`` —— ``manual_pending`` / ``no_match`` 都不算归属（**不猜**）。
+    ⚠️ 放行 ``confirmed`` + ``out_of_library``（库外组，款号记「待确认」占位，
+    B-5 / 2026-12-20 定案）；``manual_pending`` / ``needs_confirm`` 等维持人工
+    关口跳过（ADR-047）—— 不猜款号、不绕过人工确认。
+
+    ⚠️ cover 侧 sku 用于 ``resolve_cover_reference`` 查商品图 ——「待确认」查不到
+    图：默认（开拍）模式走切片帧兜底，``--vision`` 模式无商品图会被跳过（预期行为）。
     """
     path = recut_dir / "match" / "match_result.json"
     if not path.exists():
@@ -629,10 +634,16 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
         assignment = row.get("assignment") or {}
         if not isinstance(assignment, dict):
             continue
-        if assignment.get("status") != "confirmed":
-            continue
-        sku = str(assignment.get("sku", "") or "").strip()
-        if not sku:
+        status = assignment.get("status")
+        if status == "confirmed":
+            sku = str(assignment.get("sku", "") or "").strip()
+            if not sku:
+                continue
+        elif status == "out_of_library":
+            # 库外：款号库里无此款 ⇒ 照常出封面，款号记「待确认」占位（B-5）
+            sku = "待确认"
+        else:
+            # manual_pending / needs_confirm 等：维持人工关口，不绕过（ADR-047）
             continue
         try:
             gid = int(row["group_id"])

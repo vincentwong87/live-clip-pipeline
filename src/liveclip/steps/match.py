@@ -981,9 +981,11 @@ def _filter_recent_published(
 def _build_dedup(ws: Workspace, cfg: MatchConfig, results: list[dict[str, Any]]) -> dict[str, Any]:
     """同款去重 + 7 天发过款硬过滤 + ``keep_top_n`` 截断 → ``{kept, dropped}``。
 
-    顺序：先剔「7 天内发过/将发」的已确认款 → 剩余做同款去重 → ``kept`` 按
-    ``final_score`` 降序取前 ``cfg.keep_top_n``，超出也进 ``dropped``
-    （``dedup_dropped_group_ids`` 只读 ``dropped[].group_id``，两类自动都跳过）。
+    顺序：先剔「7 天内发过/将发」的已确认款 → 剩余做同款去重 →
+    **出片候选集 = confirmed（去重后保留）∪ out_of_library**（库外组放行出片，
+    B-5；``needs_confirm`` / ``manual_pending`` 不纳入），按 ``final_score``
+    降序取前 ``cfg.keep_top_n``，超出也进 ``dropped``
+    （``dedup_dropped_group_ids`` 只读 ``dropped[].group_id``，各类自动都跳过）。
     """
     recent = _load_recent_published_skus(
         ws.ledger / UPLOAD_LEDGER_NAME,
@@ -1003,7 +1005,15 @@ def _build_dedup(ws: Workspace, cfg: MatchConfig, results: list[dict[str, Any]])
         row = by_id.get(gid) or {}
         return float(row.get("final_score") or 0.0)
 
-    kept = sorted((int(gid) for gid in dedup["kept"]), key=_score, reverse=True)
+    # ⚠️ 截断候选集必须含库外组 —— ``_dedup_by_sku`` 的 kept 只含 confirmed，
+    # 只用它截断会让 out_of_library 组绕过 keep_top_n 上限（2026-12-20 修）。
+    out_of_library_ids = [
+        int(row["group_id"])
+        for row in remaining
+        if (row.get("assignment") or {}).get("status") == "out_of_library"
+    ]
+    candidates = [*(int(gid) for gid in dedup["kept"]), *out_of_library_ids]
+    kept = sorted(candidates, key=_score, reverse=True)
     limit = cfg.keep_top_n
     if limit > 0 and len(kept) > limit:
         for gid in kept[limit:]:
