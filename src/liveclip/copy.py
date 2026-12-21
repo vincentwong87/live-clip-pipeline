@@ -95,11 +95,15 @@ __all__ = [
     "default_cover_forbidden",
     "detect_material_language",
     "detect_transcript_language",
+    "fallback_copy_for_group",
+    "fallback_title_from_selling_points",
     "generate",
     "group_dense_units_into_adjacent_groups",
     "group_subclips_into_adjacent_groups",
     "load_copy_analysis",
     "load_copy_index",
+    "load_fallback_copy_context",
+    "load_trim_report_rows",
     "make_minimax_client",
     "make_usage_client",
     "merge_cover_flags",
@@ -3119,12 +3123,18 @@ def check_style_copy(
 
     | 校验 | 不通过 |
     |---|---|
-    | ``basis`` 非空，每条 ``start/end`` 落在**组区间**内 | 判失败 |
+    | ``basis`` 非空，每条 ``start/end`` 落在**素材句范围**（``material.sentences`` 的 min start ~ max end）内（无素材句时回落组区间） | 判失败 |
     | 每条 basis 的时间**能在素材句里找到对应**（不许编区间） | 判失败 |
     | ``title`` 非空、长度 ≤ 上限 | 判失败 |
     | ``specific_tag`` 不带 ``#``/空格、不与固定格重复、≤5 字 | 判失败 |
     | ``hashtags`` = 固定格 +（特有词）—— **数量必须对得上** | 判失败 |
     | ``hashtags`` 各项无 ``#`` 前缀、无空格 | 判失败 |
+
+    ⚠️ **第一道边界按句吸附**（2026-12-21，ADR-016 决策 4 演进）——
+    ``build_style_inputs`` 筛素材句时允许句子横跨组边界（重叠 > 0 即可），
+    LLM 抄素材句起止秒必然可能超出组区间（dense 组边界与句边界错位 2~28s）。
+    合法范围以**真实素材句**为准（min start ~ max end），不是人工聚类边界。
+    第二道 ``_basis_matches_material``（防编造）原样保留。
 
     :param material: 该组的素材（**依据只能从这里来**）
     :param hashtag_base: 账号级固定格（数量对账用）
@@ -3133,13 +3143,24 @@ def check_style_copy(
     if not item.basis:
         return False, "basis 为空（每条主张必须有依据）"
 
+    # 第一道边界：素材句范围（不是组区间）；无素材句时保守回落到组区间
+    sentences = material.sentences
+    if sentences:
+        span_start = min(s.start for s in sentences)
+        span_end = max(s.end for s in sentences)
+        span_label = "素材句范围"
+    else:
+        span_start = material.start
+        span_end = material.end
+        span_label = "组区间"
+
     for basis in item.basis:
         if basis.end <= basis.start:
             return False, f"basis 时间非法（{basis.start}-{basis.end}）"
-        if basis.start < material.start - tolerance or basis.end > material.end + tolerance:
+        if basis.start < span_start - tolerance or basis.end > span_end + tolerance:
             return False, (
-                f"basis 时间 {basis.start:.0f}-{basis.end:.0f}s 不在组区间 "
-                f"{material.start:.0f}-{material.end:.0f}s 内"
+                f"basis 时间 {basis.start:.0f}-{basis.end:.0f}s 不在{span_label} "
+                f"{span_start:.0f}-{span_end:.0f}s 内"
             )
         if not basis.claim.strip():
             return False, f"basis 缺 claim（{basis.start:.0f}-{basis.end:.0f}s）"
@@ -3204,3 +3225,142 @@ def _basis_matches_material(
             if abs(basis.end - reach) <= tolerance:
                 return True
     return False
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 卖点词兜底文案（package / cover 条目源解耦，2026-12-21）
+# ══════════════════════════════════════════════════════════════════════════
+#: 兜底标题字符上限（与 config.toml 的 title_max_chars 默认值一致）
+DEFAULT_TITLE_MAX_CHARS = 40
+#: 兜底标题最多拼几个卖点词
+_FALLBACK_TITLE_MAX_TERMS = 3
+
+
+def fallback_title_from_selling_points(
+    selling_points_hit: Sequence[str],
+    *,
+    max_chars: int = DEFAULT_TITLE_MAX_CHARS,
+    max_terms: int = _FALLBACK_TITLE_MAX_TERMS,
+) -> str:
+    """**卖点词兜底标题**（无 LLM 文案的组用）。
+
+    ``selling_points_hit``（精剪时命中的卖点词）去重后取前 2~3 个非空词，
+    用「·」连接，截断到 ≤ ``max_chars`` 字（硬上限）。
+
+    ⚠️ **不编造** —— 只搬精剪真实命中的卖点词，空列表返回空串（调用方留空，
+    不填占位文字）。词里的 ``·`` 会被剥掉，避免分隔符歧义。
+    """
+    picked: list[str] = []
+    for raw in selling_points_hit:
+        term = str(raw or "").strip().strip("·").strip()
+        if not term:
+            continue
+        # 精确去重 + 已被更长已选词包含的短词跳过（如「花型」⊂「原始的底稿的花型」）
+        if any(term == prev or term in prev for prev in picked):
+            continue
+        picked.append(term)
+        if len(picked) >= max_terms:
+            break
+    if not picked or max_chars <= 0:
+        return ""
+    out = ""
+    for term in picked:
+        candidate = term if not out else f"{out}·{term}"
+        if len(candidate) <= max_chars:
+            out = candidate
+            continue
+        if not out:
+            # 第一个词本身就超上限 ⇒ 截断（硬上限）
+            out = term[:max_chars]
+        break
+    return out
+
+
+def fallback_copy_for_group(
+    group_id: int,
+    trim_report_rows: Sequence[Any],
+    hashtag_base: Sequence[str] = (),
+    *,
+    title_max_chars: int = DEFAULT_TITLE_MAX_CHARS,
+) -> dict[str, object]:
+    """无 LLM 文案的组 → **卖点词兜底文案**（形状 ≈ ``copy.json`` 一行）。
+
+    - ``title`` = :func:`fallback_title_from_selling_points`（卖点词兜底，非空若有命中）
+    - ``description`` = 空串（兜底不编描述）
+    - ``hashtags`` = 账号固定格 ``hashtag_base``（**不含特有词** —— 没有 LLM 产出）
+    - ``specific_tag`` = 空串
+    - ``basis`` = 空列表（无 LLM 主张）
+
+    :param group_id: 组号（= ``trim_report`` row 的 ``group``）
+    :param trim_report_rows: ``trimmed/trim_report.json`` 的 ``rows``（缺失时传 ``[]``）
+    :param hashtag_base: 账号级 hashtag 固定格（``[accounts.<name>].hashtag_base``）
+    """
+    hits: list[str] = []
+    for row in trim_report_rows:
+        if not isinstance(row, Mapping):
+            continue
+        try:
+            if int(row.get("group", -1)) != int(group_id):
+                continue
+        except (TypeError, ValueError):
+            continue
+        raw_hits = row.get("selling_points_hit") or []
+        if isinstance(raw_hits, str):
+            raw_hits = [raw_hits]
+        hits = [str(h) for h in raw_hits if str(h or "").strip()]
+        break
+    base = tuple(str(t).strip() for t in hashtag_base if str(t).strip())
+    return {
+        "style_index": int(group_id),
+        "title": fallback_title_from_selling_points(hits, max_chars=title_max_chars),
+        "description": "",
+        "hashtags": list(base),
+        "specific_tag": "",
+        "basis": [],
+    }
+
+
+def load_trim_report_rows(trimmed_dir: Path) -> list[dict[str, Any]]:
+    """读 ``<recut>/trimmed/trim_report.json`` 的 ``rows``（缺失/损坏 → ``[]``）。"""
+    path = trimmed_dir / "trim_report.json"
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def load_fallback_copy_context(config_path: Path) -> tuple[tuple[str, ...], int]:
+    """给 package/cover 的兜底标题读账号固定格 + 标题上限（只读 ``config.toml``）。
+
+    - ``hashtag_base`` ← ``[accounts.<default_account>].hashtag_base``
+    - ``title_max_chars`` ← ``[steps.subcopy].title_max_chars``（缺失回落 40）
+
+    读不到不抛 —— 固定格留空、上限 40（不阻断出片）。
+    """
+    from liveclip.core.config import load_account_config, load_config, load_default_account
+
+    hashtag_base: tuple[str, ...] = ()
+    title_max_chars = DEFAULT_TITLE_MAX_CHARS
+    try:
+        hashtag_base = tuple(
+            load_account_config(config_path, load_default_account(config_path)).hashtag_base
+        )
+    except Exception:  # 缺配置不阻断出片（固定格留空）
+        hashtag_base = ()
+    try:
+        payload = load_config(config_path)
+        steps = payload.get("steps")
+        raw_subcopy = steps.get("subcopy") if isinstance(steps, dict) else None
+        if isinstance(raw_subcopy, dict) and raw_subcopy.get("title_max_chars") is not None:
+            title_max_chars = int(raw_subcopy["title_max_chars"])
+    except Exception:  # 配置读不到用默认上限
+        title_max_chars = DEFAULT_TITLE_MAX_CHARS
+    return hashtag_base, title_max_chars
