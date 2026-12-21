@@ -744,7 +744,10 @@ cover_image_suffix = ".cover.jpg"
 # **用户明确选择重发**的显式开关。默认关 = 默认行为仍是不上传（spec §3.5）
 allow_reupload = false
 # 时长校验容差（秒）—— 烧帧产物与原片时长差超过此值即判失败
-duration_tolerance = 0.01
+# ⚠️ 必须与 burn.py `burn_cover` 默认值 0.05 一致：B-3 实测补 15 帧后成片可比原片
+# 多报 ~0.019s（30fps 一帧 33.3ms），0.01 比一帧还紧 ⇒ 真片必被拒（2026-12-21 实测
+# g08 差 0.014s 被停线后改 0.05）
+duration_tolerance = 0.05
 # **发布 mode**（ADR-042 决策 2）—— 运行模式，不是账号策略 ⇒ 留在本段
 #   recheck（默认）= 选文件→填表→定时后**停在点发布前**，回显表单给人看
 #   auto             = AI 点发布（**必须人显式授权**：CLI 还要加 --confirm）

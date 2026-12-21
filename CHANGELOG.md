@@ -4,6 +4,7 @@
 > 只保留对主线有影响的事项，一条一行。
 
 ## 2026-12-21
+- **2.1 烧帧时长容差 0.01→0.05（03，dense e2e 实测修正，用户授权）**：g08 烧封面帧后产物 31.500s vs 原片 31.486s（+0.014s）被 `upload_prepare` 停线；`burn.py::burn_cover` 默认值/注释早已定 0.05（B-3 实测补 15 帧 +0.019s，0.01 比 30fps 一帧还紧），是 config 漏同步。改 `config.toml [steps.upload].duration_tolerance` 与 `UploadConfig.duration_tolerance` 默认 0.01→0.05（含注释）；重跑 upload_prepare 就绪 1/1（g08，计划 2026-12-21T20:00:00+08:00）。
 - **2.1 subcopy basis 按句吸附 + package/cover 条目源解耦 + 卖点词兜底标题（03，prompt-03-subcopy-snap-package-decouple）**：① `copy.py::check_style_copy` 第一道边界从组区间改为**素材句范围**（`material.sentences` 的 min start ~ max end，空句表回落组区间），第二道 `_basis_matches_material` 不动；新增 `fallback_title_from_selling_points` / `fallback_copy_for_group` / `load_trim_report_rows` / `load_fallback_copy_context`（读 `[accounts.<default>].hashtag_base` + `[steps.subcopy].title_max_chars`）。② `run_package._load_items_from_recut` 条目源改为 `trimmed/group<NN>_精剪.mp4`（`copy.json` 降级为标题源，缺失/损坏不硬失败），`start` 取 `group_range[0]`，无文案组预填卖点词兜底标题 + 固定格 hashtags（`description`/`specific_tag` 空）；真任务 dry-run 3 条 = g08/g09/g11。③ `run_cover.main` 遍历主体 = trimmed 精剪成片 ∪ copy.json，copy.json 缺失降级空索引，无文案组走同兜底。单测相关集全绿。
 
 ## 2026-12-20
