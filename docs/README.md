@@ -169,7 +169,7 @@
 | [specs/002-live-clip-pipeline-v2/plan.md](../specs/002-live-clip-pipeline-v2/plan.md) | 2.0 架构与实施（how），六节骨架；**主链路已闭环（2026-12-16）** |
 | [specs/003-live-clip-pipeline-v21/spec.md](../specs/003-live-clip-pipeline-v21/spec.md) | **2.1 需求收尾稿 v3.2**（2026-12-21，已按实现同步）—— 包 A 术语闭环 / 包 B 品类异常（延 2.1.x）/ 包 C 表达资产（延 2.1.x）/ 包 D 账号配置 / 包 E 风格 original+dense / B-1~B-5 缺陷修复；S-1~S-7 验收线与状态；**不做多平台/多语言/多账号（3.0）** |
 | [specs/003-live-clip-pipeline-v21/plan.md](../specs/003-live-clip-pipeline-v21/plan.md) | 2.1 架构与实施（how）—— 收尾中：底座 / 包 A / 包 D / 包 E / B-1~B-5 已实现并验收；包 B/C 延 2.1.x |
-| [specs/004-live-clip-pipeline-v22/spec.md](../specs/004-live-clip-pipeline-v22/spec.md) | **2.2 需求草案 v0.1**（2026-12-21，待讨论）—— 质量基准与回归守门：评测集 + 人审 gold（选片 / 词库 / 文案）+ 对比评测 + 回归门禁；补 2.1 的 S-1、还 ADR-036 打分一致性对照债；**不做效果归因 / 自动调权 / 多语言多平台（3.0）** |
+| [specs/004-live-clip-pipeline-v22/spec.md](../specs/004-live-clip-pipeline-v22/spec.md) | **2.2 需求草案 v0.3**（2026-12-21）—— 质量基准与回归守门：评测集（手工下载+走 e2e+部分沉淀 gold）+ 人审 gold（选片 / 词库 / 文案）+ 对比评测 + 回归门禁（只出报告）；补 2.1 的 S-1、还 ADR-036 打分一致性对照债；**不做效果归因 / 自动调权 / 多语言多平台多账号（3.0，2.2 close 后）** |
 | [RELEASE_NOTES.md](../RELEASE_NOTES.md) | **版本级摘要** —— 1.0 / 2.0 / 2.1（收尾）各发布了什么、修了什么、已知问题（面向使用者） |
 | [CHANGELOG.md](../CHANGELOG.md) | 改了什么（一行一条，按日） |
 
@@ -265,7 +265,7 @@
 
 | **S-1** | 2.1 | **词库不退化验收「人审候选 + 对比基线」降级待 2.2 benchmark 补验** —— 基线已落盘（`s1_baseline.json`，122 未命中词），但「连续多场未命中词/错字抽检与基线对比」依赖 benchmark 人审真值。2026-12-21 用户定：2.1 先收尾、S-1 降级留痕，2.2 专攻 benchmark 建设后补验 | 2.1 close 时 S-1 空挂（已显式留痕、不静默消失）；不影响 2.1 其余验收线 | 2.2 benchmark 最小回归锚点建成（3~5 场回放 + 人工标注 gold） |
 | **T69** | 2.1 | **trim15 重新聚类 vs match 用 scoring 候选集，口径不一致 ⇒ 多剪 3 条废片** —— trim15 自己重新 `group_dense_units_into_adjacent_groups`（18 组），只跳过 match 的 dropped；g16/g17/g24 这 3 个「≥10s 但排在 match Top10 之外」的组被剪出，但不在 match groups ⇒ `_matched_skus` 拿不到款号 ⇒ package 跳过「不在出片候选集」 | 白花 ffmpeg 剪 3 条废片（有 package 兜底、最终成片正确，非 bug）；2.1 收尾不阻塞 | 有空收敛 trim15 输入口径（对齐 match 的 scoring 候选集）时 |
-| **2.1 遗留去向** | 2.1 / 2.2 | **2.1 遗留不进 2.2，移交 3.0 待评估池**（用户 2026-12-21 定）—— 含包 B（品类异常清单）、包 C（表达资产化）、T69（trim15 聚类口径）、S-3（第二账号真跑）、S-4（回退演练）、S-6（同场 original/dense 对照）。2.2 只做质量基准与回归守门（[004 spec](../specs/004-live-clip-pipeline-v22/spec.md)） | 3.0 立项时一并评估是否纳入 |
+| **2.1 遗留去向** | 2.1 / 2.2 | **2.1 遗留不进 2.2，移交 3.0 待评估池**（用户 2026-12-21 定）—— 含包 B（品类异常清单）、包 C（表达资产化）、T69（trim15 聚类口径）、S-3（第二账号真跑）、S-4（回退演练）、S-6（同场 original/dense 对照）。2.2 只做质量基准与回归守门（[004 spec](../specs/004-live-clip-pipeline-v22/spec.md)） | 3.0（2.2 close 后启动，先支持多平台、多账号）立项时一并评估是否纳入 |
 
 ### ⚪ 搁置（有明确理由，不追问）
 
