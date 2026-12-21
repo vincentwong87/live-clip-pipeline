@@ -2,7 +2,7 @@
 
 把一场 TikTok 直播回放自动变成 N 条待审的挂车短视频。
 
-**版本**：2.1 开发中（`release/v2.1`）· **2.0 已发布**（tag `v2.0`）· 1.0 已发布（tag `v1.0`，2026-12-10）
+**版本**：2.1 收尾中（`release/v2.1`，tag 待打）· **2.0 已发布**（tag `v2.0`）· 1.0 已发布（tag `v1.0`，2026-12-10）
 **去哪看**：版本摘要 [RELEASE_NOTES.md](RELEASE_NOTES.md)｜需求 [specs/](specs/)｜决策与台账 [docs/README.md](docs/README.md)
 
 ## 环境
@@ -49,7 +49,11 @@ uv run python scripts/record_upload.py --account <账号> --result '<json>'
 uv run python scripts/archive_session.py --session <场次ID>
 ```
 
-**常用开关**（`run_batch.py`）：`--dry-run` 只打印不执行｜`--line recut|preselect` 主线/1.0 兜底｜`--max-items N` 成本闸门｜`--skip-existing` 跳过已出片｜`--resume-from <step>` 续跑｜`--apply-labels` manual 档标完款号续跑｜多次 `--session` 多场批量。
+资产候选（每场自动产出术语/纠错候选）：`uv run python scripts/apply.py list` 看清单 → `confirm <id>` / `reject <id>` / `edit <id> --word ...`，确认后下一场生效（唯一写入口；台账 `data/assets/ledger.jsonl`）。
+
+**常用开关**（`run_batch.py`）：`--dry-run` 只打印不执行｜`--line recut|preselect` 主线/1.0 兜底｜`--style original|dense` 风格二选一（默认 original，dense 显式指定）｜`--max-items N` 成本闸门｜`--skip-existing` 跳过已出片｜`--resume-from <step>` 续跑｜`--apply-labels` manual 档标完款号续跑｜多次 `--session` 多场批量。
+
+**换账号**：账号级规则（话题固定格 / 发布位置 / 错峰时间槽 / 每日上限 / 词库指针）集中在 `config.toml [accounts.<名>]`；加一段 + 传 `--account <名>` 即可，缺配硬报错。
 
 **两条线**：`recut`（默认，2.0 主线：续切 → 卖点组 → 文案 → 打分排序 → 款号匹配 → 精剪成片 → 打包 → 封面）与 `preselect`（1.0 兜底）。前半段（下载 → 切分 → 预筛 → ASR → 分析）共用。
 
