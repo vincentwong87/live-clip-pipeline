@@ -25,8 +25,10 @@ from liveclip.package import (
     apply_title_overlay,
     build_title_overlay_args,
     compute_template_version,
+    load_submitted,
     package_clip,
     package_many,
+    record_submitted,
     smartedit_args,
     submit_smartedit,
     write_meta_sidecar,
@@ -879,3 +881,69 @@ def test_package_many_records_only_packaged_when_some_dropped(
     assert [r.status for r in results] == ["dropped", "packaged"]
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
     assert list(ledger.keys()) == ["mix2"]
+
+
+# ── _submitted.jsonl（洞 2：已提交未完成持久化）─────────────────────────────
+
+
+def test_record_submitted_appends_jsonl(tmp_path: Path) -> None:
+    """``record_submitted`` 追加一行 jsonl，字段齐全（ledger_key/session_id/task_ids/submitted_at）。"""
+    out_dir = tmp_path / "pkg"
+    record_submitted(out_dir, "key1", "sess1", ["t1", "t2"])
+    path = out_dir / "_submitted.jsonl"
+    assert path.exists()
+    lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["ledger_key"] == "key1"
+    assert rec["session_id"] == "sess1"
+    assert rec["task_ids"] == ["t1", "t2"]
+    assert isinstance(rec["submitted_at"], str)
+    assert rec["submitted_at"]
+
+
+def test_load_submitted_reads_back(tmp_path: Path) -> None:
+    """两个不同 key 各写一行 → `load_submitted` 读回两个 key 的 dict。"""
+    out_dir = tmp_path / "pkg"
+    record_submitted(out_dir, "key1", "sess1", ["t1"])
+    record_submitted(out_dir, "key2", "sess2", ["t2", "t3"])
+    loaded = load_submitted(out_dir)
+    assert set(loaded) == {"key1", "key2"}
+    assert loaded["key1"]["task_ids"] == ["t1"]
+    assert loaded["key1"]["session_id"] == "sess1"
+    assert loaded["key2"]["task_ids"] == ["t2", "t3"]
+    assert loaded["key2"]["session_id"] == "sess2"
+
+
+def test_load_submitted_skips_bad_lines(tmp_path: Path) -> None:
+    """坏行（坏 JSON / 非对象 / 缺 ledger_key）跳过不崩，只读到合法行。"""
+    out_dir = tmp_path / "pkg"
+    record_submitted(out_dir, "key1", "sess1", ["t1"])
+    path = out_dir / "_submitted.jsonl"
+    extra = "\n".join(
+        [
+            "{broken",
+            "[1, 2, 3]",
+            json.dumps({"session_id": "no-key"}),
+            "",
+        ]
+    )
+    path.write_text(path.read_text(encoding="utf-8") + extra + "\n", encoding="utf-8")
+    loaded = load_submitted(out_dir)
+    assert set(loaded) == {"key1"}
+    assert loaded["key1"]["session_id"] == "sess1"
+
+
+def test_load_submitted_later_wins(tmp_path: Path) -> None:
+    """同 key 写两次 → 后写覆盖先写（返回第二次的 task_ids / session_id）。"""
+    out_dir = tmp_path / "pkg"
+    record_submitted(out_dir, "key1", "sess1", ["t1"])
+    record_submitted(out_dir, "key1", "sess2", ["t9", "t10"])
+    loaded = load_submitted(out_dir)
+    assert set(loaded) == {"key1"}
+    assert loaded["key1"]["session_id"] == "sess2"
+    assert loaded["key1"]["task_ids"] == ["t9", "t10"]
+
+
+def test_load_submitted_missing_returns_empty(tmp_path: Path) -> None:
+    assert load_submitted(tmp_path / "nope") == {}

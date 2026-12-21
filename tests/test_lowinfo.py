@@ -8,10 +8,7 @@
 - ``_parse``：ffmpeg ``metadata=print`` 文本 → ``FrameInfo``（缺字段帧跳过 / 空输出抛错）
 - ``measure_low_info``：``fps <= 0`` 抛 ``LowInfoError``；``_ffmpeg_binary`` 环境变量覆盖
 
-⚠️ **疑点（已报 02，勿固化为断言）**：``dead_windows_in`` 里连续段被「正常帧」打断时
-``close(frame.time)`` 再 ``+ step`` 会把窗口右端多推一个步长（实测：0/1/2 三帧暗 +
-t=3 正常帧 ⇒ ``end=4.0``；间隔不均时 0/1/2 暗 + t=10 正常帧 ⇒ ``end=11.0``）。
-本文件对「被正常帧打断」的用例只断言 ``start`` / ``kind`` / 个数，**不断言右端数值**。
+``dead_windows_in`` 被正常帧打断时 ``end = 末个 dead 帧时间 + step``（已修复并锁边界）。
 """
 
 from __future__ import annotations
@@ -177,10 +174,33 @@ def test_dead_windows_two_runs_separated_by_normal_frame() -> None:
 def test_dead_windows_run_terminated_by_normal_frame_start_and_kind() -> None:
     samples = LowInfoSamples(frames=(_dark(0.0), _dark(1.0), _dark(2.0), _frame(3.0)))
     windows = _windows(samples, 0.0, 4.0)
-    assert len(windows) == 1
-    assert windows[0].start == 0.0
-    assert windows[0].kind == "dark"
-    # ⚠️ 不断言 windows[0].end —— 当前实现为 4.0（边界帧 +1 步长），疑点已报 02
+    assert windows == (DeadWindow(start=0.0, end=3.0, kind="dark"),)
+
+
+def test_dead_windows_broken_by_normal_frame_end_is_exact() -> None:
+    """被正常帧打断：``end = 末个 dead 帧时间 + step`` = 2.0 + 1.0 = 3.0（不是 4.0）。"""
+    dark0 = FrameInfo(time=0.0, y_avg=0.0, y_min=0.0, y_max=200.0)
+    dark1 = FrameInfo(time=1.0, y_avg=0.0, y_min=0.0, y_max=200.0)
+    dark2 = FrameInfo(time=2.0, y_avg=0.0, y_min=0.0, y_max=200.0)
+    normal = _frame(3.0, y_avg=200.0)
+    samples = LowInfoSamples(frames=(dark0, dark1, dark2, normal))
+    windows = _windows(samples, 0.0, 4.0)
+    assert windows == (DeadWindow(start=0.0, end=3.0, kind="dark"),)
+    assert windows[0].end != 4.0
+
+
+def test_dead_windows_broken_by_uneven_gap_end_is_exact() -> None:
+    """间隔不均（0/1/2/10）：步长取间隔中位数 1.0 ⇒ end = 2.0 + 1.0 = 3.0（不是 11.0）。"""
+    frames = (
+        _dark(0.0),
+        _dark(1.0),
+        _dark(2.0),
+        _frame(10.0, y_avg=200.0),
+    )
+    samples = LowInfoSamples(frames=frames)
+    windows = _windows(samples, 0.0, 11.0)
+    assert windows == (DeadWindow(start=0.0, end=3.0, kind="dark"),)
+    assert windows[0].end != 11.0
 
 
 # ── dead_ratio_in ────────────────────────────────────────────────────────
