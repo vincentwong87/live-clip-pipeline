@@ -35,9 +35,14 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "DENSE_GROUP_LONG",
+    "DENSE_GROUP_SHORT",
+    "DENSE_LONG_RANGE",
+    "DENSE_SHORT_RANGE",
     "GROUP_STYLE_INDEX",
     "SESSION",
     "SmokeFixture",
+    "build_dense_fixture",
     "build_fixture",
 ]
 
@@ -49,6 +54,14 @@ GROUP_STYLE_INDEX = 1
 
 #: 款号（必须与 match_result 里的 sku 一致，cover 靠它找商品图）
 _GALLERY_SKU = "SMOKE-SKU-001"
+
+#: dense 两段布局：组 1 的锚定子句总时长 1.2s（< 默认地板 10s ⇒ 跳过），
+#: 组 2 的总时长 11.4s（≥ 地板 ⇒ 出片）。两个 dense 区间相隔 2s，dense fixture
+#: 会把 ``[steps.grouping].gap_seconds`` 调到 0.5 ⇒ 切成两组（复用同一段源视频）。
+DENSE_SHORT_RANGE = (1.0, 3.0)
+DENSE_LONG_RANGE = (5.0, 19.0)
+DENSE_GROUP_SHORT = 1
+DENSE_GROUP_LONG = 2
 
 #: 卖点词（必须同时出现在 analysis 的 selling_points 和 transcript 句子里，
 #: 否则 plan_trim_windows 匹配不上 → 精剪窗口为空 → 组被跳过）
@@ -434,5 +447,237 @@ def build_fixture(
             "usage_total": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 130},
         },
     )
+
+    return fixture
+
+
+def build_dense_fixture(
+    root: Path,
+    config: Path,
+    ffmpeg_path: str,
+) -> SmokeFixture:
+    """构造 **dense 风格** e2e 夹具（复用 :func:`build_fixture` 的合成媒体）。
+
+    在标准 fixture 之上把上游产物改成「两组 dense」布局：
+
+    - 组 1（``DENSE_GROUP_SHORT``）：三句各 0.4s ⇒ 锚定总时长 1.2s
+      （< 默认 ``dense_min_out_seconds=10.0``）⇒ trim15 应跳过；
+    - 组 2（``DENSE_GROUP_LONG``）：三句各 3.8s ⇒ 锚定总时长 11.4s
+      （≥ 10.0）⇒ trim15 应产出精剪成片；
+    - 两区间相隔 2s，把 ``[steps.grouping].gap_seconds`` 调成 0.5 ⇒ 切成两组
+      （**不分段源视频**：仍复用 20s 合成视频）。
+
+    同时补齐 scoring dense 分支需要的 ``quality_checklist.json`` 字段
+    （``final_duration`` / ``selling_points`` / ``group_range`` 等）与
+    两组 ``copy.json`` / ``quality_score.json`` / ``match_result.json``。
+    """
+    fixture = build_fixture(root, config, ffmpeg_path)
+
+    # ① 切组 gap 调小（两个 dense 区间 2s 间隔 < 50 ⇒ 默认会并成一组）
+    config_text = fixture.config.read_text(encoding="utf-8")
+    replaced = config_text.replace("gap_seconds = 50.0", "gap_seconds = 0.5", 1)
+    if replaced == config_text:
+        raise RuntimeError("config.toml 里找不到 `gap_seconds = 50.0` —— dense fixture 无法缩 gap")
+    fixture.config.write_text(replaced, encoding="utf-8")
+
+    # ② analysis_llm.json —— 两个 dense 区间（各 3 个卖点，均非孤组）
+    _write_json(
+        fixture.segments_dir / "analysis_llm.json",
+        {
+            "source": "smoke",
+            "model": "MiniMax-M3.1-Flash",
+            "segments": [
+                {
+                    "segment_id": 1,
+                    "dense_ranges": [
+                        {
+                            "start": DENSE_SHORT_RANGE[0],
+                            "end": DENSE_SHORT_RANGE[1],
+                            "selling_points": list(_SELLING_POINTS),
+                        },
+                        {
+                            "start": DENSE_LONG_RANGE[0],
+                            "end": DENSE_LONG_RANGE[1],
+                            "selling_points": list(_SELLING_POINTS),
+                        },
+                    ],
+                }
+            ],
+        },
+    )
+
+    # ③ transcript.json —— 短组 3×0.4s（总 1.2s）/ 长组 3×3.8s（总 11.4s）
+    def _sentence(start: float, end: float, point: str) -> dict[str, object]:
+        text = f"这件{point}的设计很有讲究"
+        return {
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "text": text,
+            "text_corrected": text,
+        }
+
+    sentences: list[dict[str, object]] = [
+        _sentence(1.0, 1.4, _SELLING_POINTS[0]),
+        _sentence(1.5, 1.9, _SELLING_POINTS[1]),
+        _sentence(2.0, 2.4, _SELLING_POINTS[2]),
+        _sentence(5.0, 8.8, _SELLING_POINTS[0]),
+        _sentence(9.0, 12.8, _SELLING_POINTS[1]),
+        _sentence(13.0, 16.8, _SELLING_POINTS[2]),
+    ]
+    _write_json(
+        fixture.segments_dir / "transcript.json",
+        {
+            "source": "smoke",
+            "model_id": "smoke",
+            "audio_duration_s": 20.0,
+            "summary": {"sentence_count": len(sentences)},
+            "text": "".join(str(s["text"]) for s in sentences),
+            "text_corrected": "".join(str(s["text_corrected"]) for s in sentences),
+            "sentences": sentences,
+        },
+    )
+
+    # ④ quality_checklist.json —— 两组（补齐 scoring 消费的字段）
+    checklist: list[dict[str, object]] = []
+    for group_id, (start, end) in (
+        (DENSE_GROUP_SHORT, DENSE_SHORT_RANGE),
+        (DENSE_GROUP_LONG, DENSE_LONG_RANGE),
+    ):
+        span = round(end - start, 2)
+        checklist.append(
+            {
+                "group": group_id,
+                "group_id": group_id,
+                "verdict": "✅ 自动放行",
+                "duration": span,
+                "final_duration": span,
+                "unit_count": 1,
+                "selling_points": list(_SELLING_POINTS),
+                "group_range": [start, end],
+                "input_duration": span,
+                "saved_seconds": 0.0,
+            }
+        )
+    _write_json(
+        fixture.recut_dir / "quality_checklist.json",
+        {
+            "generated_at": "2026-01-01 00:00:00",
+            "params": {
+                "gap_seconds": 0.5,
+                "max_group_duration": 60.0,
+                "min_selling_points": 3,
+            },
+            "source": {"segments_dir": str(fixture.segments_dir)},
+            "counts": {
+                "dense_units": 2,
+                "groups": 2,
+                "kept": 2,
+                "orphans": 0,
+                "candidates": 2,
+                "by_verdict": {"✅ 自动放行": 2},
+            },
+            "totals": {
+                "input_s": sum(end - start for start, end in (DENSE_SHORT_RANGE, DENSE_LONG_RANGE)),
+                "output_s": sum(
+                    end - start for start, end in (DENSE_SHORT_RANGE, DENSE_LONG_RANGE)
+                ),
+            },
+            "notes": [],
+            "checklist": checklist,
+        },
+    )
+
+    # ⑤ copy.json —— 两组（标题源；package 解耦用例会在测试里删掉它）
+    rows: list[dict[str, object]] = []
+    for group_id, (start, end) in (
+        (DENSE_GROUP_SHORT, DENSE_SHORT_RANGE),
+        (DENSE_GROUP_LONG, DENSE_LONG_RANGE),
+    ):
+        rows.append(
+            {
+                "style_index": group_id,
+                "style_code": "",
+                "segment_id": 1,
+                "start": start,
+                "end": end,
+                "title": f"香云纱盘扣上衣{group_id}",
+                "description": "真丝面料，宽松直筒版型。",
+                "hashtags": ["香云纱", "真丝", "盘扣"],
+                "specific_tag": "盘扣",
+                "basis": [{"start": start, "end": end, "claim": "主播讲到盘扣工艺。"}],
+                "risk_flags": [],
+                "term_fixes": [],
+            }
+        )
+    _write_json(fixture.segments_dir / "copy.json", rows)
+
+    # ⑥ scoring/quality_score.json —— 两组（scoring 重跑前的占位；package 直接跑也要它）
+    _write_json(
+        fixture.recut_dir / "scoring" / "quality_score.json",
+        {
+            "generated_at": "2026-01-01T00:00:00+08:00",
+            "step": "scoring",
+            "probe": False,
+            "note": "smoke fixture",
+            "params": {"gap_seconds": 0.5, "max_group_duration": 60.0},
+            "ledger_note": "smoke",
+            "scores": [
+                {
+                    "group_id": group_id,
+                    "group_range": [start, end],
+                    "sku": "",
+                    "verdict": "✅ 自动放行",
+                    "duration": round(end - start, 2),
+                    "raw": {},
+                }
+                for group_id, (start, end) in (
+                    (DENSE_GROUP_SHORT, DENSE_SHORT_RANGE),
+                    (DENSE_GROUP_LONG, DENSE_LONG_RANGE),
+                )
+            ],
+        },
+    )
+
+    # ⑦ match/match_result.json —— 两组都 confirmed（款号同图库款，便于 cover）
+    match_payload: dict[str, object] = {
+        "generated_at": "2026-01-01T00:00:00+08:00",
+        "session": SESSION,
+        "model": "MiniMax-M4",
+        "params": {
+            "mode": "llm",
+            "labels_source": "",
+            "top_n": 7,
+            "frame_interval": 1.0,
+            "reasoning_effort": "low",
+            "max_tokens": 8000,
+        },
+        "groups": [
+            {
+                "group_id": group_id,
+                "final_score": 90.0,
+                "assignment": {"status": "confirmed", "sku": _GALLERY_SKU},
+                "confidence": "高",
+                "reason": "smoke fixture",
+                "video_description": "象牙白长袖立领衬衫式上衣，宽松直筒廓形。",
+                "selected_frames": [1],
+                "cover_frame": 1,
+                "cover_sec": None,
+                "cover_desc": "smoke",
+                "no_match": False,
+                "retried": False,
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "reasoning_tokens": 10,
+                    "cached_tokens": 0,
+                    "total_tokens": 130,
+                },
+            }
+            for group_id in (DENSE_GROUP_SHORT, DENSE_GROUP_LONG)
+        ],
+        "dedup": {"dropped": [], "kept": [DENSE_GROUP_SHORT, DENSE_GROUP_LONG]},
+        "usage_total": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 130},
+    }
+    _write_json(fixture.recut_dir / "match" / "match_result.json", match_payload)
 
     return fixture

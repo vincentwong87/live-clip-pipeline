@@ -28,11 +28,22 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from smoke_fixtures import SmokeFixture, build_fixture
+from smoke_fixtures import (
+    DENSE_GROUP_LONG,
+    DENSE_GROUP_SHORT,
+    DENSE_LONG_RANGE,
+    DENSE_SHORT_RANGE,
+    SmokeFixture,
+    build_dense_fixture,
+    build_fixture,
+)
 from smoke_support import StubEnv, build_stub_env, run_batch_cli
 
 pytestmark = pytest.mark.e2e
@@ -61,6 +72,15 @@ def fixture(tmp_path: Path, ffmpeg_path: str) -> SmokeFixture:
     repo_root = Path(__file__).resolve().parents[2]
     config = repo_root / "config.toml"
     return build_fixture(root, config, ffmpeg_path)
+
+
+@pytest.fixture
+def dense_fixture(tmp_path: Path, ffmpeg_path: str) -> SmokeFixture:
+    """dense 风格 smoke 场次（两组：短组 < 地板跳过 / 长组 ≥ 地板出片）。"""
+    root = tmp_path / "data"
+    repo_root = Path(__file__).resolve().parents[2]
+    config = repo_root / "config.toml"
+    return build_dense_fixture(root, config, ffmpeg_path)
 
 
 def _env(fixture: SmokeFixture) -> StubEnv:
@@ -138,6 +158,59 @@ def _cli_args(fixture: SmokeFixture, *extra: str) -> list[str]:
         "smoke_account",
         *extra,
     ]
+
+
+def _dense_cli_args(fixture: SmokeFixture, *extra: str) -> list[str]:
+    """dense 线 run_batch 参数：从 scoring 续跑（必须重跑 scoring 才走 dense 分支）。"""
+    return [
+        "--root",
+        str(fixture.root),
+        "--config",
+        str(fixture.config),
+        "--session",
+        fixture.session,
+        "--line",
+        "recut",
+        # ⚠️ **必须从 scoring 续跑**：--resume-from match 会跳过 scoring ⇒
+        # quality_score.json 不会重写 ⇒ 测不到 scoring dense 分支。
+        "--resume-from",
+        "scoring",
+        "--style",
+        "dense",
+        "--submit",
+        "--account",
+        "smoke_account",
+        *extra,
+    ]
+
+
+def _run_script(
+    script: str,
+    args: list[str],
+    *,
+    env: dict[str, str],
+    cwd: Path,
+) -> subprocess.CompletedProcess[str]:
+    """直接跑一个 CLI 脚本（子进程；带 sitecustomize 打桩 + kaipai 拦截）。"""
+    return subprocess.run(
+        [sys.executable, script, *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+
+
+def _trim_floor(fixture: SmokeFixture) -> float:
+    """读 fixture config 的 dense 地板值（--style dense 的判定基准）。"""
+    payload = tomllib.loads(fixture.config.read_text(encoding="utf-8"))
+    steps = payload.get("steps", {})
+    trim_cfg = steps.get("trim15concat", {}) if isinstance(steps, dict) else {}
+    value = trim_cfg.get("dense_min_out_seconds") if isinstance(trim_cfg, dict) else None
+    assert isinstance(value, int | float), f"config 缺 dense_min_out_seconds：{trim_cfg}"
+    return float(value)
 
 
 # ── 冒烟：编排层能起来 ─────────────────────────────────────────────────────
@@ -307,3 +380,144 @@ def test_skip_existing_does_not_repackage(
         f"package 没跳过已出片条目 —— skip-existing 没生效\n{output}"
     )
     assert "全部条目已出片 —— 无需提交" in output, output
+
+
+# ── dense 风格（2.1）────────────────────────────────────────────────────────
+
+
+def test_dense_style_e2e_chain(
+    dense_fixture: SmokeFixture,
+    repo_root: Path,
+) -> None:
+    """dense 风格端到端接线：scoring dense 分支 → trim15 地板 → package 出片。
+
+    三点验证（prompt-05-dense-e2e-smoke）：
+    1. scoring dense 分支：``quality_score.json`` rows 含 ``dense_estimate_seconds``（≥0）；
+    2. trim15 dense 地板：拼接总时长 < ``dense_min_out_seconds`` 的组被跳过、
+       ≥ 地板的组出片（``trim_report.json`` 的 ``skipped`` / ``succeeded`` 与 rows）；
+    3. package 出片：只有长组进入成片（短组无精剪、无成片）。
+    """
+    floor = _trim_floor(dense_fixture)
+    proc = run_batch_cli(
+        _dense_cli_args(dense_fixture),
+        env=_env(dense_fixture).env,
+        cwd=repo_root,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 0, output
+
+    # ── 1. scoring dense 分支 ───────────────────────────────────────────
+    score_path = dense_fixture.recut_dir / "scoring" / "quality_score.json"
+    score_payload = json.loads(score_path.read_text(encoding="utf-8"))
+    assert score_payload.get("params", {}).get("style") == "dense", score_payload
+    score_rows = score_payload.get("scores")
+    assert isinstance(score_rows, list) and len(score_rows) == 2, score_payload
+    by_group = {int(row["group_id"]): row for row in score_rows}
+    for row in score_rows:
+        estimate = row.get("dense_estimate_seconds")
+        assert isinstance(estimate, int | float), f"row 缺 dense_estimate_seconds：{row}"
+        assert estimate >= 0, f"dense_estimate_seconds < 0：{row}"
+    short_est = float(by_group[DENSE_GROUP_SHORT]["dense_estimate_seconds"])
+    long_est = float(by_group[DENSE_GROUP_LONG]["dense_estimate_seconds"])
+    assert short_est < floor, f"短组预估 {short_est} 应 < 地板 {floor}"
+    assert long_est >= floor, f"长组预估 {long_est} 应 ≥ 地板 {floor}"
+
+    # ── 2. trim15 dense 地板 ────────────────────────────────────────────
+    trimmed = dense_fixture.recut_dir / "trimmed"
+    trim_report = json.loads((trimmed / "trim_report.json").read_text(encoding="utf-8"))
+    assert trim_report.get("style") == "dense", trim_report
+    assert trim_report.get("groups_total") == 2, trim_report
+    assert trim_report.get("skipped") == 1, trim_report
+    assert trim_report.get("succeeded") == 1, trim_report
+    assert trim_report.get("failed") == 0, trim_report
+    trim_rows = trim_report.get("rows")
+    assert isinstance(trim_rows, list) and len(trim_rows) == 1, trim_report
+    long_row = trim_rows[0]
+    assert int(long_row["group"]) == DENSE_GROUP_LONG, long_row
+    assert long_row.get("status") == "ok", long_row
+    assert long_row.get("style") == "dense", long_row
+    assert float(long_row["duration"]) >= floor, long_row
+    # 短组被跳过（< 地板）：实现把 skipped 记 summary，不写 rows、不产精剪文件
+    assert not (trimmed / f"group{DENSE_GROUP_SHORT:02d}_精剪.mp4").exists()
+    assert (trimmed / f"group{DENSE_GROUP_LONG:02d}_精剪.mp4").exists()
+
+    # ── 3. package 出片（只有长组）──────────────────────────────────────
+    _assert_packaged(dense_fixture, output)
+    long_key = f"{dense_fixture.session}@{DENSE_LONG_RANGE[0]:.3f}"
+    short_key = f"{dense_fixture.session}@{DENSE_SHORT_RANGE[0]:.3f}"
+    assert (dense_fixture.packaged_dir / f"{long_key}.mp4").exists(), output
+    assert not (dense_fixture.packaged_dir / f"{short_key}.mp4").exists(), output
+    meta = json.loads((dense_fixture.packaged_dir / f"{long_key}.json").read_text(encoding="utf-8"))
+    assert meta.get("title") == "香云纱盘扣上衣2", meta
+
+
+def test_package_decoupled_from_copy_json(
+    dense_fixture: SmokeFixture,
+    repo_root: Path,
+) -> None:
+    """package 条目源 = ``trimmed/group<NN>_精剪.mp4``，copy.json 缺失也能出候选。
+
+    做法：删掉 ``copy.json`` ⇒ 直接跑 trim15concat（dense）产出精剪成片 ⇒
+    直接跑 ``run_package --recut-session``。判据：
+    - 产物输出「未找到文案清单」但仍「待处理 1 条」；
+    - 标题走卖点词兜底（来自 ``trim_report.json`` 的 ``selling_points_hit``）；
+    - 成片落盘且 meta.title = 兜底标题（不是 copy.json 的标题）。
+    """
+    copy_path = dense_fixture.segments_dir / "copy.json"
+    copy_path.unlink()
+    env = _env(dense_fixture).env
+
+    # ① trim15concat（dense）产出 trimmed/group02_精剪.mp4
+    trim_proc = _run_script(
+        "scripts/run_step.py",
+        [
+            "trim15concat",
+            "--root",
+            str(dense_fixture.root),
+            "--config",
+            str(dense_fixture.config),
+            "--session",
+            dense_fixture.session,
+            "--style",
+            "dense",
+        ],
+        env=env,
+        cwd=repo_root,
+    )
+    assert trim_proc.returncode == 0, trim_proc.stdout + trim_proc.stderr
+    trimmed_clip = dense_fixture.recut_dir / "trimmed" / f"group{DENSE_GROUP_LONG:02d}_精剪.mp4"
+    assert trimmed_clip.exists()
+
+    # ② package：copy.json 缺失仍能列出候选并出片
+    pkg_proc = _run_script(
+        "scripts/run_package.py",
+        [
+            "--root",
+            str(dense_fixture.root),
+            "--config",
+            str(dense_fixture.config),
+            "--session",
+            dense_fixture.session,
+            "--recut-session",
+            dense_fixture.session,
+            "--submit",
+            "--max-items",
+            "5",
+        ],
+        env=env,
+        cwd=repo_root,
+    )
+    output = pkg_proc.stdout + pkg_proc.stderr
+    assert pkg_proc.returncode == 0, output
+    assert "未找到文案清单" in output, output
+    assert "待处理 1 条" in output, output
+    assert "group02 无文案 → 卖点词兜底标题" in output, output
+    # copy.json 的标题已不存在；兜底标题来自卖点词
+    assert "香云纱盘扣上衣2" not in output, output
+
+    long_key = f"{dense_fixture.session}@{DENSE_LONG_RANGE[0]:.3f}"
+    packaged = dense_fixture.packaged_dir / f"{long_key}.mp4"
+    assert packaged.exists(), output
+    meta = json.loads((dense_fixture.packaged_dir / f"{long_key}.json").read_text(encoding="utf-8"))
+    assert meta.get("title") == "香云纱·盘扣·真丝", meta
+    assert meta.get("style_code") == "SMOKE-SKU-001", meta
