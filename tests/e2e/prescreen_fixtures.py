@@ -102,15 +102,21 @@ class MediaSpec:
 #:
 #: **段结构与 RES-011 一致**（这是关键 —— 判定靠的是段内比例，不是绝对秒数）：
 #:
-#: - ps4：段01 = A1(160 正常) + E(320 噪点) + C1(160 正常) ⇒ 低信息 ≈ 50%
+#: - ps4：段01 = A1(160 正常) + E2(340 噪点) + C1(160 正常) ⇒ 低信息 ≈ 51%
 #: - ps5：段01 = H(30 正常) + E(320 噪点) ⇒ 低信息 ≈ 91%
 #:
-#: ⚠️ **段长必须 ≥300s**（``min_style_seconds=300``）⇒ 噪点段 E 不能缩短。
+#: ⚠️ **段长必须 ≥300s**（``min_style_seconds=300``）⇒ 噪点段不能缩短。
+#:
+#: ⚠️ **ps4 用 340s 噪点而不是 320s**（2026-12-21）：320 时段内黑画面占比 = 320/641
+#: = 49.92%，**恰好落在 flag 阈值 0.50 下方** —— 旧 lowinfo 右端边界 bug 会把它虚高
+#: 到 >0.50 才「碰巧 flagged」；03 修掉边界 bug（commit 4797a7a）后真实值是 49.92%
+#: ⇒ decision=kept，e2e 红。半废段素材本身就该明确高于 50%（340/661 = 51.4%），
+#: 不是去改产品阈值迁就素材。ps5 不受影响，仍复用 320s 的 E。
 PRESCREEN_CASES: dict[str, list[MediaSpec]] = {
     # ps4 = 半废段 ⇒ 只软标记（F2），硬淘汰 0
     "ps4": [
         MediaSpec("A1", "normal", 160),
-        MediaSpec("E", "noise", 320),
+        MediaSpec("E2", "noise", 340),
         MediaSpec("C1", "normal", 160),
         MediaSpec("G", "gray", 10),
         MediaSpec("C", "normal", 320),
@@ -270,9 +276,13 @@ def ensure_media(
             _synthesize(spec, dest)
 
     # ② 拼装样片
-    sample = root / f"{case}-sample.mp4"
+    # ⚠️ 样片文件名带 specs 指纹 —— 改规格后旧样片自动失效（不再被误命中）。
+    # 之前固定叫 ``{case}-sample.mp4``：改规范只换了段素材的 key，拼好的样片
+    # 仍命中旧文件 ⇒ 规格改了素材没变（2026-12-21 踩到）。
+    case_key = hashlib.sha256("|".join(s.key for s in specs).encode()).hexdigest()[:8]
+    sample = root / f"{case}-{case_key}-sample.mp4"
     if not sample.exists():
-        _concat(specs, sample, root / f"{case}-work")
+        _concat(specs, sample, root / f"{case}-{case_key}-work")
 
     # ③ 复验
     if verify:

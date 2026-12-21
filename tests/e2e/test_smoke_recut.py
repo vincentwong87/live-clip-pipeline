@@ -375,11 +375,13 @@ def test_skip_existing_does_not_repackage(
 
     # ⚠️ **不能断言 mtime 不变** —— upload_prepare 的「封面烧帧」会**重写**
     # 成片（把封面烧进 mp4）⇒ mtime 必变。真正的验收点是 **package 步骤
-    # 跳过了已出片条目**（输出里的「跳过 N 条已出片」）。
-    assert "跳过 1 条已出片" in output, (
+    # 跳过了已出片条目**（输出里的「跳过 N 条（--skip-existing…）」）。
+    # ⚠️ 文案 2026-12-21 随 03 加入 submitted 跳过后更新（commit 3414b1e）：
+    # 跳过原因现在是「已出片或已提交未完成」两态合并计数。
+    assert "跳过 1 条（--skip-existing" in output, (
         f"package 没跳过已出片条目 —— skip-existing 没生效\n{output}"
     )
-    assert "全部条目已出片 —— 无需提交" in output, output
+    assert "全部条目已出片 / 已提交 —— 无需提交" in output, output
 
 
 # ── dense 风格（2.1）────────────────────────────────────────────────────────
