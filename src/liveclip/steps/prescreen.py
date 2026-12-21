@@ -52,12 +52,14 @@ from liveclip.prescreen import (
     LowInfoView,
     PrescreenReport,
     PrescreenResult,
+    ResolutionView,
     SegmentView,
     StyleBoundary,
     prescreen,
 )
 from liveclip.prescreen import PrescreenConfig as CorePrescreenConfig
 from liveclip.preselect import MotionSamples
+from liveclip.resolution import ResolutionSamples
 
 __all__ = ["REJECTED_DIR_NAME", "run"]
 
@@ -100,6 +102,26 @@ def run(ws: Workspace, cfg: PrescreenConfig, report: ReportWriter) -> StepOutcom
     # ── ② 低信息（新增原语）───────────────────────────────────────────
     low_info = _load_low_info(source, cfg, report)
 
+    # ── ②.5 分辨率采样（2.1 B-1）───────────────────────────────────────
+    resolution = _load_resolution(source, cfg, report)
+    duration = _source_duration(source, report) if resolution else 0.0
+    main_resolution = _main_resolution_of(resolution, duration)
+    if main_resolution is not None:
+        report.success(
+            "prescreen",
+            "resolution",
+            f"主流分辨率 {main_resolution[0]}x{main_resolution[1]}（关键帧 {len(resolution)} 个）",
+            width=main_resolution[0],
+            height=main_resolution[1],
+            keyframes=len(resolution),
+        )
+    elif cfg.reject_low_resolution:
+        report.warning(
+            "prescreen",
+            "resolution",
+            "主流分辨率不可得（关键帧 <2 或采样失败）—— 分辨率判据 P4 跳过",
+        )
+
     # ── ③ 分级判定 ────────────────────────────────────────────────────
     def static_ratio_of(segment: SegmentView) -> float:
         seconds = motion.static_seconds_in(
@@ -135,6 +157,9 @@ def run(ws: Workspace, cfg: PrescreenConfig, report: ReportWriter) -> StepOutcom
             dead_windows=tuple((w.start, w.end) for w in windows),
         )
 
+    def resolution_of(segment: SegmentView) -> ResolutionView:
+        return _resolution_in(resolution, segment.start, segment.end)
+
     boundaries = _load_style_boundaries(ws, report)
 
     result = prescreen(
@@ -142,6 +167,8 @@ def run(ws: Workspace, cfg: PrescreenConfig, report: ReportWriter) -> StepOutcom
         static_ratio_of=static_ratio_of,
         low_info_of=low_info_of,
         style_boundaries=boundaries,
+        resolution_of=resolution_of,
+        main_resolution=main_resolution,
         config=_to_core_config(cfg),
         source=str(source),
     )
@@ -247,6 +274,7 @@ def _to_core_config(cfg: PrescreenConfig) -> CorePrescreenConfig:
         reject_min_seconds=cfg.reject_min_seconds,
         flag_min_seconds=cfg.flag_min_seconds,
         flag_style_overlap=cfg.flag_style_overlap,
+        reject_low_resolution=cfg.reject_low_resolution,
     )
 
 
@@ -312,6 +340,76 @@ def _load_low_info(source: Path, cfg: PrescreenConfig, report: ReportWriter) -> 
     except LowInfoError as exc:
         report.warning("prescreen", "low-info", f"低信息测量失败（不阻断，该判据不生效）：{exc}")
         return LowInfoSamples()
+
+
+def _load_resolution(source: Path, cfg: PrescreenConfig, report: ReportWriter) -> ResolutionSamples:
+    """测分辨率（**新增原语** ``resolution.measure_resolution``，2.1 B-1）。
+
+    失败不阻断（**宁漏勿杀**）—— 缺分辨率信号时 P4 判据不生效，其余判据照常。
+    """
+    del cfg  # 采样不需要阈值；保留签名与 _load_motion/_load_low_info 对齐
+    from liveclip.resolution import ResolutionError, measure_resolution
+
+    try:
+        return measure_resolution(source)
+    except ResolutionError as exc:
+        report.warning("prescreen", "resolution", f"分辨率采样失败（不阻断，P4 判据不生效）：{exc}")
+        return ResolutionSamples()
+
+
+def _source_duration(source: Path, report: ReportWriter) -> float:
+    """源文件时长（用于「最后一个关键帧的跨度 = 文件时长 − 当前 time」）。"""
+    from liveclip.core.probe import ProbeError, probe
+
+    try:
+        return probe(source).duration_seconds
+    except (ProbeError, OSError, ImportError) as exc:
+        report.warning(
+            "prescreen", "resolution", f"源文件时长探测失败（主流按最后关键帧封顶）：{exc}"
+        )
+        return 0.0
+
+
+def _main_resolution_of(samples: ResolutionSamples, duration: float) -> tuple[int, int] | None:
+    """**全场主流分辨率** = 时长加权众数（每个关键帧的跨度 = 下一个关键帧 time − 当前 time；
+    最后一个 = 文件时长 − 当前 time）。
+
+    关键帧数 < 2 ⇒ 不可得（返回 None）⇒ P4 判据整体跳过。
+    """
+    n = len(samples.times)
+    if n < 2:
+        return None
+    end_time = duration if duration > samples.times[-1] else samples.times[-1]
+    weights: dict[tuple[int, int], float] = {}
+    for index in range(n):
+        moment = samples.times[index]
+        nxt = samples.times[index + 1] if index + 1 < n else end_time
+        span = max(0.0, nxt - moment)
+        key = (samples.widths[index], samples.heights[index])
+        weights[key] = weights.get(key, 0.0) + span
+    if not weights:
+        return None
+    return max(weights.items(), key=lambda item: item[1])[0]
+
+
+def _resolution_in(samples: ResolutionSamples, start: float, end: float) -> ResolutionView:
+    """段 ``[start, end)`` 内**跨度加权最大**的 ``(width, height)``。
+
+    段内无关键帧 ⇒ ``ResolutionView(available=False)``（跳过该判据，不误杀）。
+    """
+    n = len(samples.times)
+    indices = [i for i in range(n) if start <= samples.times[i] < end]
+    if not indices:
+        return ResolutionView(available=False)
+    weights: dict[tuple[int, int], float] = {}
+    for index in indices:
+        moment = samples.times[index]
+        nxt = samples.times[index + 1] if index + 1 < n else end
+        span = max(0.0, min(nxt, end) - moment)
+        key = (samples.widths[index], samples.heights[index])
+        weights[key] = weights.get(key, 0.0) + span
+    width, height = max(weights.items(), key=lambda item: item[1])[0]
+    return ResolutionView(width=width, height=height, available=True)
 
 
 def _load_style_boundaries(ws: Workspace, report: ReportWriter) -> tuple[StyleBoundary, ...]:

@@ -42,7 +42,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from liveclip.core.config import ConfigError, UploadConfig, load_step_config
+from liveclip.core.config import (
+    AccountConfig,
+    ConfigError,
+    UploadConfig,
+    load_account_config,
+    load_default_account,
+    load_step_config,
+)
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.hashing import file_sha256
 from liveclip.core.workspace import Workspace
@@ -57,11 +64,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="环节 5 发布（TikTok Studio，CDP 自动化）")
     parser.add_argument("--root", default="data", type=Path, help="落盘根目录（默认 data）")
     parser.add_argument("--session", required=True, help="场次 ID（如 20261207）")
-    parser.add_argument("--account", default=None, help="目标账号（覆盖 config）")
+    parser.add_argument(
+        "--account",
+        default=None,
+        help=(
+            "账号配置 key（``[accounts.<name>]``）—— 省略用顶层 default_account；"
+            "缺段硬报错（ADR-048）"
+        ),
+    )
     parser.add_argument(
         "--location",
         default=None,
-        help=("发布位置（覆盖 config 的 ``[steps.upload].location``）—— 给空串 = 不填位置"),
+        help=("发布位置（覆盖账号配置的 ``[accounts.<name>].location``）—— 给空串 = 不填位置"),
     )
     parser.add_argument("--config", default=Path("config.toml"), type=Path, help="配置文件路径")
     parser.add_argument(
@@ -128,16 +142,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg: UploadConfig = load_step_config(args.config, "upload", UploadConfig)
+        # ⚠️ **--account 语义升级为账号配置 key**（ADR-048 决策 3）：
+        # 不传用 default_account 兜底；缺段硬报错，绝不静默回退到别的账号。
+        account = args.account if args.account is not None else load_default_account(args.config)
+        account_cfg: AccountConfig = load_account_config(args.config, account)
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
-        return EXIT_USAGE
-
-    account = args.account if args.account is not None else cfg.account
-    if not account:
-        print(
-            "参数错误：必须给目标账号（--account 或 config 的 [steps.upload].account）",
-            file=sys.stderr,
-        )
         return EXIT_USAGE
 
     mode = args.mode or cfg.mode
@@ -145,10 +155,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"参数错误：mode={mode!r} 非法（只支持 {'/'.join(PUBLISH_MODES)}）", file=sys.stderr)
         return EXIT_USAGE
 
-    # ⚠️ **位置是账号级配置**（STD-009 §3.3）—— 换账号改 config，代码零改动。
-    # 空 = 不填位置（字段本身可选）。
-    location = args.location if args.location is not None else cfg.location
-    location_expect = cfg.location_expect
+    # ⚠️ **位置是账号级配置**（STD-009 §3.3 / ADR-048）—— 读 [accounts.<account>]。
+    # 空 = 不填位置（字段本身可选）；--location 仍可显式覆盖。
+    location = args.location if args.location is not None else account_cfg.location
+    location_expect = account_cfg.location_expect
 
     packaged_dir = ws.clips / "_packaged"
     items = _collect_items(packaged_dir, args.only, ws.ledger / "edited.json")
@@ -157,7 +167,11 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_FAILED
 
     ledger_path = args.ledger or (ws.ledger / LEDGER_NAME)
-    ledger = _load_ledger(ledger_path)
+    try:
+        ledger = _load_ledger(ledger_path)
+    except PublishError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return EXIT_FAILED
 
     try:
         when = _parse_when(args.at)
@@ -165,7 +179,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"参数错误：{exc}", file=sys.stderr)
         return EXIT_USAGE
 
-    print(f"mode = {mode}   账号 = {account}   条目数 = {len(items)}")
+    print(
+        f"mode = {mode}   账号 = {account}   位置 = {location or '(不填)'}   条目数 = {len(items)}"
+    )
     if mode == "auto" and not args.confirm:
         print(
             "⚠️ auto 模式但**没给 --confirm** —— 本次只跑到点发布前"
@@ -378,6 +394,14 @@ def _publish_one(
             result.message += "（tab 已保留，可直接在浏览器点发布）"
         return result
 
+    # ⚠️ 洞 3（人工兜底，方案 b）：点发布是不可逆外发，记账(_record)在其后。
+    # 此窗口崩溃 = 已发布但账本无记录 ⇒ 重跑重复发布。不加 PENDING 预写
+    # （单人使用概率极低），人工兜底见 SOP §2.6。
+    print(
+        "  ⏳ 即将点发布 —— 此动作不可逆；若在「点发布后、记账前」崩溃，"
+        "按 SOP §2.6 人工查后台确认是否已发布。",
+        file=sys.stderr,
+    )
     publisher.click_publish()
     video_id = publisher.read_video_id()
     if not video_id:
@@ -539,13 +563,22 @@ def _parse_when(raw: str | None) -> datetime | None:
 
 
 def _load_ledger(path: Path) -> UploadLedger:
-    """读上传账本（文件不存在 = 空账本）。"""
+    """读上传账本。
+
+    文件**不存在** = 空账本（首次运行）。
+    文件**存在但读不出来**（损坏）= **抛 PublishError 报错拒发**，
+    绝不静默返回空账本 —— 否则「已发过」的记录全丢，幂等失效，重复发布。
+    """
     if not path.exists():
         return UploadLedger()
     try:
         return UploadLedger.load(path)
-    except (OSError, json.JSONDecodeError):
-        return UploadLedger()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise PublishError(
+            f"上传账本损坏，拒绝发布（避免重复上传）：{path}\n"
+            f"  原因：{exc}\n"
+            "  请手动修复账本后再跑；不确定就直接停下等人确认。"
+        ) from exc
 
 
 if __name__ == "__main__":

@@ -169,13 +169,16 @@ class LowInfoSamples:
         step = self._step(picked)
         windows: list[DeadWindow] = []
         run_start: float | None = None
+        # 最后一个 dead 帧的 time —— 窗口右端统一按 `run_last_time + step` 算。
+        # ⚠️ 不能传打断帧的 time（那已是末个 dead 帧 + step，再加一个 step 会多算一段）。
+        run_last_time: float | None = None
         run_points = 0
         run_dark = 0
         run_flat = 0
 
-        def close(last_time: float) -> None:
-            nonlocal run_start, run_points, run_dark, run_flat
-            if run_start is None:
+        def close() -> None:
+            nonlocal run_start, run_last_time, run_points, run_dark, run_flat
+            if run_start is None or run_last_time is None:
                 return
             if run_points * step >= min_run_seconds:
                 if run_dark == run_points:
@@ -184,8 +187,9 @@ class LowInfoSamples:
                     kind = "flat"
                 else:
                     kind = "mixed"
-                windows.append(DeadWindow(start=run_start, end=last_time + step, kind=kind))
+                windows.append(DeadWindow(start=run_start, end=run_last_time + step, kind=kind))
             run_start = None
+            run_last_time = None
             run_points = 0
             run_dark = 0
             run_flat = 0
@@ -196,12 +200,13 @@ class LowInfoSamples:
             if is_dark or is_flat:
                 if run_start is None:
                     run_start = frame.time
+                run_last_time = frame.time
                 run_points += 1
                 run_dark += 1 if is_dark else 0
                 run_flat += 1 if is_flat else 0
             else:
-                close(frame.time)
-        close(picked[-1].time)
+                close()
+        close()
 
         return tuple(windows)
 

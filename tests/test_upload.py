@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from liveclip.upload import (
@@ -182,3 +183,24 @@ def test_from_dict_new_ledger_reads_scheduled_at() -> None:
     }
     record = UploadRecord.from_dict(payload)
     assert record.scheduled_at == "2026-12-17T19:30:00+08:00"
+
+
+# ── 原子写（洞 1a）──────────────────────────────────────────────────────────
+
+
+def test_ledger_save_is_atomic_no_tmp_leftover(tmp_path: Path) -> None:
+    """``save`` 先写 ``.tmp`` 再 ``replace`` ⇒ 正常路径下无 ``.tmp`` 残留、JSON 可读。"""
+    ledger = UploadLedger(
+        records=(
+            _record("A001", "d" * 64, UploadStatus.SUCCEEDED, "v1"),
+            _record("A002", "e" * 64, UploadStatus.PENDING),
+        )
+    )
+    path = tmp_path / "upload.json"
+    ledger.save(path)
+
+    assert (tmp_path / "upload.json.tmp").exists() is False
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert len(payload["records"]) == 2
+    loaded = UploadLedger.load(path)
+    assert len(loaded.records) == len(ledger.records) == 2

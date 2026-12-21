@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import inspect
 import subprocess
 from pathlib import Path
 
@@ -109,3 +110,25 @@ def test_burn_cover_with_sar_mismatch_source_succeeds(tmp_path: Path) -> None:
     result = verify_burn(raw, out)
     assert result.duration_delta == pytest.approx(0.0, abs=0.1)
     assert result.video_codec == "hevc"
+
+
+def test_build_cover_burn_args_loops_cover_once_before_cover_input() -> None:
+    """B-3 / ADR-050 决策 4：封面静态图必须 ``-loop 1``，且紧贴封面 ``-i`` 之前。"""
+    args = build_cover_burn_args(Path("raw.mp4"), Path("cover.jpg"), Path("out.mp4"))
+    assert args.count("-loop") == 1
+    loop_index = args.index("-loop")
+    assert args[loop_index + 1] == "1"
+    cover_input_index = args.index(str(Path("cover.jpg")))
+    raw_input_index = args.index(str(Path("raw.mp4")))
+    assert args[raw_input_index - 1] == "-i"
+    assert args[cover_input_index - 1] == "-i"
+    # -loop 1 必须位于封面 -i 之前（序列：-i raw ... -loop 1 -i cover）
+    assert raw_input_index < loop_index < cover_input_index
+    assert raw_input_index - 2 < 0 or "-loop" not in args[:raw_input_index]
+    # 封面 -i 之后仍接 -filter_complex
+    assert args[cover_input_index + 1] == "-filter_complex"
+
+
+def test_burn_cover_default_tolerance_is_0_05() -> None:
+    """B-3：默认时长容差放宽到 0.05s（30fps 帧网格 + 元数据少报 ~19ms）。"""
+    assert inspect.signature(burn_cover).parameters["tolerance"].default == 0.05

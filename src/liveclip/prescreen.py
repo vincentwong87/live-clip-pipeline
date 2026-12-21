@@ -56,6 +56,8 @@ __all__ = [
     "PrescreenReport",
     "PrescreenResult",
     "RejectCode",
+    "ResolutionOf",
+    "ResolutionView",
     "SegmentView",
     "StaticRatioOf",
     "StyleBoundary",
@@ -101,6 +103,8 @@ class RejectCode:
     P_STATIC = "P2"
     #: 段时长极短
     P_TOO_SHORT = "P3"
+    #: 分辨率低于主流（2.1 B-1：HLS ABR 低分辨率片段，进开拍会被拉变形）
+    P_LOW_RESOLUTION = "P4"
 
     # ── 软标记（F*）──────────────────────────────────────────────────
     #: 静止讲解嫌疑（静止占比中等）
@@ -118,6 +122,7 @@ class RejectCode:
             RejectCode.P_LOW_INFO,
             RejectCode.P_STATIC,
             RejectCode.P_TOO_SHORT,
+            RejectCode.P_LOW_RESOLUTION,
             RejectCode.F_STATIC,
             RejectCode.F_LOW_INFO,
             RejectCode.F_SHORT,
@@ -130,6 +135,7 @@ REASON_TEXT: dict[str, str] = {
     RejectCode.P_LOW_INFO: "低信息（黑场/纯色）占比超阈",
     RejectCode.P_STATIC: "静止占比超阈",
     RejectCode.P_TOO_SHORT: "段时长极短",
+    RejectCode.P_LOW_RESOLUTION: "分辨率低于主流",
     RejectCode.F_STATIC: "静止讲解嫌疑（静止占比偏高）",
     RejectCode.F_LOW_INFO: "低信息嫌疑（黑场/纯色占比偏高）",
     RejectCode.F_SHORT: "段时长偏短（边缘）",
@@ -210,6 +216,20 @@ class LowInfoView:
         return self.dead_ratio
 
 
+@dataclass(frozen=True, slots=True)
+class ResolutionView:
+    """一段的分辨率视图（**只读数据视图** —— 核心模块不依赖 :mod:`liveclip.resolution` 的具体类型）。
+
+    :param width: 该段主导分辨率宽（px）
+    :param height: 该段主导分辨率高（px）
+    :param available: 段内**有没有关键帧样本**；False ⇒ 该判据跳过（不误杀）
+    """
+
+    width: int = 0
+    height: int = 0
+    available: bool = False
+
+
 #: 静止占比度量函数 —— ``f(segment) -> 0..1``
 #:
 #: **刻意用回调而非具体类型**（ADR-024 决策 1：四信号「可独立替换」）：
@@ -219,6 +239,9 @@ StaticRatioOf = Callable[[SegmentView], float]
 
 #: 低信息占比度量函数 —— ``f(segment) -> LowInfoView``
 LowInfoOf = Callable[[SegmentView], "LowInfoView"]
+
+#: 分辨率度量函数 —— ``f(segment) -> ResolutionView``（2.1 B-1：P4 判据）
+ResolutionOf = Callable[[SegmentView], "ResolutionView"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +265,7 @@ class PrescreenConfig:
     :param reject_min_seconds: 硬淘汰的段时长下界（秒）
     :param flag_min_seconds: 软标记的段时长下界（秒）
     :param flag_style_overlap: 款边界重叠是否软标记
+    :param reject_low_resolution: 分辨率低于主流是否硬淘汰（P4；2.1 B-1 开关）
     """
 
     dark_threshold: float = 30.0
@@ -254,6 +278,7 @@ class PrescreenConfig:
     reject_min_seconds: float = 15.0
     flag_min_seconds: float = 60.0
     flag_style_overlap: bool = True
+    reject_low_resolution: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +419,8 @@ def prescreen(
     static_ratio_of: StaticRatioOf,
     low_info_of: LowInfoOf,
     style_boundaries: Sequence[StyleBoundary] = (),
+    resolution_of: ResolutionOf | None = None,
+    main_resolution: tuple[int, int] | None = None,
     config: PrescreenConfig | None = None,
     source: str = "",
 ) -> PrescreenReport:
@@ -409,6 +436,10 @@ def prescreen(
     :param low_info_of: ``f(segment) -> LowInfoView`` —— 低信息占比。
     :param style_boundaries: 款边界区间（可选 —— match 跑过才有）。
         **缺失时该信号整体跳过**，不报错。
+    :param resolution_of: ``f(segment) -> ResolutionView`` —— 段分辨率（可选；
+        2.1 B-1 的 P4 判据）。**缺失 / 段内无样本 ⇒ 该判据跳过**（宁漏勿杀）
+    :param main_resolution: 全场主流分辨率 ``(width, height)``；**缺失
+        （关键帧 <2）⇒ P4 判据整体跳过**
     :param config: 阈值（默认全用 :class:`PrescreenConfig` 的默认值）
     :param source: 数据来源说明（写进清单）
     :return: 判定报告
@@ -423,23 +454,30 @@ def prescreen(
                 static_ratio_of=static_ratio_of,
                 low_info_of=low_info_of,
                 style_boundaries=style_boundaries,
+                resolution_of=resolution_of,
+                main_resolution=main_resolution,
                 config=cfg,
             )
         )
 
+    thresholds: dict[str, float] = {
+        "dark_threshold": cfg.dark_threshold,
+        "flat_threshold": cfg.flat_threshold,
+        "reject_low_info_ratio": cfg.reject_low_info_ratio,
+        "flag_low_info_ratio": cfg.flag_low_info_ratio,
+        "reject_static_ratio": cfg.reject_static_ratio,
+        "flag_static_ratio": cfg.flag_static_ratio,
+        "reject_min_seconds": cfg.reject_min_seconds,
+        "flag_min_seconds": cfg.flag_min_seconds,
+    }
+    if main_resolution is not None:
+        thresholds["main_width"] = float(main_resolution[0])
+        thresholds["main_height"] = float(main_resolution[1])
+
     return PrescreenReport(
         results=tuple(results),
         source=source,
-        thresholds={
-            "dark_threshold": cfg.dark_threshold,
-            "flat_threshold": cfg.flat_threshold,
-            "reject_low_info_ratio": cfg.reject_low_info_ratio,
-            "flag_low_info_ratio": cfg.flag_low_info_ratio,
-            "reject_static_ratio": cfg.reject_static_ratio,
-            "flag_static_ratio": cfg.flag_static_ratio,
-            "reject_min_seconds": cfg.reject_min_seconds,
-            "flag_min_seconds": cfg.flag_min_seconds,
-        },
+        thresholds=thresholds,
     )
 
 
@@ -449,11 +487,13 @@ def _judge(
     static_ratio_of: StaticRatioOf,
     low_info_of: LowInfoOf,
     style_boundaries: Sequence[StyleBoundary],
+    resolution_of: ResolutionOf | None,
+    main_resolution: tuple[int, int] | None,
     config: PrescreenConfig,
 ) -> PrescreenResult:
     """单段的分级判定。
 
-    **判据顺序固定**：硬淘汰先判（时长 → 低信息 → 静止），再判软标记。
+    **判据顺序固定**：硬淘汰先判（时长 → 分辨率 → 低信息 → 静止），再判软标记。
 
     硬淘汰**只记第一条**原因（最先命中的最能解释「为什么剔」，
     与 1.0 ``_reject_reason`` 同一约定）；软标记可记多条。
@@ -463,6 +503,7 @@ def _judge(
     low_info = low_info_of(segment)
     low_ratio = low_info.ratio
     overlap = _overlaps_style(segment, style_boundaries)
+    resolution = resolution_of(segment) if resolution_of is not None else None
 
     signals: dict[str, float] = {
         "duration": duration,
@@ -472,9 +513,12 @@ def _judge(
         "low_info_ratio": low_ratio,
         "style_overlap_count": float(len(overlap)),
     }
+    if resolution is not None and resolution.available:
+        signals["width"] = float(resolution.width)
+        signals["height"] = float(resolution.height)
 
     # ── 硬淘汰（P*）──────────────────────────────────────────────────
-    # 顺序：时长 → 低信息 → 静止。
+    # 顺序：时长 → 分辨率 → 低信息 → 静止。
     # ⚠️ **时长排第一** —— 时长是最硬的客观事实（段本身就是这么切出来的），
     # 先判它可以省掉后面的信号计算。
     if duration < config.reject_min_seconds:
@@ -482,6 +526,23 @@ def _judge(
             segment,
             Decision.REJECTED,
             (RejectCode.P_TOO_SHORT,),
+            signals,
+        )
+    # P4 分辨率低于主流（2.1 B-1）—— 硬淘汰。**高度 = 编码高度 height**
+    # （源是竖屏 h>w 编码、无旋转；横屏源分片 h 短也会被剔，符合
+    # 「横屏混进竖屏是坏片」的预期）。
+    # 开关关 / 无回调 / 主流不可得 / 段内无样本 ⇒ 该判据跳过（宁漏勿杀）。
+    if (
+        config.reject_low_resolution
+        and resolution is not None
+        and main_resolution is not None
+        and resolution.available
+        and resolution.height < main_resolution[1]
+    ):
+        return _result(
+            segment,
+            Decision.REJECTED,
+            (RejectCode.P_LOW_RESOLUTION,),
             signals,
         )
     if low_ratio > config.reject_low_info_ratio:

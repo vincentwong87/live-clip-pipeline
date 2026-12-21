@@ -99,6 +99,24 @@ CDP `DOM.setFileInputFiles` 直接把文件路径注入隐藏 `<input type="file
 
 ⚠️ **上传页不刷新**（§3.1）：需要重置状态就**关页重开**。
 
+### 2.6 点发布后、记账前的崩溃窗口（人工兜底，方案 b）
+
+**动作顺序**（`run_publish._publish_one` → 主流程 `_record`）：
+1. `click_publish()` 点发布 —— **唯一不可逆外发动作**
+2. `read_video_id()` 回读视频 ID（回读不到 → `SUBMITTED_UNVERIFIED`，已有「先去后台确认」提示）
+3. return result → 主流程 `_record()` 记账落盘 `upload.json`
+
+**崩溃窗口** = 从 `click_publish()` 成功、到 `_record()` 落盘之间。若此间进程被 kill（断电 / 崩溃），视频已发布但账本无记录 ⇒ 下次重跑会**重复发布**。
+
+**为什么不加机制**：单人使用，窗口只有发布流程最后几秒、概率极低。为此加「PENDING 预写」会引入状态机复杂度，是过度工程（用户 2026-12-21 拍板 **方案 b：人工兜底**）。
+
+**人工兜底流程**（发布脚本若在此窗口崩溃）：
+1. 去 Seller Center 后台 `/tiktokstudio/content`，按标题确认该条是否已发布。
+2. **已发布** → 补账本：直接跑对账回填 `reconcile_upload.py`（§5），或手工在 `upload.json` 补一条 `SUCCEEDED` 记录。
+3. **未发布** → 直接重跑。
+
+> 辅助：`_publish_one` 在点发布前会打印一条提示（指向本节），崩溃时看日志即可定位到这个窗口。
+
 ## 3. 三个坑
 
 ### 3.1 Draft.js state/DOM 不同步

@@ -79,8 +79,10 @@ default = true
 line-length = 100
 target-version = "py311"
 src = ["src", "scripts", "tests"]
-# archive/ 是已完成的调研 PoC（结论已进 docs/research/ 与 ADR），代码留档备查，
-# 不属于 liveclip 交付物。不排除它，CI 的 ruff 门禁会被 150+ 条历史风格问题直接打红。
+# archive/ 是已完成的调研 PoC（含 archive/spikes/ 一次性取证脚本；结论已进 docs/research/
+# 与 ADR），代码留档备查，不属于 liveclip 交付物。目录生命周期约定见
+# docs/standards/011-script-lifecycle.md（STD-011）：正式 CLI 入口在 scripts/、受全部门禁；
+# 一次性脚本直接落 archive/spikes/。不排除它，CI 的 ruff 门禁会被历史风格问题直接打红。
 # scripts/check_docs.py 是从 spec-adr-authoring skill 原样拷贝的门禁脚本：
 # 保持与源文件可 diff（便于同步上游更新），所以不格式化、不改逻辑。
 extend-exclude = ["archive", ".agents", "scripts/check_docs.py"]

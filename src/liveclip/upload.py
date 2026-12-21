@@ -302,6 +302,10 @@ class UploadLedger:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> UploadLedger:
+        # ⚠️ 根节点非 object（[] / "x" / 1）⇒ 抛 ValueError（不抛 AttributeError）
+        # —— 调用方（如 match._load_recent_published_skus）捕获 ValueError 后降级为空账本
+        if not isinstance(payload, dict):
+            raise ValueError(f"上传账本根节点必须是 object，得到 {type(payload).__name__}")
         rows: list[Any] = list(payload.get("records", []) or [])
         return cls(records=tuple(UploadRecord.from_dict(r) for r in rows))
 
@@ -319,12 +323,17 @@ class UploadLedger:
         注意：**每次写操作后都要立刻落盘**，不能攒到最后。
         因为「部分成功」时进程可能随时中断，账本落后于实际状态 = 无法回答
         「哪几条已经发出去了」（spec §3.6）。
+
+        ⚠️ **原子写**：先写 ``<path>.tmp`` 再 ``Path.replace``（底层 os.replace，POSIX rename 原子）——
+        直接 ``write_text`` 写一半被 kill 会截断账本，下次加载报「账本损坏」。
         """
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
             json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        tmp.replace(path)
         return path
 
 

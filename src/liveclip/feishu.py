@@ -9,11 +9,13 @@
 没有任何 POST 到 bitable 写端点的调用。这是刻意的：红线不能靠"记得别调"，
 要靠**根本没有那个函数**。
 
-**凭据不落盘、不进配置文件**（spec §4.1「复用当前浏览器 cookie」的精神）：
-凭据从环境变量读，读不到就报错，不写任何 ``.env``、不写 ``config.toml``。
+**凭据权威位置 = ``~/.workbuddy/secrets.env``（STD-012），环境变量作临时覆盖**：
+读凭证顺序 ``os.environ`` > ``~/.workbuddy/secrets.env`` > 报错。凭据**不进仓库、
+不进 ``config.toml``**（spec §4.1 精确化见 STD-012）。
 
-**Base / 表 ID 同理不进仓库** —— 仓库公开后不写真值，改由环境变量
-``FEISHU_BASE_ID`` / ``FEISHU_TABLE_ID`` 提供（真值优先级：环境变量 > 配置文件）。
+**Base / 表 ID 同理不进仓库** —— 仓库公开后不写真值，改由环境变量或
+``~/.workbuddy/secrets.env`` 的 ``FEISHU_BASE_ID`` / ``FEISHU_TABLE_ID`` 提供
+（优先级：环境变量 > secrets.env > config.toml 入参）。
 
 **数据外传边界**（spec §4.1）：本模块只读**本地**，不外传任何东西。
 真正会外传的是匹配环节（帧图 + 候选图发给 LLM）—— 那里的边界在
@@ -114,20 +116,58 @@ class Product:
         )
 
 
+#: 凭据权威文件（STD-012）：``~/.workbuddy/secrets.env``（仓库外，chmod 600）
+SECRETS_FILE_REL = Path(".workbuddy") / "secrets.env"
+
+
+def _load_secrets_file() -> dict[str, str]:
+    """读 ``~/.workbuddy/secrets.env``（STD-012）→ ``{KEY: VALUE}``。
+
+    - 文件不存在 / 不可读 ⇒ ``{}``（缺失由后续检查统一报错）；
+    - 忽略空行与 ``#`` 开头的注释行；``KEY=VALUE`` 按第一个 ``=`` 切分，
+      key / value 两侧 strip；没有 ``=`` 的行跳过；
+    - **只用标准库**（不引入第三方 dotenv 依赖）。
+    """
+    path = Path.home() / SECRETS_FILE_REL
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            continue
+        out[key] = value.strip()
+    return out
+
+
 def _resolve_ids(base_id: str, table_id: str) -> tuple[str, str]:
     """解析 Base / 表 ID。
 
-    **真值不进仓库**（spec §4.1「凭据不落盘、不进配置文件」的精神延伸）——
-    仓库公开后，Base / 表 ID 改由环境变量提供；``config.toml`` 里只留空占位符。
+    **真值不进仓库**（spec §4.1 / STD-012）—— 仓库公开后，Base / 表 ID 改由
+    环境变量或 ``~/.workbuddy/secrets.env`` 提供；``config.toml`` 里只留空占位符。
 
-    优先级：环境变量 > 调用方传入（``config.toml``）> 报错。
+    优先级：环境变量（临时覆盖）> ``~/.workbuddy/secrets.env``（权威）> 调用方传入
+    （``config.toml``）> 报错。
 
     读不到就报错 —— 静默用空 ID 只会换来一个更难懂的 404。
 
     :raises FeishuError: Base / 表 ID 未配置
     """
-    resolved_base = os.environ.get(ENV_BASE_ID, "").strip() or base_id.strip()
-    resolved_table = os.environ.get(ENV_TABLE_ID, "").strip() or table_id.strip()
+    secrets = _load_secrets_file()
+    resolved_base = (
+        os.environ.get(ENV_BASE_ID, "").strip() or secrets.get(ENV_BASE_ID, "") or base_id.strip()
+    )
+    resolved_table = (
+        os.environ.get(ENV_TABLE_ID, "").strip()
+        or secrets.get(ENV_TABLE_ID, "")
+        or table_id.strip()
+    )
     missing = [
         name
         for name, value in (
@@ -139,6 +179,7 @@ def _resolve_ids(base_id: str, table_id: str) -> tuple[str, str]:
     if missing:
         raise FeishuError(
             f"缺少飞书 Base / 表 ID：请设置环境变量 {' 与 '.join(missing)}，"
+            "或写入 ~/.workbuddy/secrets.env（STD-012），"
             "或在 config.toml 的 [steps.gallery] 里填写。"
             "仓库公开后不写真值（spec §4.1）"
         )
@@ -146,17 +187,20 @@ def _resolve_ids(base_id: str, table_id: str) -> tuple[str, str]:
 
 
 def _credentials() -> tuple[str, str]:
-    """读凭据。
+    """读凭据（STD-012）。
 
-    **不落盘、不进配置文件**（spec §4.1）。读不到就报错 ——
-    静默用空凭据只会换来一个更难懂的错误。
+    顺序：环境变量（临时覆盖）> ``~/.workbuddy/secrets.env``（权威）> 报错。
+    凭据不进仓库、不进 ``config.toml``（spec §4.1 精确化见 STD-012）。
+    读不到就报错 —— 静默用空凭据只会换来一个更难懂的错误。
     """
-    app_id = os.environ.get(ENV_APP_ID, "").strip()
-    app_secret = os.environ.get(ENV_APP_SECRET, "").strip()
+    secrets = _load_secrets_file()
+    app_id = os.environ.get(ENV_APP_ID, "").strip() or secrets.get(ENV_APP_ID, "")
+    app_secret = os.environ.get(ENV_APP_SECRET, "").strip() or secrets.get(ENV_APP_SECRET, "")
     if not app_id or not app_secret:
         raise FeishuError(
-            f"缺少飞书凭据：请设置环境变量 {ENV_APP_ID} 与 {ENV_APP_SECRET}。"
-            "凭据不落盘、不进配置文件（spec §4.1）"
+            f"缺少飞书凭据：请设置环境变量 {ENV_APP_ID} 与 {ENV_APP_SECRET}，"
+            "或写入 ~/.workbuddy/secrets.env（STD-012）。"
+            "凭据不进仓库、不进配置文件（spec §4.1 / STD-012）"
         )
     return app_id, app_secret
 
@@ -276,10 +320,16 @@ def download_image(
     """
     import httpx
 
-    table_id = os.environ.get(ENV_TABLE_ID, "").strip() or table_id.strip()
+    secrets = _load_secrets_file()
+    table_id = (
+        os.environ.get(ENV_TABLE_ID, "").strip()
+        or secrets.get(ENV_TABLE_ID, "")
+        or table_id.strip()
+    )
     if not table_id:
         raise FeishuError(
             f"缺少飞书表 ID：请设置环境变量 {ENV_TABLE_ID}，"
+            "或写入 ~/.workbuddy/secrets.env（STD-012），"
             "或在 config.toml 的 [steps.gallery] 里填写。"
             "仓库公开后不写真值（spec §4.1）"
         )

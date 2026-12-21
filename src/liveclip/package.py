@@ -35,8 +35,10 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -53,7 +55,9 @@ __all__ = [
     "compute_template_version",
     "download_artifact",
     "extract_frames",
+    "load_submitted",
     "package_clip",
+    "record_submitted",
     "smartedit_args",
     "submit_smartedit",
     "wait_for_artifact",
@@ -145,7 +149,9 @@ class PackageResult:
     """一次包装的结果。
 
     :param status: ``packaged`` = 成功并已记账 / ``submitted`` = 已提交但未拿到成片
-        （需要查会话，**不能重发**）/ ``dry_run`` = 只做了预检
+        （需要查会话，**不能重发**）/ ``dry_run`` = 只做了预检 /
+        ``dropped`` = 成片时长低于下限，**判异常直接丢弃**（2.1 B-2：不记账、
+        不产出、不停批）/ ``failed`` = 失败
     :param clip_path: 原切片
     :param output_path: 成片路径（``submitted`` 时为 None）
     :param meta_path: 同名元数据路径（``submitted`` / ``dry_run`` 时为 None）
@@ -589,6 +595,54 @@ def apply_title_overlay(
 # ══════════════════════════════════════════════════════════════════════════
 
 
+def record_submitted(
+    out_dir: Path,
+    ledger_key: str,
+    session_id: str,
+    task_ids: Sequence[str],
+) -> None:
+    """把「已提交未完成」追加落盘到 ``out_dir/_submitted.jsonl``。
+
+    这是**防重复扣豆**的持久化：进程退出后重跑，``--skip-existing`` 据此跳过。
+    jsonl 每行一条：``{"ledger_key", "session_id", "task_ids", "submitted_at"}``。
+    """
+    path = out_dir / "_submitted.jsonl"
+    line = {
+        "ledger_key": ledger_key,
+        "session_id": session_id,
+        "task_ids": list(task_ids),
+        "submitted_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
+def load_submitted(out_dir: Path) -> dict[str, dict[str, Any]]:
+    """读 ``out_dir/_submitted.jsonl`` → ``{ledger_key: record}``。
+
+    容错：坏行（JSON 解析失败 / 缺字段）**跳过不崩** —— submitted 账本不是
+    关键账本（不像 upload.json），坏一行不该让整个 package 崩。
+    同 key 多行：**后写覆盖先写**（最后一次提交信息最新）。
+    """
+    path = out_dir / "_submitted.jsonl"
+    if not path.exists():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            lk = str(rec.get("ledger_key", "") or "")
+            if lk:
+                out[lk] = rec
+        except (json.JSONDecodeError, AttributeError, TypeError):
+            continue
+    return out
+
+
 def package_clip(
     clip: Path,
     out_dir: Path,
@@ -610,6 +664,7 @@ def package_clip(
     wait_timeout: float = 600.0,
     raw_clip: Path | None = None,
     ledger_writer: Any = None,
+    min_final_duration: float = 3.0,
 ) -> PackageResult:
     """包装一条切片。
 
@@ -649,6 +704,12 @@ def package_clip(
         ``_packaged/_raw/``，再用这个参数把成片/meta/台账补齐。
     :param ledger_writer: 台账写入回调 ``(key, record) -> None``。
         **只在覆盖成功后调用** —— 失败不记账，允许重试
+    :param min_final_duration: **成片时长下限（秒，2.1 B-2）** —— 成片实测
+        时长低于此值判异常 **直接丢弃**（返回 ``status="dropped"``，不记账、
+        不产出、不停批）；``<= 0`` 关闭该校验。⚠️ 与 prescreen P3 / preselect R6
+        是不同阶段的判据，各自独立。
+        2026-12-20 由 15s 改为 3s：只兜「完全不可用」废片，卡在剪辑前
+        （挑句层 ``_DENSE_MIN_OUT_SECONDS=15s``，B-2）
     :raises PackageError: 任一步失败
     """
     if not clip.exists():
@@ -685,6 +746,7 @@ def package_clip(
             ledger_writer=ledger_writer,
             session_id=None,
             task_ids=(),
+            min_final_duration=min_final_duration,
         )
 
     # ── dry-run：只预检，不提交不扣费 ──────────────────────────────────
@@ -724,6 +786,9 @@ def package_clip(
     url = wait_for_artifact(session_id, task_ids, timeout=wait_timeout)
     if url is None:
         # **不重发** —— 可能是服务端仍在跑。重发会重复扣费。
+        # ⚠️ 先把「已提交（已扣豆）」落盘 —— 否则进程退出后这条状态丢失，
+        # 重跑会再提交再扣费（05 洞 2：submitted 持久化）。
+        record_submitted(out_dir, ledger_key, session_id, task_ids)
         return PackageResult(
             status="submitted",
             clip_path=clip,
@@ -760,6 +825,7 @@ def package_clip(
         ledger_writer=ledger_writer,
         session_id=session_id,
         task_ids=task_ids,
+        min_final_duration=min_final_duration,
     )
 
 
@@ -784,12 +850,39 @@ def _finalize_package(
     ledger_writer: Any,
     session_id: str | None,
     task_ids: tuple[str, ...],
+    min_final_duration: float = 3.0,
 ) -> PackageResult:
-    """**成片落地那一步**：拷贝 → 可选标题覆盖 → 写 meta → 记账。
+    """**成片落地那一步**：时长下限校验 → 拷贝 → 可选标题覆盖 → 写 meta → 记账。
 
     ⚠️ **记账时机 = 覆盖成功之后**（ADR-013 决策 6 Step 6）：失败不记账，
     允许重试（否则失败会留下假记录，导致后续误判为「已剪过」而漏剪）。
     """
+    # ── ②.5 成片时长下限（2.1 B-2）──────────────────────────────────────
+    # ⚠️ 直接调 ``probe``（**不走 ``_probe_duration``** —— 后者把「探测失败」
+    # 与「时长 0」都归成 0.0，无法区分）：
+    # - probe 抛 ProbeError ⇒ 记 warning，**跳过校验**（宁漏勿杀，不误判）；
+    # - probe 成功且 < 下限 ⇒ 返回 ``dropped``：不写台账、不产出成片、不覆盖
+    #   （跳过这一条继续下一条，不是失败）。
+    if min_final_duration > 0:
+        try:
+            from liveclip.core.probe import ProbeError, probe
+        except ImportError as exc:  # pragma: no cover - 依赖缺失属于环境错误
+            print(f"⚠️ 成片时长校验跳过（探测依赖不可用）：{exc}", file=sys.stderr)
+        else:
+            try:
+                info = probe(raw)
+            except ProbeError as exc:
+                print(f"⚠️ 成片时长校验跳过（探测失败，不误判）：{exc}", file=sys.stderr)
+            else:
+                duration = info.duration_seconds
+                if duration < min_final_duration:
+                    return PackageResult(
+                        status="dropped",
+                        clip_path=clip,
+                        ledger_key=ledger_key,
+                        message=f"成片时长 {duration:.1f}s < {min_final_duration}s，丢弃",
+                    )
+
     # ── ③ 标题覆盖 ──────────────────────────────────────────────────────
     final = out_dir / f"{ledger_key}.mp4"
     if apply_overlay:
@@ -1066,6 +1159,7 @@ def package_many(
     template_material_id: str | None = None,
     wait_timeout: float = 600.0,
     ledger_path: Path | None = None,
+    min_final_duration: float = 3.0,
 ) -> list[PackageResult]:
     """**顺序**包装多条（ADR-013 决策 6 Step 6：不并发）。
 
@@ -1073,6 +1167,9 @@ def package_many(
     :param stop_on_failure: True 时单条失败立即停（默认）；
         False 时继续下一条
     :param ledger_path: 台账文件路径。给了就在成功后写进去
+    :param min_final_duration: 成片时长下限（秒，2.1 B-2）—— 透传 ``package_clip``；
+        低于下限的成片返回 ``dropped``（照常 append 进结果、**不停批**）。
+        2026-12-20 由 15s 改为 3s：只兜废片，卡在剪辑前（挑句层 15s）
     """
     writer = _make_ledger_writer(ledger_path) if ledger_path else None
 
@@ -1120,6 +1217,7 @@ def package_many(
                 wait_timeout=wait_timeout,
                 raw_clip=(Path(str(item["raw_clip"])) if item.get("raw_clip") else None),
                 ledger_writer=writer,
+                min_final_duration=min_final_duration,
             )
         except PackageError as exc:
             results.append(
@@ -1135,7 +1233,8 @@ def package_many(
             continue
         results.append(result)
 
-        # 单条失败（非 submitted）立即停 —— 别让后面几条继续扣费
+        # 单条失败（非 submitted）立即停 —— 别让后面几条继续扣费。
+        # ⚠️ ``dropped``（成片时长低于下限）**不算失败** —— 不停批，继续下一条。
         if result.status == "failed" and stop_on_failure:
             break
     return results

@@ -5,6 +5,39 @@
 # **阈值全部外置到这里**（ADR-011 决策 3）：改这些值等于改业务判据，
 # 必须人审（spec §4.1「业务规则外置 + 人工确认」）。
 # 代码里的 dataclass 只是**默认值**，本文件省略即用默认 —— 默认值只有一处真相。
+# 剪辑风格属**本次需求级**（与 mode 同构）—— 落 `[steps.trim15concat].style`，不在账号段。
+# 解析优先级：CLI 显式参数 > config.toml 显式值 > dataclass 默认值（带参覆盖、不带参读配置，
+# 详见 STD-002 §1.1）。账号级策略（槽位/上限/词库）不逐字段覆盖，用 `--account` 切段。
+
+# ═══ 账号配置（ADR-048）══════════════════════════════════════════════
+# 账号 = 平台 × 地区（品类固定）。换账号 = 加一段 [accounts.<新账号>] +
+# 传 `--account 新账号`（或改 default_account），**代码 / prompt 零改动**。
+# ⚠️ 账号级策略**只在这里**：hashtag 固定格 / 发布位置 / 错峰槽位 / 每天上限 /
+#    词库路径指针 —— 不再散落在 [steps.*] 里。
+# ⚠️ 缺段硬报错（「未配置账号 <name>」），绝不静默回退到别的账号。
+# ⚠️ 字段省略即用 AccountConfig dataclass 默认值（默认值只有一处真相）：
+#    hashtag_base=[]（不拼固定格）· location=""（不填位置）·
+#    schedule_slots=("12:00","20:00") · max_per_day=1 ·
+#    glossary="docs/standards/005-fabric-glossary.md" · language="zh"（3.0 预留）
+default_account = "tiktok_xys"
+
+[accounts.tiktok_xys]
+# 平台身份标识。2.1 只实现 tiktok，其他值加载即报「平台 <x> 未实现」
+platform = "tiktok"
+# 账号级 hashtag 固定格（ADR-017）。固定格**本地拼、绝不经过 LLM**，LLM 只填特有词 1 个
+hashtag_base = ["香云纱", "丝绸", "新加坡", "马来西亚"]
+# 发布位置（账号级）。空 = 不填位置。⚠️ **查询串用中文目标名**（位置联想是
+# 前缀匹配：英文别名召出的全是 POI 名、中文区域名压根不出现；中文查首条即「滨海湾」）
+location = "滨海湾"
+# 位置候选的期望显示文本（⚠️ 候选顺序会变 ⇒ 必须按显示文本锁定，匹配不上报错停）
+location_expect = "滨海湾"
+# 错峰定时时间槽（ADR-018 决策 4）：依次交替使用
+schedule_slots = ["12:00", "20:00"]
+# 每天最多排几条（账号级约束，ADR-018 决策 4：「一天一个」）
+max_per_day = 1
+# 词库路径指针（唯一真源，不复制内容）—— 注入 asr / subcopy 的 glossary_path
+glossary = "docs/standards/005-fabric-glossary.md"
+# language = "zh"        # 3.0 多语言预留，2.1 不启用
 
 [steps.download]
 # 分片大小（字节）。ADR-004 决策 5：单片重试代价小，812MB ≈ 102 片
@@ -76,6 +109,10 @@ reject_low_info_ratio = 0.90
 reject_static_ratio = 0.90
 # 段时长下界（秒）。低于此值 ⇒ 硬淘汰（**宁漏勿杀 —— 别设太狠**）
 reject_min_seconds = 15.0
+# 分辨率低于主流 ⇒ 硬淘汰 P4（2.1 B-1：HLS ABR 低分辨率片段进开拍会被拉变形；
+# 判据 = 段主导分辨率高度 < 全场主流高度，按关键帧跨度加权众数；采样失败/段内
+# 无关键帧/主流不可得一律跳过，宁漏勿杀）
+reject_low_resolution = true
 
 # ── 软标记（F*）阈值：只标注，不淘汰 ──────────────────────────────
 # 静止占比超此值 ⇒ 软标记「静止讲解嫌疑」。实测真实回放各段静止占比
@@ -127,8 +164,7 @@ overlap_seconds = 15.0
 # 不固定种子 ⇒ 同一音频两次转写可能差 1–2 字、正词命中在 25/27 间波动。
 # 固定它才有可复现性（实测 3 个不同 seed 下 4 样本均稳定命中 25）。
 seed = 42
-# 术语表文档路径（STD-005）。**空字符串 = 只用内置基线表**
-glossary_path = "docs/standards/005-fabric-glossary.md"
+# 术语表路径不在此配 —— 由账号级 [accounts.<active>].glossary 注入（ADR-048）
 
 [steps.analyze]
 # A-2b LLM 理解（ADR-034）。**复用既有 MiniMax 客户端，不新增依赖**
@@ -384,8 +420,14 @@ frames_per_call = 6
 candidates_per_page = 16
 # 候选拼图单格边长（px）
 candidate_cell_px = 460
-# 一次匹配多少个组（ADR-038 §4 决策 2）。7 而非 5 是给「同款去重后置」留缓冲
-top_n = 7
+# 一次匹配多少个组（ADR-038 §4 决策 2）。10 而非 7：给「同款去重」+「7 天发过款过滤」留缓冲
+top_n = 10
+# 7 天曝光窗口内「已发过 / 将发（预约中）」的款号在 match 侧硬过滤（2026-12-20 用户定）
+recent_publish_days = 7
+# 过滤 + 同款去重后最终保留的出片组上限（按 final_score 截断，超出进 dropped）。
+# 2026-12-20 用户定：5 = 上限。若过滤后跑出来太少，大概率是直播质量 / 词库 / 代码 bug，
+# 不应放宽到 7 去掩盖 —— 不够不是上限的错。
+keep_top_n = 5
 # 抽帧间隔（秒）。1.0 = 全片密集抽帧，不打分不预筛（ADR-038 决策 2）
 frame_interval = 1.0
 # 「无匹配」时的加密抽帧间隔（秒）—— **已废弃**（ADR-038 决策 6：llm 失败直接交人工）
@@ -467,6 +509,13 @@ weight_repeat = 0.3
 # （ADR-037 决策 1「配置方便人改，不方便代码」：运行参数 → config.toml；知识数据 → md）。
 # ⚠️ **权重合计必须 = 1.0**（步骤启动时校验，不对就报错停）。
 #
+# 打分风格（plan §6.6 A 方案 2026-12-19 定案）：
+#   original = 时长适配看「组时长」（现状分段 30–60s 满分，不改）；
+#   dense    = 时长适配看「dense 精剪预估时长」（= 卖点锚定子句总时长，与 trim15concat 共用
+#              liveclip.dense_anchor 同一套锚定规则）；其余 7 维仍用组时长。
+# 与 [steps.trim15concat].style 同构：CLI --style > 这里 > 默认(original)。
+style = "original"
+#
 # ── 八维权重（校准后：节奏 50% > 内容 40% > 时长 10%）────────────────
 weight_duration_fit = 0.10
 weight_selling_density = 0.15
@@ -521,6 +570,17 @@ duration_long_score_min = 3.0
 # >90s 恒 2 分
 duration_overlong_score = 2.0
 
+# ── dense 风格时长适配分段（plan §6.6 A 方案 / 纯对比取证 scoring-ab）──────
+# < floor → under_floor_score；floor–ideal_min → short_score（贴线）；
+# ideal_min–ideal_max → 10；> ideal_max 每超 1s − long_decay，下限 long_floor
+dense_duration_floor = 15.0
+dense_duration_under_floor_score = 0.0
+dense_duration_short_score = 4.0
+dense_duration_ideal_min = 18.0
+dense_duration_ideal_max = 30.0
+dense_duration_long_decay = 0.2
+dense_duration_long_floor = 3.0
+
 # 进题速度：第一个卖点出现点。**<5s 满分**（第 1 轮未改）
 entry_fast = 5.0
 # >此秒数恒 3 分
@@ -533,16 +593,6 @@ freshness_over_30_days = 1.0
 freshness_15_to_30_days = 0.95
 freshness_7_to_15_days = 0.90
 freshness_under_7_days = 0.80
-
-[hashtag]
-# 账号级 hashtag 固定格（ADR-017「固定 5 格」回填，2026-12-14）。
-# ⚠️ **换账号改这里，代码/prompt 零改动** —— 固定格是**账号级策略**，
-#    不是某个步骤的参数（所以放在顶层，不在 [steps.*] 下）。
-# ⚠️ **固定格本地拼，绝不经过 LLM** —— 让模型抄必漏地域词
-#    （实测产出「四经绞罗/版型/省/女装」这种卖点词列表，缺地域词与宽泛词）。
-# ⇒ **LLM 只产出第 5 格「特有词」1 个**（提不出就空，不编造）。
-# V1 单账号（tiktok 东南亚香云纱店）；多账号时再扩 [accounts.<name>] 结构。
-base = ["香云纱", "丝绸", "新加坡", "马来西亚"]
 
 [steps.copy]
 # 环节 2.6 文案生成（ADR-016）。**0 豆级** —— 只调 MiniMax 文本
@@ -627,8 +677,7 @@ reasoning_effort = "low"
 max_tokens = 8000
 # 输出不合规时的重试次数。只读操作允许重试（spec §3.4）
 max_retry = 1
-# 术语表文档路径（STD-005）。"" = 用内置基线表
-glossary_path = "docs/standards/005-fabric-glossary.md"
+# 术语表路径不在此配 —— 由账号级 [accounts.<active>].glossary 注入（ADR-048）
 
 # ── 相邻组聚类（prompt §3.1 / §12.1）────────────────────────────
 # ⚠️ **粒度 = dense 话题单元**（ADR-035 决策 8.1，2026-12-13 改）——
@@ -661,6 +710,9 @@ rate_limit_backoff_seconds = 60.0
 [steps.trim15concat]
 # 阶段 2 · 形态侧：**组内 Top3 卖点 × 15s 精剪 + concat**（ADR-028 转正 / ADR-044）
 #
+# 剪辑风格（ADR-048 / plan §6.6 2026-12-19 修订）：original=Top3×15s 滑窗；dense=卖点锚定子句精剪+硬切快接
+style = "original"
+#
 # ⚠️ **切组参数（gap / max_group_duration / min_selling_points）统一在
 # [steps.grouping]** —— 本段不再重复写（任务五收敛；注入由 load_step_config 完成）。
 
@@ -682,10 +734,14 @@ reencode = true
 preset = "veryfast"
 crf = 20
 
+# dense 精剪最终成片下限（秒）：子句拼接总时长 < 此值则跳过不出片（不送开拍）。
+# ⚠️ 与 [steps.package].min_final_duration_seconds（package 兜底 3s）是两层，不要混。
+# 2026-12-21 收口：15s 把 g11(11.99s)/g20(14.40s)/g23(14.62s) 全跳了 → 10.0。
+dense_min_out_seconds = 10.0
+
 [steps.upload]
-# 环节 5 上传准备（ADR-015）。**纯本地，零浏览器**
-# 目标账号。**幂等键的一半** —— 判重键 = (source_sha256, account)
-account = ""
+# 环节 5 上传准备（ADR-015）。**纯本地，零浏览器** —— 只放纯技术参数。
+# ⚠️ 账号级策略（目标账号 / 位置 / 错峰槽位 / 每天上限）已迁到 [accounts.<name>]（ADR-048）
 # 封面卡时长（秒）。**替换**原片前 N 秒，不是追加（ADR-014）
 cover_seconds = 0.5
 # 封面图文件名约定：`_packaged/<key><suffix>`
@@ -693,28 +749,15 @@ cover_image_suffix = ".cover.jpg"
 # **用户明确选择重发**的显式开关。默认关 = 默认行为仍是不上传（spec §3.5）
 allow_reupload = false
 # 时长校验容差（秒）—— 烧帧产物与原片时长差超过此值即判失败
-duration_tolerance = 0.01
-# **错峰定时的时间槽**（ADR-018 决策 4）。依次交替使用，改值不改代码
-schedule_slots = ["12:00", "20:00"]
-# 每天最多排几条（ADR-018 决策 4：「一天一个」）
-max_per_day = 1
-# **发布 mode**（ADR-042 决策 2）
+# ⚠️ 必须与 burn.py `burn_cover` 默认值 0.05 一致：B-3 实测补 15 帧后成片可比原片
+# 多报 ~0.019s（30fps 一帧 33.3ms），0.01 比一帧还紧 ⇒ 真片必被拒（2026-12-21 实测
+# g08 差 0.014s 被停线后改 0.05）
+duration_tolerance = 0.05
+# **发布 mode**（ADR-042 决策 2）—— 运行模式，不是账号策略 ⇒ 留在本段
 #   recheck（默认）= 选文件→填表→定时后**停在点发布前**，回显表单给人看
 #   auto             = AI 点发布（**必须人显式授权**：CLI 还要加 --confirm）
 # ⚠️ **auto 不是默认** —— 批量自动发布只在人明确要时才开（ADR-042「最可能错的地方」）
 mode = "recheck"
-# **发布位置**（账号级）。换账号改这里，代码零改动。
-#   空 = 不填位置（位置字段本身可选）
-#   填了 ⇒ 填表流程会在 caption + hashtag 之后、开关之前填位置（STD-009 §3.3）
-# ⚠️ **查询串用中文目标名**（2026-12-15 实测）：位置联想是「增量前缀匹配」，
-#   英文别名（"Marina Bay"）召出来的全是 POI 名（「滨海湾金沙酒店」…），
-#   **中文区域名「滨海湾」压根不出现**；用中文查 ⇒ 首条即「滨海湾」（连测 5 轮 5/5 稳定）
-location = "滨海湾"
-# **位置候选的期望显示文本**（⚠️ 必填才有确定落点）
-#   候选顺序会随相关性/热度变（实测同一查询，不同轮次首条不同）
-#   ⇒ 必须按**显示文本**锁定目标，不能取第一条
-#   匹配不上 ⇒ 报错停（绝不静默退化成第一条）
-location_expect = "滨海湾"
 
 [steps.gate]
 # **AI 质检自动放行判据**（「上传点发布」条件关口，2026-12-16 D-2）——
@@ -742,6 +785,11 @@ template_material_id = ""
 wait_timeout = 600.0
 # 默认 dry-run = 只预检不扣费。改成 false 意味着默认就扣费 —— 建议保持 true
 dry_run = true
+# 成片时长下限（秒，2.1 B-2）。smartedit 成片实测时长 < 此值 ⇒ 判异常直接丢弃
+# （dropped：不记账、不产出、不停批）。⚠️ 与 prescreen P3（粗切段 15s）、
+# preselect R6（卖点密集区间 20s）是**不同阶段**的判据，各自独立、不要合并。
+# 2026-12-20 B-2：15.0 → 3.0 —— 成片侧只兜「完全不可用」废片，卡在剪辑前（挑句层 15s）
+min_final_duration_seconds = 3.0
 
 [steps.package.overlay]
 # 标题覆盖（STD-006 §2.1）。**必须可配置** —— 随机模板下标题区位置不同

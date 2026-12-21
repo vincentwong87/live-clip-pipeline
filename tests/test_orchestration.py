@@ -556,33 +556,45 @@ def test_resume_mode_check_corrupt_file_returns_error(tmp_path: Path) -> None:
 # ── dedup 消费（run_package / run_cover 同口径）─────────────────────────
 
 
-def _write_match_with_dedup(recut_dir: Path) -> None:
+def _write_match_with_dedup(recut_dir: Path, *, with_out_of_library: bool = False) -> None:
     (recut_dir / "match").mkdir(parents=True, exist_ok=True)
+    groups: list[dict[str, object]] = [
+        {
+            "group_id": 1,
+            "assignment": {"status": "confirmed", "sku": "A100"},
+            "cover_sec": 3.0,
+        },
+        {
+            "group_id": 2,
+            "assignment": {"status": "confirmed", "sku": "A200"},
+            "cover_sec": None,
+        },
+        {
+            "group_id": 3,
+            "assignment": {"status": "manual_pending", "sku": ""},
+            "cover_sec": None,
+        },
+        {
+            "group_id": 4,
+            "assignment": {"status": "confirmed", "sku": "A300"},
+            "cover_sec": 2.0,
+        },
+    ]
+    kept: list[dict[str, int]] = [{"group_id": 1}, {"group_id": 2}]
+    if with_out_of_library:
+        # 与 match.py 落盘形状一致：库外组款号占位「待确认」（B-5）
+        groups.append(
+            {
+                "group_id": 5,
+                "assignment": {"status": "out_of_library", "sku": "待确认"},
+                "cover_sec": None,
+            }
+        )
+        kept.append({"group_id": 5})
     payload = {
         "params": {"mode": "llm"},
-        "groups": [
-            {
-                "group_id": 1,
-                "assignment": {"status": "confirmed", "sku": "A100"},
-                "cover_sec": 3.0,
-            },
-            {
-                "group_id": 2,
-                "assignment": {"status": "confirmed", "sku": "A200"},
-                "cover_sec": None,
-            },
-            {
-                "group_id": 3,
-                "assignment": {"status": "manual_pending", "sku": ""},
-                "cover_sec": None,
-            },
-            {
-                "group_id": 4,
-                "assignment": {"status": "confirmed", "sku": "A300"},
-                "cover_sec": 2.0,
-            },
-        ],
-        "dedup": {"kept": [{"group_id": 1}, {"group_id": 2}], "dropped": [{"group_id": 4}]},
+        "groups": groups,
+        "dedup": {"kept": kept, "dropped": [{"group_id": 4}]},
     }
     (recut_dir / "match" / "match_result.json").write_text(
         json.dumps(payload, ensure_ascii=False), encoding="utf-8"
@@ -594,6 +606,18 @@ def test_matched_skus_excludes_unconfirmed_and_dropped(tmp_path: Path) -> None:
     _write_match_with_dedup(recut)
     assert RPK._matched_skus(recut) == {1: "A100", 2: "A200"}
     assert RCV._matched_skus(recut) == {1: "A100", 2: "A200"}
+
+
+def test_matched_skus_releases_out_of_library_as_pending(tmp_path: Path) -> None:
+    """B-5：库外组照常出片 —— package/cover 同口径（confirmed 记款号、
+    out_of_library 记「待确认」、manual_pending 仍跳过不猜）。
+    """
+    recut = tmp_path / "recut" / "s1"
+    _write_match_with_dedup(recut, with_out_of_library=True)
+    for module in (RPK, RCV):
+        skus = module._matched_skus(recut)
+        assert skus == {1: "A100", 2: "A200", 5: "待确认"}
+        assert 3 not in skus
 
 
 def test_matched_cover_secs_only_non_null_and_not_dropped(tmp_path: Path) -> None:

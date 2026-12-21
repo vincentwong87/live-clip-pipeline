@@ -9,7 +9,7 @@
 
 | 样片 | 结构 | 期望 |
 |---|---|---|
-| ps4 | 段01 = 160 正常 + 320 噪点 + 160 正常 | 低信息 ≈50% ⇒ **软标记 F2**，硬淘汰 0 |
+| ps4 | 段01 = 160 正常 + 340 噪点 + 160 正常 | 低信息 ≈51% ⇒ **软标记 F2**，硬淘汰 0 |
 | ps5 | 段01 = 30 正常 + 320 噪点 | 低信息 ≈91% ⇒ **硬淘汰 P1** + 软删除到 ``clips/_rejected/`` |
 
 ## 素材：一次性生成、枚举复用（用户 2026-12-16 定）
@@ -140,7 +140,7 @@ def test_ps4_half_dead_segment_only_flagged(
 
     result = _run_prescreen_chain(repo_root, root, "ps4", ps4_sample)
 
-    # 段数：2 段（段01 = 0-641s 半废，段02 = 650-970s 正常）
+    # 段数：2 段（段01 = 0-661s 半废，段02 = 670-990s 正常）
     segments = result.get("segments")
     assert isinstance(segments, list), f"prescreen.json 结构不对：{result}"
     assert len(segments) == 2, f"段数不对（期望 2）：{result}"

@@ -32,12 +32,20 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from liveclip.burn import BurnError, burn_cover
-from liveclip.core.config import ConfigError, GateConfig, UploadConfig, load_step_config
+from liveclip.core.config import (
+    AccountConfig,
+    ConfigError,
+    GateConfig,
+    UploadConfig,
+    load_account_config,
+    load_default_account,
+    load_step_config,
+)
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.hashing import file_sha256
 from liveclip.core.meta import MediaMeta, read_media_meta
@@ -97,7 +105,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", default="data", type=Path, help="落盘根目录（默认 data）")
     parser.add_argument("--config", default="config.toml", type=Path, help="配置文件")
     parser.add_argument("--session", required=True, help="场次 ID（如 20261207）")
-    parser.add_argument("--account", default=None, help="目标账号（覆盖 config）")
+    parser.add_argument(
+        "--account",
+        default=None,
+        help=(
+            "账号配置 key（``[accounts.<name>]``）—— 省略用顶层 default_account；"
+            "缺段硬报错（ADR-048）"
+        ),
+    )
     parser.add_argument(
         "--ledger",
         default=None,
@@ -162,17 +177,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg: UploadConfig = load_step_config(args.config, "upload", UploadConfig)
         gate_cfg: GateConfig = load_step_config(args.config, "gate", GateConfig)
+        # ⚠️ **--account 语义升级为账号配置 key**（ADR-048 决策 3）：
+        # 不传用 default_account 兜底；缺段硬报错，绝不静默回退到别的账号。
+        account = args.account if args.account is not None else load_default_account(args.config)
+        account_cfg: AccountConfig = load_account_config(args.config, account)
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
-        return EXIT_USAGE
-
-    account = args.account if args.account is not None else cfg.account
-    if not account:
-        print(
-            "参数错误：必须给目标账号（--account 或 config 的 [steps.upload].account）"
-            "—— 账号是幂等键的一半",
-            file=sys.stderr,
-        )
         return EXIT_USAGE
 
     packaged_dir = ws.clips / "_packaged"
@@ -282,11 +292,15 @@ def main(argv: list[str] | None = None) -> int:
     if ready:
         try:
             reference = _parse_now(args.now)
-            occupied = _load_occupied(args.occupied)
+            now_for_occupied = reference or datetime.now().astimezone()
+            occupied = _load_occupied(args.occupied) + _occupied_from_ledger(
+                upload_ledger, now_for_occupied
+            )
+            # 排期槽位 / 每天上限是**账号级配置**（ADR-048）—— 读 [accounts.<account>]
             slots = assign_schedule_slots(
                 len(ready),
-                cfg.schedule_slots,
-                cfg.max_per_day,
+                account_cfg.schedule_slots,
+                account_cfg.max_per_day,
                 now=reference,
                 occupied=occupied,
             )
@@ -461,6 +475,48 @@ def _evaluate_release(
 
         item.release = "auto" if not reasons else "manual"
         item.release_reasons = reasons
+
+
+#: 账本 scheduled_at 未带时区时的默认业务时区（+08:00，Asia/Shanghai）。
+#: 口径对齐 ``reconcile_upload._BUSINESS_TZ``（各自解析是现状，未抽公共函数）。
+_BUSINESS_TZ = timezone(timedelta(hours=8))
+
+
+def _occupied_from_ledger(ledger: UploadLedger, now: datetime) -> list[datetime]:
+    """读账本里「未来已预约」的 scheduled_at，作为排期要避开的 occupied。
+
+    跨次排期避撞（ADR-018 决策 4 演进 2026-12-20）：排期若只认 --occupied 文件，
+    昨天排的槽位今天新排会撞车。这里把账本里 scheduled_at > now 的记录汇总进来
+    一起避开。
+
+    解析口径**对齐 `reconcile_upload._is_scheduled_in_future`**（reconcile_upload.py:273）：
+    - 空串 → 跳过；解析失败（格式脏）→ 跳过（不让一个脏字段卡整批）
+    - `Z` 后缀 → `+00:00`
+    - naive（无时区）→ 按 `+08:00`（Asia/Shanghai）解释
+
+    ⚠️ 返回的 datetime 统一换算到 ``_BUSINESS_TZ`` —— ``assign_schedule_slots``
+    按 ``(date, (hour, minute))`` 判重，带 ``Z`` 的记录若不换算会拿 UTC 的
+    日期/时刻去比 +08:00 的槽位（避空）。
+    ⚠️ **不过滤 status** —— 只要 scheduled_at 落在未来就避（保守安全）。
+    """
+    if now.tzinfo is None:
+        # --now 传了无时区串时，按业务时区解释（与 naive scheduled_at 同口径）
+        now = now.replace(tzinfo=_BUSINESS_TZ)
+    out: list[datetime] = []
+    for record in ledger.records:
+        raw = (record.scheduled_at or "").strip()
+        if not raw:
+            continue
+        try:
+            when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=_BUSINESS_TZ)
+        when = when.astimezone(_BUSINESS_TZ)
+        if when > now:
+            out.append(when)
+    return out
 
 
 def _load_occupied(path: Path | None) -> list[datetime]:

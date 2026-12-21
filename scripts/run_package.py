@@ -27,13 +27,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from liveclip.copy import (
+    fallback_copy_for_group,
+    load_fallback_copy_context,
+    load_trim_report_rows,
+)
 from liveclip.core.config import ConfigError, PackageConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.core.match_result import dedup_dropped_group_ids
+from liveclip.core.match_result import dedup_dropped_group_ids, load_match_result
 from liveclip.core.visual_description import (
     MATCH_RESULT_REL,
     load_group_ranges,
@@ -42,7 +49,7 @@ from liveclip.core.visual_description import (
     resolve_by_time,
 )
 from liveclip.core.workspace import Workspace
-from liveclip.package import TitleOverlay, extract_frames, package_many
+from liveclip.package import TitleOverlay, extract_frames, load_submitted, package_many
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -199,7 +206,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.recut_session:
         items_path = args.root / "recut" / args.recut_session
-        items = _load_items_from_recut(items_path, args.session, ws.segments / "copy.json")
+        hashtag_base, title_max_chars = load_fallback_copy_context(args.config)
+        items = _load_items_from_recut(
+            items_path,
+            args.session,
+            ws.segments / "copy.json",
+            hashtag_base=hashtag_base,
+            title_max_chars=title_max_chars,
+        )
     elif args.items:
         items_path = args.items
         items = _load_items_from_dense(items_path)
@@ -276,7 +290,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"文案来源 {copy_path}（{len(copy_index)} 条索引）")
 
     # ⚠️ **幂等跳过**（--skip-existing）：已出片的条目不再重复提交（8 豆/条）
+    # 成片存在优先于 submitted 命中（已出片的条目走快路）。
     if args.skip_existing and out_dir.exists():
+        submitted = load_submitted(out_dir)
         kept_items = []
         skipped_n = 0
         for item in items:
@@ -284,12 +300,21 @@ def main(argv: list[str] | None = None) -> int:
             if lk and (out_dir / f"{lk}.mp4").exists():
                 skipped_n += 1
                 continue
+            if lk in submitted:
+                rec = submitted[lk]
+                print(
+                    f"⏭  跳过 {lk}：已提交未完成（session_id={rec.get('session_id', '')}）。"
+                    f"先 `kaipai history-detail -r {rec.get('session_id', '')}` 确认任务状态；"
+                    "确认失败后删掉 `_submitted.jsonl` 里对应行再重跑。"
+                )
+                skipped_n += 1
+                continue
             kept_items.append(item)
         if skipped_n:
-            print(f"⏭  跳过 {skipped_n} 条已出片（--skip-existing）")
+            print(f"⏭  跳过 {skipped_n} 条（--skip-existing：已出片或已提交未完成）")
         items = kept_items
         if not items:
-            print("全部条目已出片 —— 无需提交")
+            print("全部条目已出片 / 已提交 —— 无需提交")
             return EXIT_OK
 
     print(f"模式：{'DRY-RUN（不提交、不扣费）' if dry_run else '⚠️ 真提交（8 豆/条，不可退）'}")
@@ -319,16 +344,24 @@ def main(argv: list[str] | None = None) -> int:
         template_material_id=template_id,
         wait_timeout=wait_timeout,
         ledger_path=ws.ledger / "edited.json",
+        min_final_duration=cfg.min_final_duration_seconds,
     )
 
     failed = 0
+    dropped = 0
     for result in results:
-        mark = {"packaged": "✅", "dry_run": "🔍", "submitted": "⏳", "failed": "❌"}.get(
-            result.status, "?"
-        )
+        mark = {
+            "packaged": "✅",
+            "dry_run": "🔍",
+            "submitted": "⏳",
+            "failed": "❌",
+            "dropped": "🗑",
+        }.get(result.status, "?")
         print(f"  {mark} {result.ledger_key}：{result.message}")
         if result.status == "failed":
             failed += 1
+        if result.status == "dropped":
+            dropped += 1
         # 抽帧 —— **只用于核对覆盖矩形**，不用于替用户做内容判断
         if args.frames and result.output_path:
             times = [float(x) for x in args.frames.split(",") if x.strip()]
@@ -345,6 +378,8 @@ def main(argv: list[str] | None = None) -> int:
     if failed:
         print(f"\n❌ {failed} 条失败（已成功的条目照常记账）")
         return EXIT_FAILED
+    if dropped:
+        print(f"⚠️ {dropped} 条成片时长低于下限被丢弃（dropped：未记账、未产出）")
 
     print(f"\n✅ 完成 {len(results)} 条" + ("（dry-run，未扣费）" if dry_run else ""))
     return EXIT_OK
@@ -446,104 +481,157 @@ def _set_sku(ledger_path: Path, assignment: str) -> int:
     return EXIT_OK
 
 
+_TRIM_CLIP_RE = re.compile(r"^group(\d+)_精剪\.mp4$")
+_RAW_CLIP_RE = re.compile(r"^group(\d+)_素材\.mp4$")
+
+
 def _load_items_from_recut(
     recut_dir: Path,
     session: str,
     copy_path: Path,
+    *,
+    hashtag_base: Sequence[str] = (),
+    title_max_chars: int = 40,
 ) -> list[dict[str, object]] | None:
     """**2.0 组级条目**（``--recut-session`` 模式）。
 
-    **条目 = ``copy.json`` 里的每条文案** —— 有文案才有平台标题，
-    没有文案的组打出来的成片在环节 5 必然停线（``title 为空``），
-    所以「要出的片」以文案清单为准。
+    **条目源 = ``<recut>/trimmed/group<NN>_精剪.mp4`` 精剪成片**（真实成片清单，
+    2026-12-21 条目源解耦 —— 此前以 ``copy.json`` 为遍历主体，把「文案清单」当成
+    了「成片清单」，trim 成功但没文案的组整组消失）。``copy.json`` 降级为
+    **标题源**：有文案用文案（main 里的 ``copy_index`` 回填，不改），无文案用
+    卖点词兜底标题（:func:`liveclip.copy.fallback_copy_for_group`）。
 
     每条目的来源：
 
     | 字段 | 来源 |
     |---|---|
-    | ``clip`` | ``<recut>/trimmed/group<NN>_精剪.mp4``（精剪成片，ADR-044 步骤序）→ 缺失时回落 ``<recut>/group<NN>_素材.mp4``（粗剪素材） |
-    | ``ledger_key`` | ``<session>@<start:.3f>`` —— **与 ``run_cover.py`` 同口径** |
+    | ``clip`` | ``<recut>/trimmed/group<NN>_精剪.mp4``（精剪成片，ADR-044 步骤序）；``trimmed/`` 目录不存在（未跑 trim15concat）时回落 ``<recut>/group<NN>_素材.mp4`` |
+    | ``ledger_key`` | ``<session>@<start:.3f>``，``start`` = 打分产物 ``group_range[0]`` —— **与 ``run_cover.py`` 同口径** |
     | ``style_index`` | 组号（= ``quality_score.json`` 的 ``group_id``） |
-    | ``style_code`` | ``match/match_result.json`` 里 ``confirmed`` 的款号 —— **回绑** |
+    | ``style_code`` | ``match/match_result.json`` 里 ``confirmed`` 的款号 —— **回绑**；``out_of_library`` 记「待确认」占位（B-5）；``manual_pending`` 跳过 |
+    | ``platform_title`` 等 | 仅无文案的组预填兜底（卖点词标题 + 固定格 hashtags）；有文案的组留空由 ``copy_index`` 回填 |
     | ``title`` / ``subtitle`` | 空 —— **不动画面**（用户 2026-12-08 定） |
 
     ⚠️ **款号回绑**（ADR-038 的 ``manual``/``llm`` 两档产出落在这里）：
-    ``copy.json`` 的 ``style_code`` 本来就是空的（款号是**禁传字段**，
-    模型不接触），款号必须由 match 环节落盘后**在打包环节回绑** ——
-    没有匹配结果就留空（**不编造**）。
+    款号必须由 match 环节落盘后在打包环节回绑 —— 没有匹配结果就留空（**不编造**）。
     """
-    if not copy_path.exists():
-        print(f"硬失败：缺少文案清单 {copy_path}", file=sys.stderr)
-        return None
-    try:
-        payload = json.loads(copy_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"硬失败：文案清单读取失败 —— {exc}", file=sys.stderr)
-        return None
-    if not isinstance(payload, list):
-        print(f"硬失败：文案清单根节点必须是数组（{copy_path}）", file=sys.stderr)
-        return None
+    trimmed_dir = recut_dir / "trimmed"
+    clips: dict[int, Path] = {}
+    if trimmed_dir.exists():
+        for path in sorted(trimmed_dir.glob("group*_精剪.mp4")):
+            match = _TRIM_CLIP_RE.match(path.name)
+            if match:
+                clips[int(match.group(1))] = path
+    else:
+        # 没跑过 trim15concat ⇒ 回落粗剪素材（1.0 兜底）
+        for path in sorted(recut_dir.glob("group*_素材.mp4")):
+            match = _RAW_CLIP_RE.match(path.name)
+            if match:
+                clips[int(match.group(1))] = path
+
+    # copy.json 降级为标题源：缺失/损坏不硬失败（全部走卖点词兜底标题）
+    copy_rows: dict[int, dict[str, Any]] = {}
+    if copy_path.exists():
+        try:
+            payload = json.loads(copy_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(
+                f"⚠️ 文案清单读取失败（降级为无文案，全部用卖点词兜底标题）：{exc}", file=sys.stderr
+            )
+            payload = []
+        if isinstance(payload, list):
+            for row in payload:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    gid = int(row.get("style_index", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if gid > 0:
+                    copy_rows[gid] = row
+        else:
+            print("⚠️ 文案清单根节点不是数组（降级为无文案，全部用卖点词兜底标题）", file=sys.stderr)
+    else:
+        print(f"⚠️ 未找到文案清单 {copy_path}（全部用卖点词兜底标题）", file=sys.stderr)
 
     ranges = _group_ranges(recut_dir)
     skus = _matched_skus(recut_dir)
     dropped_groups = dedup_dropped_group_ids(recut_dir)
+    trim_rows = load_trim_report_rows(trimmed_dir) if trimmed_dir.exists() else []
 
     out: list[dict[str, object]] = []
-    for row in payload:
-        if not isinstance(row, dict):
-            continue
-        try:
-            group_id = int(row.get("style_index", 0) or 0)
-        except (TypeError, ValueError):
-            continue
-        if group_id <= 0:
-            continue
+    for group_id in sorted(clips):
+        clip = clips[group_id]
         if group_id in dropped_groups:
             print(f"⏭ 跳过 group{group_id:02d}：同款去重已剔除（重复款，不剪辑不出片）")
             continue
-        start = float(row.get("start", 0.0) or 0.0)
-        # ⚠️ **trimmed/ 存在 ⇒ 只用精剪成片**（ADR-044 步骤序：trim15+concat
-        # 在 package 之前）。**没有精剪成片 = 该组被 trim15 跳过 ⇒ 不出片**
-        # （不回落到粗剪素材 —— 实测：回落会让开拍报
-        # "Invalid video file: Expected a real video"，且该组本来就不该出）。
-        trimmed_dir = recut_dir / "trimmed"
-        if trimmed_dir.exists():
-            clip = trimmed_dir / f"group{group_id:02d}_精剪.mp4"
-            if not clip.exists():
-                print(f"⚠️ 跳过 group{group_id:02d}：无精剪成片 {clip}")
-                continue
-        else:
-            # 没跑过 trim15concat ⇒ 回落粗剪素材（1.0 兜底）
-            clip = recut_dir / f"group{group_id:02d}_素材.mp4"
-            if not clip.exists():
-                print(f"⚠️ 跳过 group{group_id:02d}：组素材不存在 {clip}")
-                continue
-        # ⚠️ **区间口径自检** —— copy.json 的 start 必须等于打分产物的
-        # ``group_range[0]``。不一致说明两份产物不是同一轮口径 ⇒ 不打包
-        # （**不猜**）。
+        sku = skus.get(group_id, "")
+        # 多款号 sku（斜杠分隔）照常出片记账，1.0 口径（plan §6.7 B-4，2026-12-19 定案）。
+        # 未来若要「账本款号唯一」再在此处加拦截，触发条件 = 下游选品/上架依赖单一款号。
+        # ⚠️ **出片候选集 = match（confirmed ∪ out_of_library）∧ dedup kept**
+        # （prompt-03-v2-wrapup 任务三 / T68；2026-12-20 B-5 放行库外组）：
+        #   - confirmed ⇒ 用匹配款号；
+        #   - out_of_library ⇒ 照常出片，款号记「待确认」占位、事后补（B-5）；
+        #   - manual_pending 等 ⇒ 维持人工关口不绕过（ADR-047）⇒ 跳过；
+        #   - 被同款去重丢弃的组 ⇒ 跳过。
+        if not sku:
+            print(f"⏭ 跳过 group{group_id:02d}：不在出片候选集（match 未放行款号）")
+            continue
+
+        # start = 打分产物 group_range[0]（与 run_cover.py 同口径）
         expected = ranges.get(group_id)
-        if expected is not None and abs(expected - start) > 0.5:
+        copy_row = copy_rows.get(group_id)
+        copy_start: float | None = None
+        if copy_row is not None:
+            try:
+                copy_start = float(copy_row.get("start", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                copy_start = None
+        if expected is not None:
+            start = expected
+            # ⚠️ **区间口径自检（保留防御）** —— 有文案时 copy.json 的 start 必须等于
+            # 打分产物 group_range[0]；不一致说明两份产物不是同一轮口径 ⇒ 不打包（不猜）。
+            if copy_start is not None and abs(expected - copy_start) > 0.5:
+                print(
+                    f"⚠️ 跳过 group{group_id:02d}：区间口径不一致 —— "
+                    f"copy.json start={copy_start:.3f} vs 打分产物 group_range[0]={expected:.3f}"
+                )
+                continue
+        elif copy_start is not None:
+            start = copy_start
+        else:
             print(
-                f"⚠️ 跳过 group{group_id:02d}：区间口径不一致 —— "
-                f"copy.json start={start:.3f} vs 打分产物 group_range[0]={expected:.3f}"
+                f"⚠️ 跳过 group{group_id:02d}：缺少组区间"
+                "（打分产物无 group_range，copy.json 无 start）"
             )
             continue
-        sku = skus.get(group_id, "")
-        # ⚠️ **出片候选集 = match confirmed ∧ dedup kept**（prompt-03-v2-wrapup 任务三 /
-        # T68）：没有 confirmed 款号（含被同款去重丢弃的组）⇒ 不出片。
-        if not sku:
-            print(f"⏭ 跳过 group{group_id:02d}：不在出片候选集（match 无 confirmed 款号）")
-            continue
-        out.append(
-            {
-                "clip": str(clip),
-                "ledger_key": f"{session}@{start:.3f}",
-                "title": "",
-                "subtitle": "",
-                "style_index": group_id,
-                "style_code": sku,
-            }
-        )
+
+        item: dict[str, object] = {
+            "clip": str(clip),
+            "ledger_key": f"{session}@{start:.3f}",
+            "title": "",
+            "subtitle": "",
+            "style_index": group_id,
+            "style_code": sku,
+        }
+        if copy_row is None:
+            # 无文案 ⇒ 卖点词兜底标题 + 账号固定格 hashtags（description/specific_tag 留空）。
+            # 有文案的组留空，由 main 里的 copy_index 回填（不改）。
+            fallback = fallback_copy_for_group(
+                group_id, trim_rows, hashtag_base, title_max_chars=title_max_chars
+            )
+            item["platform_title"] = str(fallback.get("title", "") or "")
+            item["description"] = str(fallback.get("description", "") or "")
+            raw_tags = fallback.get("hashtags")
+            item["hashtags"] = (
+                [str(t) for t in raw_tags] if isinstance(raw_tags, (list, tuple)) else []
+            )
+            item["specific_tag"] = str(fallback.get("specific_tag", "") or "")
+            print(
+                f"ℹ️ group{group_id:02d} 无文案 → 卖点词兜底标题："
+                f"{item['platform_title'] or '（空）'}"
+            )
+        out.append(item)
     return out
 
 
@@ -663,15 +751,12 @@ def _apply_visual_description_as_subtitle(items: list[dict[str, object]]) -> Non
 def _matched_skus(recut_dir: Path) -> dict[int, str]:
     """读匹配结果 → ``{组号: 款号}``。
 
-    ⚠️ **只认 ``confirmed``** —— ``manual_pending``（还没标）与
-    ``no_match``（库外）都不算归属（**宁可空着，不猜**）。
+    ⚠️ 放行 ``confirmed`` + ``out_of_library``（库外组，款号记「待确认」占位、
+    事后补，B-5 / 2026-12-20 定案）；``manual_pending`` 等维持人工关口跳过
+    （ADR-047）—— 不猜款号、不绕过人工确认。
     """
-    path = recut_dir / "match" / "match_result.json"
-    if not path.exists():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    payload = load_match_result(recut_dir)
+    if payload is None:
         return {}
     dropped = dedup_dropped_group_ids(recut_dir)
     out: dict[int, str] = {}
@@ -681,10 +766,16 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
         assignment = row.get("assignment") or {}
         if not isinstance(assignment, dict):
             continue
-        if assignment.get("status") != "confirmed":
-            continue
-        sku = str(assignment.get("sku", "") or "").strip()
-        if not sku:
+        status = assignment.get("status")
+        if status == "confirmed":
+            sku = str(assignment.get("sku", "") or "").strip()
+            if not sku:
+                continue
+        elif status == "out_of_library":
+            # 库外：款号库里无此款 ⇒ 照常出片，款号记「待确认」占位，事后补（B-5）
+            sku = "待确认"
+        else:
+            # manual_pending 等：维持人工关口，不绕过（ADR-047）
             continue
         try:
             gid = int(row["group_id"])

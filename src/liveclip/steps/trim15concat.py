@@ -52,6 +52,11 @@ from liveclip.core.match_result import dedup_dropped_group_ids
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
+from liveclip.dense_anchor import (
+    DensePick,
+    dense_pick_sentences,
+    load_dense_sentences,
+)
 from liveclip.trim15 import (
     plan_trim_windows,
     split_trim_ranges,
@@ -61,6 +66,16 @@ __all__ = ["TRIMMED_DIR_REL", "run"]
 
 #: 精剪成片的落盘子目录（选片目录内）。
 TRIMMED_DIR_REL = "trimmed"
+
+# ── dense 风格：卖点锚定子句精剪 + 硬切快接（plan §6.6 / 2026-12-19 定案）──
+# ⚠️ 锚定纯计算（卖点匹配 / 子句延伸 / 合并 / 吸附）已抽到公共模块
+#    ``liveclip.dense_anchor``（prompt-03-dense-scoring-a-impl 任务 1）——
+#    scoring 的 dense 精剪预估时长与这里**共用同一套规则**。本文件只留 trim 侧常量。
+#: 目标总时长（秒）—— 预留 ~25% smartedit 缩水余量（实测缩水 16.8%~35.4%）
+_DENSE_TARGET_SECONDS = 20.0
+# ⚠️ 成片总时长下限不在这里写死 —— 读 ``cfg.dense_min_out_seconds``（config.toml
+#    ``[steps.trim15concat]``，默认 10.0；2026-12-21 收口）。与
+#    ``[steps.package].min_final_duration_seconds``（兜底 3s）是两层，不要混。
 
 
 def _read_json(path: Path) -> Any:
@@ -120,6 +135,9 @@ def run(
         # StepStatus 契约只有 ok/warn/failed（STD-004 §3）——「关闭跳过」不是失败
         return StepOutcome(status="ok", exit_code=0, message="精剪步骤已关闭")
 
+    if cfg.style not in ("original", "dense"):
+        raise HardFailure(f"未知剪辑风格 {cfg.style!r}（仅支持 original/dense）")
+
     seg_dir = ws.segments
     analysis_path = seg_dir / "analysis_llm.json"
     plan_path = seg_dir / "plan.json"
@@ -138,9 +156,27 @@ def run(
         plan = _read_json(plan_path)
         segment_starts = _load_segment_starts(plan)
         units = parse_dense_units(_read_json(analysis_path), segment_starts=segment_starts)
-        sentences = parse_transcript_sentences(_read_json(transcript_path))
+        transcript_payload = _read_json(transcript_path)
+        sentences = parse_transcript_sentences(transcript_payload)
     except CopyError as exc:
         raise HardFailure(str(exc)) from exc
+
+    # ── B-3 时间轴换算（ADR-050 决策 3）：句时间戳 音频轴 → 容器轴 ──────
+    # segment_starts（plan.json）本来就是容器轴，不换算；换完句时间戳后
+    # dense 绝对秒、15s 窗口、吸附/clamp 与 cut_range 全在容器轴自洽。
+    from liveclip.timeline import convert_sentences, load_timeline
+
+    timeline = load_timeline(ws.raw / f"{ws.session_id}.mp4")
+    if timeline is None:
+        report.warning(
+            "trim15concat",
+            ws.session_id,
+            "缺少时间轴映射表（<raw>.timeline.json），跳过音频轴→容器轴换算（降级为现状混轴行为）",
+        )
+    else:
+        sentences = convert_sentences(sentences, timeline)
+    # dense 锚定句（含字级时间戳；旧 transcript 无字级字段 ⇒ 退化为句级锚定）
+    dense_sentences = load_dense_sentences(transcript_payload, timeline)
 
     if not units:
         raise HardFailure(f"{analysis_path} 里没有 dense 话题单元 —— 无可精剪内容")
@@ -194,84 +230,107 @@ def run(
         style_index = group.style_index
         material = source  # ⚠️ 源视频（全局时间轴）—— 不是局部组素材
         dest = out_dir / f"group{style_index:02d}_精剪.mp4"
+        dense_pick: DensePick | None = None
 
-        # ── Top3 卖点（口径同 subcopy）────────────────────────────────
-        try:
-            refs = select_top_selling_points(
-                units,
-                group,
-                top_n=cfg.top_selling_points,
+        if cfg.style == "dense":
+            # ── dense 风格：卖点锚定子句精剪 + 硬切快接（plan §6.6 / 2026-12-19）──
+            dense_pick = dense_pick_sentences(
+                group=group,
+                sentences=dense_sentences,
+                group_start=group.start,
+                group_end=group.end,
+                timeline=timeline,
+                min_out_seconds=cfg.dense_min_out_seconds,
             )
-        except Exception as exc:  # pragma: no cover - 防御
-            report.warning(
-                "trim15concat",
-                f"group{style_index:02d}",
-                f"取卖点失败，跳过：{exc}",
-            )
-            failed += 1
-            continue
+            if not dense_pick.parts:
+                report.warning(
+                    "trim15concat",
+                    f"group{style_index:02d}",
+                    "组内卖点未锚到合格子句（未命中/跨组子句被吸附丢弃/"
+                    f"拼接总时长 < {cfg.dense_min_out_seconds:.0f}s）—— 跳过（不猜）",
+                )
+                skipped += 1
+                continue
+            parts = dense_pick.parts
+        else:
+            # ── original 风格：组内 Top3 卖点 × 15s 滑窗（回归基线，勿动）──
+            # Top3 卖点（口径同 subcopy）
+            try:
+                refs = select_top_selling_points(
+                    units,
+                    group,
+                    top_n=cfg.top_selling_points,
+                )
+            except Exception as exc:  # pragma: no cover - 防御
+                report.warning(
+                    "trim15concat",
+                    f"group{style_index:02d}",
+                    f"取卖点失败，跳过：{exc}",
+                )
+                failed += 1
+                continue
 
-        if not refs:
-            report.warning(
-                "trim15concat",
-                f"group{style_index:02d}",
-                "组内无卖点词（Top3 为空）—— 跳过精剪（**不猜**）",
-            )
-            skipped += 1
-            continue
+            if not refs:
+                report.warning(
+                    "trim15concat",
+                    f"group{style_index:02d}",
+                    "组内无卖点词（Top3 为空）—— 跳过精剪（**不猜**）",
+                )
+                skipped += 1
+                continue
 
-        # ── 15s 滑窗（吸附句边界）+ 去重叠 ──────────────────────────
-        plan_obj = plan_trim_windows(
-            [(r.word, r.start, r.end) for r in refs],
-            sentence_tuples,
-            window_seconds=cfg.window_seconds,
-            max_seconds=cfg.max_seconds,
-        )
-        # ⚠️ **吸附越界的回落** —— 句子粒度可能很长（实测 37s/句），
-        # `_snap_start` 把起点吸到句首后**整个窗口落到组外**（实测 group 1：
-        # snapped 337.05-367.05 全在组区间 [374.5,405.9] 之前）。
-        # ⇒ 该卖点的窗口整体越界时，**回落到吸附前的 source 窗口**
-        # （source 在组内），而不是把该组整个丢掉。
-        adjusted = []
-        for trim in plan_obj.trims:
-            s, e = trim.start, trim.end
-            if e <= group.start or s >= group.end:
-                s, e = trim.source_start, trim.source_end
-            s = max(s, group.start)
-            e = min(e, group.end)
-            if e - s >= 0.5:
-                adjusted.append(dataclasses.replace(trim, start=s, end=e))
-        if adjusted:
-            plan_obj = dataclasses.replace(plan_obj, trims=tuple(adjusted))
-
-        parts = split_trim_ranges(plan_obj.trims, sentence_tuples)
-        if not parts:
-            report.warning(
-                "trim15concat",
-                f"group{style_index:02d}",
-                "精剪窗口去重后为空 —— 跳过（**不猜**）",
+            # ── 15s 滑窗（吸附句边界）+ 去重叠 ──────────────────────
+            plan_obj = plan_trim_windows(
+                [(r.word, r.start, r.end) for r in refs],
+                sentence_tuples,
+                window_seconds=cfg.window_seconds,
+                max_seconds=cfg.max_seconds,
             )
-            skipped += 1
-            continue
+            # ⚠️ **吸附越界的回落** —— 句子粒度可能很长（实测 37s/句），
+            # `_snap_start` 把起点吸到句首后**整个窗口落到组外**（实测 group 1：
+            # snapped 337.05-367.05 全在组区间 [374.5,405.9] 之前）。
+            # ⇒ 该卖点的窗口整体越界时，**回落到吸附前的 source 窗口**
+            # （source 在组内），而不是把该组整个丢掉。
+            adjusted = []
+            for trim in plan_obj.trims:
+                s, e = trim.start, trim.end
+                if e <= group.start or s >= group.end:
+                    s, e = trim.source_start, trim.source_end
+                s = max(s, group.start)
+                e = min(e, group.end)
+                if e - s >= 0.5:
+                    adjusted.append(dataclasses.replace(trim, start=s, end=e))
+            if adjusted:
+                plan_obj = dataclasses.replace(plan_obj, trims=tuple(adjusted))
 
-        # ⚠️ **clamp 到组区间** —— 吸附句首可能回溯到组外（实测：组1 起点
-        # 374.5 被 `_snap_start` 吸到前一句句首 337.05，越出组区间 37s）
-        # ⇒ 不 clamp 就会把**别的组的内容**剪进成片（张冠李戴）。
-        clamped: list[tuple[float, float]] = []
-        for start, end in parts:
-            s = max(start, group.start)
-            e = min(end, group.end)
-            if e - s >= 0.5:  # 太短（被 clamp 截没）就不要了
-                clamped.append((s, e))
-        if not clamped:
-            report.warning(
-                "trim15concat",
-                f"group{style_index:02d}",
-                f"精剪窗口 clamp 到组区间 [{group.start:.1f}, {group.end:.1f}] 后为空 —— 跳过",
-            )
-            skipped += 1
-            continue
-        parts = tuple(clamped)
+            parts = split_trim_ranges(plan_obj.trims, sentence_tuples)
+            if not parts:
+                report.warning(
+                    "trim15concat",
+                    f"group{style_index:02d}",
+                    "精剪窗口去重后为空 —— 跳过（**不猜**）",
+                )
+                skipped += 1
+                continue
+
+            # ⚠️ **clamp 到组区间** —— 吸附句首可能回溯到组外（实测：组1 起点
+            # 374.5 被 `_snap_start` 吸到前一句句首 337.05，越出组区间 37s）
+            # ⇒ 不 clamp 就会把**别的组的内容**剪进成片（张冠李戴）。
+            clamped: list[tuple[float, float]] = []
+            for start, end in parts:
+                s = max(start, group.start)
+                e = min(end, group.end)
+                if e - s >= 0.5:  # 太短（被 clamp 截没）就不要了
+                    clamped.append((s, e))
+            if not clamped:
+                report.warning(
+                    "trim15concat",
+                    f"group{style_index:02d}",
+                    f"精剪窗口 clamp 到组区间 [{group.start:.1f}, {group.end:.1f}] 后为空 —— 跳过",
+                )
+                skipped += 1
+                continue
+            parts = tuple(clamped)
 
         row = _cut_and_concat(
             material=material,
@@ -281,6 +340,15 @@ def run(
             out_dir=out_dir,
             style_index=style_index,
         )
+        if dense_pick is not None:
+            row["style"] = "dense"
+            row["picked_sentences"] = len(dense_pick.parts)
+            row["selling_points_hit"] = list(dense_pick.selling_points_hit)
+            picked_seconds = round(sum(e - s for s, e in dense_pick.parts), 3)
+            row["picked_seconds"] = picked_seconds
+            # 缩水余量目标 ≥20s；不足时**标注**并仍产出
+            # （≥ cfg.dense_min_out_seconds 才产出，不补闲聊句）
+            row["short_of_target"] = picked_seconds < _DENSE_TARGET_SECONDS
         rows.append(row)
         if row["status"] == "ok":
             succeeded += 1
@@ -297,6 +365,7 @@ def run(
         json.dumps(
             {
                 "session": ws.session_id,
+                "style": cfg.style,
                 "window_seconds": cfg.window_seconds,
                 "max_seconds": cfg.max_seconds,
                 "top_selling_points": cfg.top_selling_points,

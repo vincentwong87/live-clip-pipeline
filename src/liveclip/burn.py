@@ -93,7 +93,7 @@ def build_cover_burn_args(
     [cover][rest]concat=n=2:v=1:a=0[v]
     ```
 
-    ⚠️ 封面图是**静态图**，靠 ``fps=30`` 变成 0.5s 的视频片段。
+    ⚠️ 封面图是**静态图**，靠 ``-loop 1``（输入选项）+ ``fps=30`` 变成 0.5s（15 帧）的视频片段。
     ⚠️ ``concat`` 只接视频（``a=0``）⇒ 音频从原片整条 ``-c:a copy`` 保留 ⇒
     **前 0.5s 画面是封面卡、听到的是原片开头的声音**（ADR-014 代价表：
     0.5s 内多为「呃 / 大家好」类起手话，V1 接受）。
@@ -101,6 +101,12 @@ def build_cover_burn_args(
     return [
         "-i",
         str(raw),
+        # ⚠️ **封面静态图必须 ``-loop 1``**（B-3 / ADR-050 决策 4）：不加时单帧 jpg
+        # 只输出 1 帧，``fps=30`` 也只拿到 1 帧 ⇒ ``trim=duration=0.5`` 只得 33ms
+        # 封面卡，成片视频比音频短 448ms（音画错位）。``-loop 1`` 是 image2
+        # demuxer 输入选项，必须紧贴放在封面 ``-i`` 之前（只对它生效）。
+        "-loop",
+        "1",
         "-i",
         str(cover),
         "-filter_complex",
@@ -148,7 +154,12 @@ def burn_cover(
     out: Path,
     *,
     seconds: float = 0.5,
-    tolerance: float = 0.01,
+    # ⚠️ B-3 实测（2026-12-18）：封面补回 15 帧（`-loop 1`）后成片视频 = 15 + 原片
+    # 1454 帧 = 1469 帧（48.9667s，30fps 帧网格），而原片探测时长 48.948s
+    # （视频流元数据本就少报 ~19ms）⇒ duration_delta = **+0.019s**。原容差 0.01s
+    # 比 30fps 一帧（33.3ms）还紧 ⇒ 真片必被拒。放到 0.05s（≈1.5 帧），
+    # 仍能拦住「时长明显变化」（漏封面/截错时长）。
+    tolerance: float = 0.05,
     **kwargs: object,
 ) -> Path:
     """把封面烧进视频首帧。

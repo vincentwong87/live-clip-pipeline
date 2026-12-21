@@ -123,6 +123,18 @@ def build_parser() -> argparse.ArgumentParser:
             "影响 download 并发 / asr 分片长度 / ffmpeg 预设"
         ),
     )
+    parser.add_argument(
+        "--style",
+        choices=["original", "dense"],
+        default=None,
+        help=(
+            "**trim15concat / scoring 步骤专用**：剪辑 / 打分风格覆盖"
+            "（ADR-048 修订 2026-12-18；plan §6.6 A 方案 2026-12-19）—— "
+            "original=Top3×15s 滑窗 / 时长适配看组时长；dense=卖点锚定子句精剪+硬切快接 / "
+            "时长适配看 dense 精剪预估时长。不传 ⇒ 读 config 的 "
+            "[steps.trim15concat].style / [steps.scoring].style"
+        ),
+    )
     return parser
 
 
@@ -169,6 +181,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
+
+    # ── --style 覆盖（trim15concat / scoring；不传 ⇒ 读 config）────────
+    if args.step in ("trim15concat", "scoring") and args.style is not None:
+        cfg = replace(cfg, style=args.style)
 
     # ── tier 覆盖旋钮（CLI > 环境变量 > 自动探测 > config）──────────
     # config.toml 的现有值作为 mid/high 基线；low 档才降 ASR 片长 + 换预设。
@@ -254,8 +270,8 @@ def _dispatch(
             cfg,
             report,
             only_styles=only_styles,
-            # ⚠️ **账号级 hashtag 固定格**（ADR-017 回填）—— 顶层
-            # ``[hashtag].base`` 已由 load_step_config 灌进 cfg。
+            # ⚠️ **账号级 hashtag 固定格**（ADR-017/048）—— 由 load_step_config
+            # 从 [accounts.<active>].hashtag_base 灌进 cfg（active=default_account）。
             hashtag_base=cfg.hashtag_base,
         )
     if args.step == "match":

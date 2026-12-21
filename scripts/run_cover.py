@@ -27,13 +27,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
+from liveclip.copy import (
+    fallback_copy_for_group,
+    load_fallback_copy_context,
+    load_trim_report_rows,
+)
 from liveclip.core.config import CoverConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.core.match_result import dedup_dropped_group_ids
+from liveclip.core.match_result import dedup_dropped_group_ids, load_match_result
 from liveclip.core.visual_description import (
     MATCH_RESULT_REL,
     load_group_ranges,
@@ -187,15 +193,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"⚠️ 读配置失败（用默认值）：{exc}", file=sys.stderr)
 
     copy_path = ws.segments / "copy.json"
-    if not copy_path.exists():
-        print(f"硬失败：缺少文案索引 {copy_path}", file=sys.stderr)
-        return EXIT_FAILED
-
-    try:
-        copies = _load_copy(copy_path)
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        print(f"硬失败：读取输入失败 —— {exc}", file=sys.stderr)
-        return EXIT_FAILED
+    copies: dict[int, dict[str, Any]] = {}
+    if copy_path.exists():
+        try:
+            copies = _load_copy(copy_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"硬失败：读取输入失败 —— {exc}", file=sys.stderr)
+            return EXIT_FAILED
+    else:
+        # 条目源已解耦（2026-12-21）：copy.json 只是标题源，缺失降级为空文案索引
+        # （无文案的组用卖点词兜底标题），不再硬失败。
+        print(
+            f"⚠️ 未找到文案索引 {copy_path}（降级为空文案，全部用卖点词兜底标题）",
+            file=sys.stderr,
+        )
 
     # ⚠️ **2.0 已无 ``dense.json``**（`backfill_session_segments.py` 明说不读旧版文件）
     # ⇒ 款级清单直接用 ``copy.json``（每条自带 start/end/title/hashtags）。
@@ -228,9 +239,49 @@ def main(argv: list[str] | None = None) -> int:
         else set()
     )
 
+    # ⚠️ **条目源解耦**（2026-12-21）：遍历主体 = trimmed/ 精剪成片 ∪ copy.json 的组。
+    # 精剪成片是真实成片清单；copy.json 只提供文案（标题源），无文案的组走卖点词兜底。
+    recut_root = args.root / "recut" / args.recut_session if args.recut_session else None
+    recut_trimmed_dir = (recut_root / "trimmed") if recut_root is not None else None
+    trimmed_clips: dict[int, Path] = {}
+    if recut_trimmed_dir is not None and recut_trimmed_dir.exists():
+        for clip_path in sorted(recut_trimmed_dir.glob("group*_精剪.mp4")):
+            match = _TRIM_CLIP_RE.match(clip_path.name)
+            if match:
+                trimmed_clips[int(match.group(1))] = clip_path
+    if not group_ranges and recut_root is not None:
+        group_ranges = load_group_ranges(recut_root)
+    trim_rows = load_trim_report_rows(recut_trimmed_dir) if recut_trimmed_dir is not None else []
+    hashtag_base, title_max_chars = load_fallback_copy_context(args.config)
+    group_ids = sorted(set(trimmed_clips) | set(copies))
+
     packaged_dir = ws.clips / "_packaged"
     targets: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-    for _style_index, copy_item in sorted(copies.items()):
+    for _style_index in group_ids:
+        copy_item = copies.get(_style_index)
+        if copy_item is None:
+            # 无文案 ⇒ 卖点词兜底标题（basis 空）；start 取打分产物 group_range[0]
+            group_range = group_ranges.get(_style_index)
+            if group_range is None:
+                print(f"⏭ 跳过 group{_style_index:02d}：无文案且缺组区间（打分产物无 group_range）")
+                continue
+            fallback = fallback_copy_for_group(
+                _style_index, trim_rows, hashtag_base, title_max_chars=title_max_chars
+            )
+            raw_tags = fallback.get("hashtags")
+            copy_item = {
+                "style_index": _style_index,
+                "start": float(group_range[0]),
+                "end": float(group_range[1]),
+                "title": str(fallback.get("title", "") or ""),
+                "description": str(fallback.get("description", "") or ""),
+                "hashtags": (
+                    [str(t) for t in raw_tags] if isinstance(raw_tags, (list, tuple)) else []
+                ),
+                "specific_tag": str(fallback.get("specific_tag", "") or ""),
+                "basis": [],
+                "style_code": "",
+            }
         key = f"{args.session}@{float(copy_item.get('start', 0.0)):.3f}"
         if args.only and key != args.only:
             continue
@@ -287,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not targets:
         print(
-            f"没有可处理的款（{'没匹配到 ' + args.only if args.only else 'copy.json 无文案'}）",
+            f"没有可处理的款（{'没匹配到 ' + args.only if args.only else '尚无已出片成片'}）",
             file=sys.stderr,
         )
         return EXIT_USAGE
@@ -612,14 +663,15 @@ def _matched_cover_secs(recut_dir: Path) -> dict[int, float]:
 def _matched_skus(recut_dir: Path) -> dict[int, str]:
     """读匹配结果 → ``{组号: 款号}``（**与 ``run_package._matched_skus`` 同口径**）。
 
-    ⚠️ 只认 ``confirmed`` —— ``manual_pending`` / ``no_match`` 都不算归属（**不猜**）。
+    ⚠️ 放行 ``confirmed`` + ``out_of_library``（库外组，款号记「待确认」占位，
+    B-5 / 2026-12-20 定案）；``manual_pending`` / ``needs_confirm`` 等维持人工
+    关口跳过（ADR-047）—— 不猜款号、不绕过人工确认。
+
+    ⚠️ cover 侧 sku 用于 ``resolve_cover_reference`` 查商品图 ——「待确认」查不到
+    图：默认（开拍）模式走切片帧兜底，``--vision`` 模式无商品图会被跳过（预期行为）。
     """
-    path = recut_dir / "match" / "match_result.json"
-    if not path.exists():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    payload = load_match_result(recut_dir)
+    if payload is None:
         return {}
     dropped = dedup_dropped_group_ids(recut_dir)
     out: dict[int, str] = {}
@@ -629,10 +681,16 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
         assignment = row.get("assignment") or {}
         if not isinstance(assignment, dict):
             continue
-        if assignment.get("status") != "confirmed":
-            continue
-        sku = str(assignment.get("sku", "") or "").strip()
-        if not sku:
+        status = assignment.get("status")
+        if status == "confirmed":
+            sku = str(assignment.get("sku", "") or "").strip()
+            if not sku:
+                continue
+        elif status == "out_of_library":
+            # 库外：款号库里无此款 ⇒ 照常出封面，款号记「待确认」占位（B-5）
+            sku = "待确认"
+        else:
+            # manual_pending / needs_confirm 等：维持人工关口，不绕过（ADR-047）
             continue
         try:
             gid = int(row["group_id"])
@@ -642,6 +700,9 @@ def _matched_skus(recut_dir: Path) -> dict[int, str]:
             continue
         out[gid] = sku
     return out
+
+
+_TRIM_CLIP_RE = re.compile(r"^group(\d+)_精剪\.mp4$")
 
 
 def _load_copy(path: Path) -> dict[int, dict[str, Any]]:
