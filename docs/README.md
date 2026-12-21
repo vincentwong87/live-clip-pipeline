@@ -169,6 +169,7 @@
 | [specs/002-live-clip-pipeline-v2/plan.md](../specs/002-live-clip-pipeline-v2/plan.md) | 2.0 架构与实施（how），六节骨架；**主链路已闭环（2026-12-16）** |
 | [specs/003-live-clip-pipeline-v21/spec.md](../specs/003-live-clip-pipeline-v21/spec.md) | **2.1 需求收尾稿 v3.2**（2026-12-21，已按实现同步）—— 包 A 术语闭环 / 包 B 品类异常（延 2.1.x）/ 包 C 表达资产（延 2.1.x）/ 包 D 账号配置 / 包 E 风格 original+dense / B-1~B-5 缺陷修复；S-1~S-7 验收线与状态；**不做多平台/多语言/多账号（3.0）** |
 | [specs/003-live-clip-pipeline-v21/plan.md](../specs/003-live-clip-pipeline-v21/plan.md) | 2.1 架构与实施（how）—— 收尾中：底座 / 包 A / 包 D / 包 E / B-1~B-5 已实现并验收；包 B/C 延 2.1.x |
+| [specs/004-live-clip-pipeline-v22/spec.md](../specs/004-live-clip-pipeline-v22/spec.md) | **2.2 需求草案 v0.1**（2026-12-21，待讨论）—— 质量基准与回归守门：评测集 + 人审 gold（选片 / 词库 / 文案）+ 对比评测 + 回归门禁；补 2.1 的 S-1、还 ADR-036 打分一致性对照债；**不做效果归因 / 自动调权 / 多语言多平台（3.0）** |
 | [RELEASE_NOTES.md](../RELEASE_NOTES.md) | **版本级摘要** —— 1.0 / 2.0 / 2.1（收尾）各发布了什么、修了什么、已知问题（面向使用者） |
 | [CHANGELOG.md](../CHANGELOG.md) | 改了什么（一行一条，按日） |
 

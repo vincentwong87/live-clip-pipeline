@@ -2,7 +2,7 @@
 
 把一场 TikTok 直播回放自动变成 N 条待审的挂车短视频。
 
-**版本**：2.1 收尾中（`release/v2.1`，tag 待打）· **2.0 已发布**（tag `v2.0`）· 1.0 已发布（tag `v1.0`，2026-12-10）
+**版本**：2.2 草案中（`release/v2.2`）· **2.1 已发布**（合入 main，PR #10）· **2.0 已发布**（tag `v2.0`）· 1.0 已发布（tag `v1.0`，2026-12-10）
 **去哪看**：版本摘要 [RELEASE_NOTES.md](RELEASE_NOTES.md)｜需求 [specs/](specs/)｜决策与台账 [docs/README.md](docs/README.md)
 
 ## 环境
