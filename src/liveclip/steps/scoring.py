@@ -881,6 +881,12 @@ def _sku_for_group(evidence_dir: Path, group_start: float) -> str:
     return ""
 
 
+def _stdev_cell(values: Sequence[float]) -> str:
+    """报告里的样本标准差格 —— 单行 scores 时 ``statistics.stdev`` 会抛
+    ``StatisticsError``（要求 ≥2 点），此处返回 ``N/A``。≥2 点时数值不变。"""
+    return "N/A" if len(values) < 2 else f"{statistics.stdev(values):.2f}"
+
+
 def _write_report(
     path: Path,
     rows: Sequence[dict[str, Any]],
@@ -914,9 +920,7 @@ def _write_report(
     lines.append(f"| 中位 | {statistics.median(quality):.2f} | {statistics.median(final):.2f} |")
     lines.append(f"| max | {max(quality):.2f} | {max(final):.2f} |")
     lines.append(f"| 均值 | {statistics.fmean(quality):.2f} | {statistics.fmean(final):.2f} |")
-    lines.append(
-        f"| **标准差** | **{statistics.stdev(quality):.2f}** | {statistics.stdev(final):.2f} |"
-    )
+    lines.append(f"| **标准差** | **{_stdev_cell(quality)}** | {_stdev_cell(final)} |")
     lines.append(
         f"| **极差（max−min）** | **{max(quality) - min(quality):.2f}** | {max(final) - min(final):.2f} |"
     )
@@ -944,10 +948,15 @@ def _write_report(
                 f"| max | {max(base_quality):.2f} | {max(quality):.2f} | "
                 f"{max(quality) - max(base_quality):+.2f} |"
             )
+            stdev_delta_cell = (
+                f"{(statistics.stdev(quality) - statistics.stdev(base_quality)):+.2f}"
+                if len(quality) >= 2 and len(base_quality) >= 2
+                else "N/A"
+            )
             lines.append(
-                f"| **标准差** | **{statistics.stdev(base_quality):.2f}** | "
-                f"**{statistics.stdev(quality):.2f}** | "
-                f"**{statistics.stdev(quality) - statistics.stdev(base_quality):+.2f}** |"
+                f"| **标准差** | **{_stdev_cell(base_quality)}** | "
+                f"**{_stdev_cell(quality)}** | "
+                f"**{stdev_delta_cell}** |"
             )
             lines.append(
                 f"| **极差（max−min）** | **{max(base_quality) - min(base_quality):.2f}** | "
