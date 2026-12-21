@@ -1097,21 +1097,56 @@ class TikTokPublisher:
 
         流程（STD-009 §2.4）：点「预约发布」label（radio）→ 点**时间** picker
         → 弹层（floating-ui portal，挂在 body 下）里两个 ``[role=listbox]``
-        （小时 24 档 + 分钟 12 档，步长 5）→ 各点一个 option → Escape 关弹层。
+        （小时 24 档 + 分钟 12 档，步长 5）→ 各点一个 option → Escape 关弹层
+        → **回读比对目标 HH:MM**（不一致重滚重点重试一次，仍不一致抛错）。
 
         ⚠️ **弹层不在 trigger 附近** —— 必须按 ``[role=listbox]`` 全局找，
         别在 picker 的父容器里找。
 
+        ⚠️ **页面上的实际时间可能不是目标**（2026-12-21 实测：目标 20:00，页面
+        停在默认 15:25 = 当前 + 15min）⇒ 回读必须跟目标比对，不能静默接受。
+
         :param when: 目标时间（本地时区）
-        :return: 实际显示的时间串（回读）
-        :raises PublishError: 找不到 radio / 弹层 / 目标选项
+        :return: **ISO 串**（``when.isoformat(timespec="minutes")``）——
+            写账本 ``scheduled_at`` 用（历史口径是 ISO，不是页面中文回读串）
+        :raises PublishError: 找不到 radio / 弹层 / 目标选项 / 回读不一致
         """
         self._click_radio("预约发布")
         time.sleep(0.8)
 
         hour = when.hour
         minute = (when.minute // 5) * 5
+        target_hm = (hour, minute)
 
+        got = ""
+        for attempt in (1, 2):
+            self._pick_schedule_time(hour, minute)
+            got = self.read_schedule_text()
+            if self._schedule_hm(got) == target_hm:
+                return when.isoformat(timespec="minutes")
+            if attempt == 1:
+                # 回读不一致 ⇒ 重滚重点重试一次（重新点开 picker）
+                time.sleep(0.5)
+
+        raise PublishError(
+            f"定时回读不一致（重试 1 次后仍不符）：页面显示 {got!r}"
+            f"（解析到 HH:MM={self._schedule_hm(got)}），"
+            f"目标 {hour:02d}:{minute:02d}（--at {when.isoformat(timespec='minutes')}）"
+        )
+
+    @staticmethod
+    def _schedule_hm(text: str) -> tuple[int, int] | None:
+        """从定时回读串解析 HH:MM（如「2026年12月21日 20:00」→ ``(20, 0)``）。"""
+        match = re.search(r"(\d{1,2}):(\d{2})", text or "")
+        if not match:
+            return None
+        return int(match.group(1)), int(match.group(2))
+
+    def _pick_schedule_time(self, hour: int, minute: int) -> None:
+        """打开时间 picker → 选小时/分钟（滚 listbox）→ Escape 关弹层。
+
+        拆出来是为了让 :meth:`set_schedule` 回读不一致时可以**重滚重点**。
+        """
         # 打开时间 picker
         trigger = self.evaluate(
             "(() => {"
@@ -1129,44 +1164,17 @@ class TikTokPublisher:
         time.sleep(0.9)
 
         # 弹层里两个 listbox：先小时后分钟（STD-009 §2.4）
-        listboxes = self.evaluate(
-            "(() => {"
-            " const lbs = [...document.querySelectorAll('[role=listbox]')];"
-            " return JSON.stringify(lbs.map(l => {"
-            "   const opts = [...l.querySelectorAll('[role=option]')];"
-            "   return opts.map(o => { const r = o.getBoundingClientRect();"
-            "     return {t: (o.innerText || '').trim(),"
-            "       x: r.x + r.width / 2, y: r.y + r.height / 2,"
-            "       w: r.width, h: r.height}; });"
-            " }));"
-            "})()"
-        )
-        boxes = json.loads(listboxes) if isinstance(listboxes, str) else []
-        boxes = [b for b in boxes if b]
+        boxes = self._schedule_listboxes()
         if len(boxes) < 2:
             raise PublishError(f"定时弹层里只找到 {len(boxes)} 个 listbox（要 2 个：小时 + 分钟）")
 
-        hour_box = boxes[0]
-        self._pick_listbox_option(hour_box, f"{hour:02d}")
+        self._pick_listbox_option(boxes[0], f"{hour:02d}", box_index=0)
         time.sleep(0.4)
         # 选完小时后弹层可能重绘 —— 重新取分钟 listbox
-        boxes2 = self.evaluate(
-            "(() => {"
-            " const lbs = [...document.querySelectorAll('[role=listbox]')];"
-            " return JSON.stringify(lbs.map(l => {"
-            "   const opts = [...l.querySelectorAll('[role=option]')];"
-            "   return opts.map(o => { const r = o.getBoundingClientRect();"
-            "     return {t: (o.innerText || '').trim(),"
-            "       x: r.x + r.width / 2, y: r.y + r.height / 2,"
-            "       w: r.width, h: r.height}; });"
-            " }));"
-            "})()"
-        )
-        boxes2 = json.loads(boxes2) if isinstance(boxes2, str) else []
-        boxes2 = [b for b in boxes2 if b]
+        boxes2 = self._schedule_listboxes()
         if len(boxes2) < 2:
             raise PublishError("选完小时后弹层没了 —— 分钟选不了")
-        self._pick_listbox_option(boxes2[1], f"{minute:02d}")
+        self._pick_listbox_option(boxes2[1], f"{minute:02d}", box_index=1)
         time.sleep(0.4)
 
         # Escape 关弹层
@@ -1189,47 +1197,114 @@ class TikTokPublisher:
             },
         )
         time.sleep(0.5)
-        return self.read_schedule_text()
 
-    def _pick_listbox_option(self, options: list[dict[str, Any]], text: str) -> None:
-        """在 listbox 里点一个 option（**滚到可见再点** —— 小时列 24 档会溢出视口）。"""
+    def _schedule_listboxes(self) -> list[list[dict[str, Any]]]:
+        """取定时弹层里的 listbox 选项（每个非空 listbox 一个数组：t/x/y/w/h）。"""
+        listboxes = self.evaluate(
+            "(() => {"
+            " const lbs = [...document.querySelectorAll('[role=listbox]')];"
+            " return JSON.stringify(lbs.map(l => {"
+            "   const opts = [...l.querySelectorAll('[role=option]')];"
+            "   return opts.map(o => { const r = o.getBoundingClientRect();"
+            "     return {t: (o.innerText || '').trim(),"
+            "       x: r.x + r.width / 2, y: r.y + r.height / 2,"
+            "       w: r.width, h: r.height}; });"
+            " }));"
+            "})()"
+        )
+        boxes = json.loads(listboxes) if isinstance(listboxes, str) else []
+        return [b for b in boxes if b]
+
+    def _listbox_option_probe(self, box_index: int, text: str) -> dict[str, Any] | None:
+        """取 listbox #box_index 里 option ``text`` 的实时中心坐标 + 是否在 listbox 可视矩形内。
+
+        ⚠️ 可见性判据 = option 矩形是否落在**它所属 listbox 的
+        ``getBoundingClientRect`` 内**（``top >= listbox.top`` 且
+        ``bottom <= listbox.bottom``）—— **不是**「视口 0..900」。listbox 是
+        ``overflow`` 裁切容器：option 的 y 可以在视口内却在裁切区外
+        （2026-12-21 实测小时列 rect y=104..356，选项 20 的 y=392 ⇒ 直接点
+        落在页面别处的元素上）。
+
+        :return: ``{cx, cy, visible, ...}``；找不到 listbox / option 返回 None
+        """
+        raw = self.evaluate(
+            "(() => {"
+            " const lbs = [...document.querySelectorAll('[role=listbox]')]"
+            "   .filter(l => l.querySelectorAll('[role=option]').length > 0);"
+            " const l = lbs[__IDX__];"
+            " if (!l) return '';"
+            " const o = [...l.querySelectorAll('[role=option]')]"
+            "   .find(x => (x.innerText || '').trim() === __ARG__);"
+            " if (!o) return '';"
+            " const lr = l.getBoundingClientRect();"
+            " const orr = o.getBoundingClientRect();"
+            " return JSON.stringify({"
+            "   cx: orr.x + orr.width / 2, cy: orr.y + orr.height / 2,"
+            "   visible: orr.top >= lr.top - 0.5 && orr.bottom <= lr.bottom + 0.5,"
+            "   ltop: lr.top, lbottom: lr.bottom,"
+            "   otop: orr.top, obottom: orr.bottom});"
+            "})()".replace("__IDX__", str(box_index)).replace(
+                "__ARG__", json.dumps(text, ensure_ascii=False)
+            )
+        )
+        if not isinstance(raw, str) or not raw:
+            return None
+        return cast("dict[str, Any]", json.loads(raw))
+
+    def _scroll_listbox_to(self, box_index: int, text: str) -> bool:
+        """改 ``listbox.scrollTop`` 把目标 option 滚到 listbox 可视区中部。
+
+        ⚠️ **不用 ``scrollIntoView``**（对 overflow 容器不可靠 / 实测无效）。
+        """
+        raw = self.evaluate(
+            "(() => {"
+            " const lbs = [...document.querySelectorAll('[role=listbox]')]"
+            "   .filter(l => l.querySelectorAll('[role=option]').length > 0);"
+            " const l = lbs[__IDX__];"
+            " if (!l) return '';"
+            " const o = [...l.querySelectorAll('[role=option]')]"
+            "   .find(x => (x.innerText || '').trim() === __ARG__);"
+            " if (!o) return '';"
+            " const lr = l.getBoundingClientRect();"
+            " const orr = o.getBoundingClientRect();"
+            " l.scrollTop += (orr.top + orr.height / 2) - (lr.top + lr.height / 2);"
+            " return 'ok';"
+            "})()".replace("__IDX__", str(box_index)).replace(
+                "__ARG__", json.dumps(text, ensure_ascii=False)
+            )
+        )
+        return bool(raw == "ok")
+
+    def _pick_listbox_option(
+        self,
+        options: list[dict[str, Any]],
+        text: str,
+        *,
+        box_index: int = 0,
+    ) -> None:
+        """在 listbox #box_index 里点一个 option（不在 listbox 可视区就先滚再点）。"""
         target = next((o for o in options if str(o.get("t", "")) == text), None)
         if target is None:
             raise PublishError(f"定时弹层里没有选项 {text!r}")
         if float(target.get("w", 0)) <= 0:
             raise PublishError(f"定时选项 {text!r} 尺寸为 0 —— 不可点")
-        y = float(target["y"])
-        if y < 0 or y > 900:
-            # 视口外 —— 先把该 option 滚进视口再取坐标
-            self.evaluate(
-                "(() => {"
-                " const lbs = [...document.querySelectorAll('[role=listbox]')];"
-                " for (const l of lbs) {"
-                "   const o = [...l.querySelectorAll('[role=option]')]"
-                "     .find(x => (x.innerText || '').trim() === __ARG__);"
-                "   if (o) { o.scrollIntoView({block: 'center'}); break; }"
-                " }"
-                "})()".replace("__ARG__", json.dumps(text, ensure_ascii=False))
-            )
+
+        probe = self._listbox_option_probe(box_index, text)
+        if probe is None:
+            raise PublishError(f"定时弹层 listbox#{box_index} 里找不到选项 {text!r}")
+        if not probe["visible"]:
+            # 不在 listbox 可视矩形内 ⇒ 直接改 listbox.scrollTop 滚到中部
+            if not self._scroll_listbox_to(box_index, text):
+                raise PublishError(f"定时选项 {text!r} 滚不动（listbox#{box_index} 找不到）")
             time.sleep(0.4)
-            fresh = self.evaluate(
-                "(() => {"
-                " const lbs = [...document.querySelectorAll('[role=listbox]')];"
-                " for (const l of lbs) {"
-                "   const o = [...l.querySelectorAll('[role=option]')]"
-                "     .find(x => (x.innerText || '').trim() === __ARG__);"
-                "   if (o) { const r = o.getBoundingClientRect();"
-                "     return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2}); }"
-                " }"
-                " return '';"
-                "})()".replace("__ARG__", json.dumps(text, ensure_ascii=False))
-            )
-            if not fresh:
-                raise PublishError(f"定时选项 {text!r} 滚不进视口")
-            pos = json.loads(fresh)
-            self.click(pos["x"], pos["y"])
-            return
-        self.click(float(target["x"]), y)
+            probe = self._listbox_option_probe(box_index, text)
+            if probe is None or not probe["visible"]:
+                raise PublishError(
+                    f"定时选项 {text!r} 滚不进 listbox 可视区"
+                    f"（listbox top={probe['ltop'] if probe else '?'}, "
+                    f"bottom={probe['lbottom'] if probe else '?'}）"
+                )
+        self.click(probe["cx"], probe["cy"])
 
     def _click_radio(self, label_text: str) -> None:
         """点某个 radio（用 label 文字定位，**真实鼠标**）。"""
