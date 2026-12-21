@@ -734,6 +734,11 @@ reencode = true
 preset = "veryfast"
 crf = 20
 
+# dense 精剪最终成片下限（秒）：子句拼接总时长 < 此值则跳过不出片（不送开拍）。
+# ⚠️ 与 [steps.package].min_final_duration_seconds（package 兜底 3s）是两层，不要混。
+# 2026-12-21 收口：15s 把 g11(11.99s)/g20(14.40s)/g23(14.62s) 全跳了 → 10.0。
+dense_min_out_seconds = 10.0
+
 [steps.upload]
 # 环节 5 上传准备（ADR-015）。**纯本地，零浏览器** —— 只放纯技术参数。
 # ⚠️ 账号级策略（目标账号 / 位置 / 错峰槽位 / 每天上限）已迁到 [accounts.<name>]（ADR-048）

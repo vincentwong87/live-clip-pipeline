@@ -73,9 +73,9 @@ TRIMMED_DIR_REL = "trimmed"
 #    scoring 的 dense 精剪预估时长与这里**共用同一套规则**。本文件只留 trim 侧常量。
 #: 目标总时长（秒）—— 预留 ~25% smartedit 缩水余量（实测缩水 16.8%~35.4%）
 _DENSE_TARGET_SECONDS = 20.0
-#: 成片总时长下限（秒）—— 对齐 B-2 `[steps.package].min_final_duration_seconds=15`：
-#: 拼接子句总时长 <15s 必被 package 判 dropped（白花 8 豆/组）⇒ 直接跳过不出片。
-_DENSE_MIN_OUT_SECONDS = 15.0
+# ⚠️ 成片总时长下限不在这里写死 —— 读 ``cfg.dense_min_out_seconds``（config.toml
+#    ``[steps.trim15concat]``，默认 10.0；2026-12-21 收口）。与
+#    ``[steps.package].min_final_duration_seconds``（兜底 3s）是两层，不要混。
 
 
 def _read_json(path: Path) -> Any:
@@ -240,13 +240,14 @@ def run(
                 group_start=group.start,
                 group_end=group.end,
                 timeline=timeline,
-                min_out_seconds=_DENSE_MIN_OUT_SECONDS,
+                min_out_seconds=cfg.dense_min_out_seconds,
             )
             if not dense_pick.parts:
                 report.warning(
                     "trim15concat",
                     f"group{style_index:02d}",
-                    "组内卖点未锚到合格子句（未命中/跨组子句被吸附丢弃/拼接总时长<15s）—— 跳过（不猜）",
+                    "组内卖点未锚到合格子句（未命中/跨组子句被吸附丢弃/"
+                    f"拼接总时长 < {cfg.dense_min_out_seconds:.0f}s）—— 跳过（不猜）",
                 )
                 skipped += 1
                 continue
@@ -345,7 +346,8 @@ def run(
             row["selling_points_hit"] = list(dense_pick.selling_points_hit)
             picked_seconds = round(sum(e - s for s, e in dense_pick.parts), 3)
             row["picked_seconds"] = picked_seconds
-            # 缩水余量目标 ≥20s；不足时**标注**并仍产出（≥15s 才产出，不补闲聊句）
+            # 缩水余量目标 ≥20s；不足时**标注**并仍产出
+            # （≥ cfg.dense_min_out_seconds 才产出，不补闲聊句）
             row["short_of_target"] = picked_seconds < _DENSE_TARGET_SECONDS
         rows.append(row)
         if row["status"] == "ok":

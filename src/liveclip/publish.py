@@ -148,6 +148,17 @@ def build_caption(title: str, description: str, hashtags: list[str] | None = Non
     return "\n\n".join(parts)
 
 
+def _round_to_schedule_slot(when: datetime) -> datetime:
+    """把目标时间取整到**页面定时槽**（分钟向下取整到 5 的倍数，秒/微秒归零）。
+
+    页面时间 picker 的分钟档步长 5（STD-009 §2.4）⇒ ``--at 20:03`` 页面上
+    实际只能选到 20:00。返回值必须用取整后的时间 —— 否则账本记 20:03、
+    页面/实际发布是 20:00（2026-12-21 发现的账本不一致）。保留 ``tzinfo``。
+    """
+    minute = (when.minute // 5) * 5
+    return when.replace(minute=minute, second=0, microsecond=0)
+
+
 class TikTokPublisher:
     """TikTok Studio 发布器（CDP）。
 
@@ -1107,15 +1118,17 @@ class TikTokPublisher:
         停在默认 15:25 = 当前 + 15min）⇒ 回读必须跟目标比对，不能静默接受。
 
         :param when: 目标时间（本地时区）
-        :return: **ISO 串**（``when.isoformat(timespec="minutes")``）——
-            写账本 ``scheduled_at`` 用（历史口径是 ISO，不是页面中文回读串）
+        :return: **取整后的 ISO 串**（``_round_to_schedule_slot(when).isoformat(timespec="minutes")``）
+            —— 页面分钟档步长 5 ⇒ 20:03 实际设 20:00，账本必须记取整值
+            （写账本 ``scheduled_at`` 用，历史口径是 ISO，不是页面中文回读串）
         :raises PublishError: 找不到 radio / 弹层 / 目标选项 / 回读不一致
         """
         self._click_radio("预约发布")
         time.sleep(0.8)
 
-        hour = when.hour
-        minute = (when.minute // 5) * 5
+        rounded = _round_to_schedule_slot(when)
+        hour = rounded.hour
+        minute = rounded.minute
         target_hm = (hour, minute)
 
         got = ""
@@ -1123,7 +1136,7 @@ class TikTokPublisher:
             self._pick_schedule_time(hour, minute)
             got = self.read_schedule_text()
             if self._schedule_hm(got) == target_hm:
-                return when.isoformat(timespec="minutes")
+                return rounded.isoformat(timespec="minutes")
             if attempt == 1:
                 # 回读不一致 ⇒ 重滚重点重试一次（重新点开 picker）
                 time.sleep(0.5)

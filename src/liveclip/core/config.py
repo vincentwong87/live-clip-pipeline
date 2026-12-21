@@ -814,6 +814,10 @@ class Trim15ConcatConfig:
         Top3×15s 滑窗（默认）；``dense`` = 卖点锚定子句精剪 + 硬切快接。⚠️ 属**本次需求级**
         （和 ``mode`` 同构），不是账号策略 ⇒ 放步骤配置不放 ``[accounts.*]``。
         只支持这两档，非法值在消费处硬报错。
+    :param dense_min_out_seconds: **dense 精剪最终成片下限**（秒，默认 10.0）——
+        子句拼接总时长 < 此值则跳过不出片（不送开拍）。⚠️ 与
+        ``[steps.package].min_final_duration_seconds``（package 兜底 3s）是**两层**，不要混。
+        2026-12-21 从写死 15s 改为可配（收口：15s 把 11.99/14.40/14.62s 的精剪全跳了）。
     """
 
     enabled: bool = True
@@ -827,6 +831,7 @@ class Trim15ConcatConfig:
     crf: int = 20
     reencode: bool = True
     style: str = "original"
+    dense_min_out_seconds: float = 10.0
 
 
 @dataclass(frozen=True, slots=True)
