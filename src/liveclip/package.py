@@ -38,6 +38,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -54,7 +55,9 @@ __all__ = [
     "compute_template_version",
     "download_artifact",
     "extract_frames",
+    "load_submitted",
     "package_clip",
+    "record_submitted",
     "smartedit_args",
     "submit_smartedit",
     "wait_for_artifact",
@@ -592,6 +595,54 @@ def apply_title_overlay(
 # ══════════════════════════════════════════════════════════════════════════
 
 
+def record_submitted(
+    out_dir: Path,
+    ledger_key: str,
+    session_id: str,
+    task_ids: Sequence[str],
+) -> None:
+    """把「已提交未完成」追加落盘到 ``out_dir/_submitted.jsonl``。
+
+    这是**防重复扣豆**的持久化：进程退出后重跑，``--skip-existing`` 据此跳过。
+    jsonl 每行一条：``{"ledger_key", "session_id", "task_ids", "submitted_at"}``。
+    """
+    path = out_dir / "_submitted.jsonl"
+    line = {
+        "ledger_key": ledger_key,
+        "session_id": session_id,
+        "task_ids": list(task_ids),
+        "submitted_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
+def load_submitted(out_dir: Path) -> dict[str, dict[str, Any]]:
+    """读 ``out_dir/_submitted.jsonl`` → ``{ledger_key: record}``。
+
+    容错：坏行（JSON 解析失败 / 缺字段）**跳过不崩** —— submitted 账本不是
+    关键账本（不像 upload.json），坏一行不该让整个 package 崩。
+    同 key 多行：**后写覆盖先写**（最后一次提交信息最新）。
+    """
+    path = out_dir / "_submitted.jsonl"
+    if not path.exists():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            lk = str(rec.get("ledger_key", "") or "")
+            if lk:
+                out[lk] = rec
+        except (json.JSONDecodeError, AttributeError, TypeError):
+            continue
+    return out
+
+
 def package_clip(
     clip: Path,
     out_dir: Path,
@@ -735,6 +786,9 @@ def package_clip(
     url = wait_for_artifact(session_id, task_ids, timeout=wait_timeout)
     if url is None:
         # **不重发** —— 可能是服务端仍在跑。重发会重复扣费。
+        # ⚠️ 先把「已提交（已扣豆）」落盘 —— 否则进程退出后这条状态丢失，
+        # 重跑会再提交再扣费（05 洞 2：submitted 持久化）。
+        record_submitted(out_dir, ledger_key, session_id, task_ids)
         return PackageResult(
             status="submitted",
             clip_path=clip,

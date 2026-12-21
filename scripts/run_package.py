@@ -49,7 +49,7 @@ from liveclip.core.visual_description import (
     resolve_by_time,
 )
 from liveclip.core.workspace import Workspace
-from liveclip.package import TitleOverlay, extract_frames, package_many
+from liveclip.package import TitleOverlay, extract_frames, load_submitted, package_many
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -290,7 +290,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"文案来源 {copy_path}（{len(copy_index)} 条索引）")
 
     # ⚠️ **幂等跳过**（--skip-existing）：已出片的条目不再重复提交（8 豆/条）
+    # 成片存在优先于 submitted 命中（已出片的条目走快路）。
     if args.skip_existing and out_dir.exists():
+        submitted = load_submitted(out_dir)
         kept_items = []
         skipped_n = 0
         for item in items:
@@ -298,12 +300,21 @@ def main(argv: list[str] | None = None) -> int:
             if lk and (out_dir / f"{lk}.mp4").exists():
                 skipped_n += 1
                 continue
+            if lk in submitted:
+                rec = submitted[lk]
+                print(
+                    f"⏭  跳过 {lk}：已提交未完成（session_id={rec.get('session_id', '')}）。"
+                    f"先 `kaipai history-detail -r {rec.get('session_id', '')}` 确认任务状态；"
+                    "确认失败后删掉 `_submitted.jsonl` 里对应行再重跑。"
+                )
+                skipped_n += 1
+                continue
             kept_items.append(item)
         if skipped_n:
-            print(f"⏭  跳过 {skipped_n} 条已出片（--skip-existing）")
+            print(f"⏭  跳过 {skipped_n} 条（--skip-existing：已出片或已提交未完成）")
         items = kept_items
         if not items:
-            print("全部条目已出片 —— 无需提交")
+            print("全部条目已出片 / 已提交 —— 无需提交")
             return EXIT_OK
 
     print(f"模式：{'DRY-RUN（不提交、不扣费）' if dry_run else '⚠️ 真提交（8 豆/条，不可退）'}")

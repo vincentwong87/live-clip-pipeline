@@ -167,7 +167,11 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_FAILED
 
     ledger_path = args.ledger or (ws.ledger / LEDGER_NAME)
-    ledger = _load_ledger(ledger_path)
+    try:
+        ledger = _load_ledger(ledger_path)
+    except PublishError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return EXIT_FAILED
 
     try:
         when = _parse_when(args.at)
@@ -390,6 +394,14 @@ def _publish_one(
             result.message += "（tab 已保留，可直接在浏览器点发布）"
         return result
 
+    # ⚠️ 洞 3（人工兜底，方案 b）：点发布是不可逆外发，记账(_record)在其后。
+    # 此窗口崩溃 = 已发布但账本无记录 ⇒ 重跑重复发布。不加 PENDING 预写
+    # （单人使用概率极低），人工兜底见 SOP §2.6。
+    print(
+        "  ⏳ 即将点发布 —— 此动作不可逆；若在「点发布后、记账前」崩溃，"
+        "按 SOP §2.6 人工查后台确认是否已发布。",
+        file=sys.stderr,
+    )
     publisher.click_publish()
     video_id = publisher.read_video_id()
     if not video_id:
@@ -551,13 +563,22 @@ def _parse_when(raw: str | None) -> datetime | None:
 
 
 def _load_ledger(path: Path) -> UploadLedger:
-    """读上传账本（文件不存在 = 空账本）。"""
+    """读上传账本。
+
+    文件**不存在** = 空账本（首次运行）。
+    文件**存在但读不出来**（损坏）= **抛 PublishError 报错拒发**，
+    绝不静默返回空账本 —— 否则「已发过」的记录全丢，幂等失效，重复发布。
+    """
     if not path.exists():
         return UploadLedger()
     try:
         return UploadLedger.load(path)
-    except (OSError, json.JSONDecodeError):
-        return UploadLedger()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise PublishError(
+            f"上传账本损坏，拒绝发布（避免重复上传）：{path}\n"
+            f"  原因：{exc}\n"
+            "  请手动修复账本后再跑；不确定就直接停下等人确认。"
+        ) from exc
 
 
 if __name__ == "__main__":
