@@ -88,7 +88,7 @@ def run_eval(version_dir: Path, baseline_dir: Path | None) -> EvalResult
 def render_report(result: EvalResult) -> tuple[Path, Path]  # (md, json)
 
 # core/match_result.py
-def kept_group_ids(recut_dir: Path) -> set[int]  # dedup.kept，缺失/异常 → 空集
+def kept_group_ids(recut_dir: Path) -> set[int] | None  # dedup.kept（list[int]）；match 没跑/无 kept 字段 → None；kept 空列表 → 空集
 ```
 
 ### 3.3 评测隔离
@@ -153,7 +153,7 @@ data/benchmark/
 **T69（trim15 口径对齐）**：
 
 - **现状**：match 用 `_select_groups` 取 scoring Top N（`top_n=7`）做款号匹配，`_build_dedup` 截断到 `keep_top_n=5` 产出 `dedup.kept`（最终出片候选）；trim15 却自己聚类全量组（`group_dense_units_into_adjacent_groups`，~18 组），只消费 `dedup_dropped_group_ids`（剔除组），**不消费 kept** ⇒ 排在 Top N 之外的组（g16/g17/g24）也被精剪，却没款号、package 时被跳过（白花 ffmpeg）。
-- **修复**：trim15 保留组从「全量聚类 − dropped」改为「**聚类 ∩ match kept**」；新增 `match_result.py::kept_group_ids()`。孤组过滤（`split_orphan_groups`）保持、在 kept 对齐之后。kept 为空 ⇒ 不剪（不猜）。
+- **修复**：trim15 保留组从「全量聚类 − dropped」改为「**聚类 ∩ match kept**」；新增 `match_result.py::kept_group_ids()`（返回 `set[int] | None`，`dedup.kept` 实为 `list[int]` 直接存组号，与 `dropped` 的 `list[dict]` 结构不同）。孤组过滤（`split_orphan_groups`）保持、在 kept 对齐之后。**「kept 缺失」与「kept 空」区分**：match 没跑 / 无 `dedup.kept` 字段 → `None` → trim15 保持旧行为（全量 − dropped，容错）；`dedup.kept` 存在但空列表 → 空集 → 不剪（无候选，不猜）。
 - **验收（S-2.3-9）**：同场复跑，trim15 剪出的组 = match kept 候选集内的组，无多余废片；成片集合与现口径一致。
 
 **包 B 品类异常清单（⏸ 延 3.1）**：cover 旁挂收集（字段缺失/低置信/4 档不适配）+ 归因二分（框架缺 vs 执行错），产出每场异常清单 + git 留档可回退，不自动改框架。方案详见 [ADR-052](../../docs/adr/052-category-anomaly-list.md)。
