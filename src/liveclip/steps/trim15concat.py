@@ -48,7 +48,7 @@ from liveclip.copy import (
 )
 from liveclip.core.config import Trim15ConcatConfig
 from liveclip.core.errors import HardFailure
-from liveclip.core.match_result import dedup_dropped_group_ids
+from liveclip.core.match_result import dedup_dropped_group_ids, kept_group_ids
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
@@ -198,14 +198,30 @@ def run(
         groups, min_selling_points=cfg.min_selling_points
     )
 
-    # ── 同款去重剔除（ADR-038 §4 决策 2）──────────────────────────────
-    # match 在 trim15 之前跑；其产物里的 ``dedup.dropped`` 是「同款重复、
-    # **不重复剪辑**」的剔除依据。此前没人消费 ⇒ 被丢弃的重复组也出了精剪
-    # （2026-12-15 实测：group19 / group25 同款已 drop，仍切了 30MB 成片）。
-    dropped_groups = dedup_dropped_group_ids(recut_dir)
-    dedup_skipped = sorted(g.style_index for g in kept_groups if g.style_index in dropped_groups)
-    if dropped_groups:
-        kept_groups = tuple(g for g in kept_groups if g.style_index not in dropped_groups)
+    # ── 候选集口径对齐（T69，2026-12-27）：保留组 = 聚类组 ∩ match ``dedup.kept`` ──
+    # match 在 trim15 之前跑；其产物 ``dedup.kept``（list[int]）是最终出片候选集。
+    # 旧口径只消费 ``dedup.dropped``（反向剔除）⇒ 排在 Top N 之外、没款号的组也被
+    # 精剪（实测 g16/g17/g24 白花 ffmpeg）。
+    # 三态（kept_group_ids）：None = match 没跑/无字段 ⇒ 保持旧口径（全量 − dropped，
+    # 容错）；空集 = 无候选 ⇒ 不剪（不猜，0 组正常返回）；非空 = 候选集合。
+    kept_ids = kept_group_ids(recut_dir)
+    kept_aligned_skipped: list[int] = []
+    dedup_skipped: list[int] = []
+    if kept_ids is not None:
+        kept_aligned_skipped = sorted(
+            g.style_index for g in kept_groups if g.style_index not in kept_ids
+        )
+        kept_groups = tuple(g for g in kept_groups if g.style_index in kept_ids)
+        # kept 与 dropped 互斥 ⇒ kept 对齐后无需再按 dropped 过滤
+        candidate_source = "match_kept"
+    else:
+        candidate_source = "dedup_dropped_fallback"
+        dropped_groups = dedup_dropped_group_ids(recut_dir)
+        dedup_skipped = sorted(
+            g.style_index for g in kept_groups if g.style_index in dropped_groups
+        )
+        if dropped_groups:
+            kept_groups = tuple(g for g in kept_groups if g.style_index not in dropped_groups)
 
     out_dir = recut_dir / TRIMMED_DIR_REL
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -217,7 +233,8 @@ def run(
     # 拿全局时间去切局部素材 ⇒ 越界 ⇒ 切出 261 字节空 mp4（27/41 组失败）。
     # ⇒ 按 RES-023 的 A/B 口径，直接从**源视频**按全局时间切。
     source = ws.raw / f"{ws.session_id}.mp4"
-    if not source.exists():
+    # kept 为空集（无候选）⇒ 0 组正常返回，不读源视频、不抛 HardFailure
+    if kept_groups and not source.exists():
         raise HardFailure(f"缺少源视频 {source}。请先跑 download 步骤")
 
     sentence_tuples = _sentences_as_tuples(sentences)
@@ -371,12 +388,15 @@ def run(
                 "top_selling_points": cfg.top_selling_points,
                 "group_gap_seconds": cfg.group_gap_seconds,
                 "max_group_duration": cfg.max_group_duration,
+                "clusters_total": len(groups),
                 "groups_total": len(kept_groups),
                 "succeeded": succeeded,
                 "failed": failed,
                 "skipped": skipped,
                 "orphan_groups": [o.style_index for o in orphan_groups],
                 "min_selling_points": cfg.min_selling_points,
+                "candidate_source": candidate_source,
+                "kept_aligned_dropped": kept_aligned_skipped,
                 "dedup_dropped": dedup_skipped,
                 "rows": rows,
             },
