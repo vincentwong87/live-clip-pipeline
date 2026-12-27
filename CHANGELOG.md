@@ -4,6 +4,7 @@
 > 只保留对主线有影响的事项，一条一行。
 
 ## 2026-12-27
+- **2.3 spec v0.5（01，同步 12-27 晚与 02 拍板）**：交付标准升级 —— 2.3 = **gold 四层真标**（选片 / 词库 / **表达** / **精剪对错**，轴改「修改点」；对错人标、好坏走 LLM）+ **门禁 warning 形态纳入 2.3**（改参数必跑、留档、不阻断；阈值阻断延 3.1）+ 反例策略（L1/L3 天然、L4 构造）+ style 一等公民（diff 同风格可比、跨风格不可判）；两场都标（771988 四层 / 771654 L1·L3；212 词 CSV 批量标）；**S-2 随 L3 gold 回到 2.3、S-6 延 3.0**；新增 S-2.3-11（精剪层成立）；Q-2.3-2/4 改定 + Q-2.3-11~14 新增。
 - **数据目录治理收编（03，prompt-03-data-dir-governance）**：`Workspace` 补全局 property `assets` / `archive`（ADR-049 / ADR-020）；`archive_session.py` 改 Workspace 派生白名单并补 `audio/`，两场中间态已 move 归档到 `data/archive/<id>/`（`_packaged` 原地保留、`recut/ledger/reports` 未动）；清 `cut.py` / `timeline.py` 两处 spike 死引用；ADR-020 2.1 块补收编说明；新增 `tests/test_workspace.py` / `tests/test_archive_session.py`。
 - **数据目录整改（02，用户拍板）**：`data/` 38G→26G —— 删 `spike/` 12G（实验闭环，结论已进 ADR/RES）+ 4 个空壳目录（raw/segments/clips/unmatched）+ `cache/_cnt_test`；生产账本（ledger）与成片（_packaged/_cover）完好。
 - **回填 ADR-020**：补「按步骤产物清单（14 步→产物→落点）+ spike 生命周期 + recut/assets/archive 归类」（2.1 变更块）。
