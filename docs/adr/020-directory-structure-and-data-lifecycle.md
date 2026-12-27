@@ -41,6 +41,38 @@
 > **账本仍全局**（`data/ledger/`，跨场共享）。
 > 归档单位 = 一场 = `data/sessions/<id>/` 一个子树 ⇒ 挪一个目录即可（原子）。
 
+> **2.1 变更（2026-12-27，用户拍板整改）**：补全目录表 + 固化「按步骤产物清单」+ spike 生命周期。
+>
+> 四类生命周期目录表，补 2.0/2.1 新增目录的归类：
+>
+> | 类别 | 目录 | 处置 |
+> |---|---|---|
+> | 持久 | `data/ledger/`、`data/assets/ledger.jsonl` | 本地保留，不入 git |
+> | 交付 | `data/sessions/<id>/clips/_packaged/`、`_cover/`、`data/reports/` | 保留（成片 8 豆/条、封面 15 豆/条，不可退） |
+> | 中间 | `data/sessions/<id>/raw|segments|unmatched|audio/`、`data/recut/<id>/`、`data/assets/candidates/` | 归档可 `--purge` 删，重跑便宜 |
+> | 缓存 | `data/cache/` | 可再生，随时删 |
+>
+> **`data/spike/` 显式排除**：开发期实验数据（dense 实验 / e2e 冒烟沙箱 / bug 验证），**不属于生产链路「原始/过程/结果」任何一类**。结论已进 `docs/research/` / `docs/adr/`，数据闭环即删，不归档、不保留。实验若需长期留档，进 `data/benchmark/`（ADR-051），不进 spike。
+>
+> **按步骤产物清单**（查找索引。否决「按步骤编号重构目录」—— 收益仅美观，代价 = 重写 `workspace.py` + 全量路径 + 测试回归 + 存量迁移，不划算）：
+>
+> | 步骤 | 产物 | 落点 |
+> |---|---|---|
+> | download | `<id>.mp4` + timeline.json | `sessions/<id>/raw/` |
+> | asr | transcript.json | `sessions/<id>/segments/` |
+> | analyze | analysis_llm.json | 同上 |
+> | segment | plan.json | 同上 |
+> | subclip | subclips.json + 子片段 | 同上 |
+> | recut_candidates | `groupNN_素材.mp4` | `recut/<id>/` |
+> | subcopy | copy.json + orphan_groups.json | `sessions/<id>/segments/` |
+> | scoring | quality_score.json | `recut/<id>/scoring/` |
+> | match | match_result.json | `recut/<id>/match/` |
+> | trim15concat | `groupNN_精剪.mp4` | `recut/<id>/trimmed/` |
+> | package | 成片 | `sessions/<id>/clips/_packaged/` |
+> | cover | 封面 | `sessions/<id>/clips/_cover/` |
+> | upload_prepare | upload-prepare-*.json | `reports/` |
+> | publish | 发布记录 | `ledger/` |
+
 ### 3. ledger **不入库**（2026-12-10 用户定，原为「入 git」）
 
 **原决策**（2026-12-10 早）：`.gitignore` 用 `data/*` + `!data/ledger/`，账本是幂等闸门，丢了它查重与审计失去校准数据，代价高于体量（K 级 JSON）⇒ 作为「数据不备份」红线的**唯一例外**入库。
