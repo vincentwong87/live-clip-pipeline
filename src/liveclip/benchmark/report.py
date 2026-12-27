@@ -116,6 +116,7 @@ def render_markdown(result: EvalResult) -> str:
     """把 :class:`EvalResult` 渲染成 md 文本（纯函数，不写文件）。"""
     lines: list[str] = [f"# benchmark 评测报告 — {result.benchmark_version}", ""]
     lines.append("- benchmark 版本：`" + result.benchmark_version + "`")
+    lines.append("- 剪辑风格：" + (result.style or "未知（manifest 未记录 style）"))
     lines.append("- 生成时间：" + result.generated_at)
     lines.append("- 代码版本：" + (result.code_version or "未知（非 git 目录）"))
     lines.append(
@@ -161,6 +162,11 @@ def render_markdown(result: EvalResult) -> str:
     # ── 基线 diff ───────────────────────────────────────────────────────
     lines.append("## 与基线 diff")
     lines.append("")
+    if result.diff and result.diff.get("style_mismatch"):
+        lines.append(
+            f"> ⚠️ {result.diff.get('reason', '跨风格不可比')} —— 数值仅供参照，结论强制「不可判」。"
+        )
+        lines.append("")
     if result.diff and isinstance(result.diff.get("rows"), list) and result.diff["rows"]:
         lines.append("| 层 | 指标 | 基线 | 当前 | 变化 | 方向 | 判定 |")
         lines.append("|---|---|---|---|---|---|---|")

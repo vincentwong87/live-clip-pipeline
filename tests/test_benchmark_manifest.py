@@ -101,3 +101,26 @@ def test_load_manifest_invalid_structure_raises(tmp_path: Path) -> None:
     path.write_text(json.dumps({"versions": [{"version": "bad"}]}), encoding="utf-8")
     with pytest.raises(ManifestError):
         load_manifest(tmp_path)
+
+
+def test_add_version_records_style_and_legacy_manifest_loads_none(tmp_path: Path) -> None:
+    _make_sessions(tmp_path, "s1")
+    assert add_version(tmp_path, ["s1"], "v1") == "v1"
+    entry = load_manifest(tmp_path).get("v1")
+    assert entry is not None
+    assert entry.sessions[0].style == "dense"
+    assert entry.to_dict()["sessions"][0]["style"] == "dense"
+
+    assert add_version(tmp_path, ["s1"], "v2", style="original") == "v2"
+    entry2 = load_manifest(tmp_path).get("v2")
+    assert entry2 is not None
+    assert entry2.sessions[0].style == "original"
+
+    # 旧版 manifest（无 style 字段）⇒ 读为 None（兼容）
+    path = manifest_path(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    del payload["versions"][0]["sessions"][0]["style"]
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    legacy = load_manifest(tmp_path).get("v1")
+    assert legacy is not None
+    assert legacy.sessions[0].style is None

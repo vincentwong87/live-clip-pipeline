@@ -394,3 +394,55 @@ def test_benchmark_llm_config_loader(tmp_path: Path) -> None:
     empty = tmp_path / "empty.toml"
     empty.write_text("", encoding="utf-8")
     assert load_benchmark_llm_config(empty) == BenchmarkLlmEvalConfig()
+
+
+def test_compute_diff_cross_style_forces_unjudgeable() -> None:
+    base = {**_metrics(hit=0.9, unmatched=5), "style": "dense"}
+    cur = {**_metrics(hit=0.5, unmatched=12), "style": "original"}
+    diff = compute_diff(cur, base)
+
+    assert diff["style_mismatch"] is True
+    assert "跨风格不可比" in str(diff.get("reason", ""))
+    # 数值 diff 仍可列出
+    rows = {(r["layer"], r["metric"]): r for r in diff["rows"]}
+    assert rows[("selection", "keep_hit_rate")]["delta"] == -0.4
+    # 判定行强制不可判，不产出「退化」/「改善」
+    verdicts = {r["verdict"] for r in diff["rows"] if r["direction"] != 0}
+    assert verdicts == {"不可判"}
+    assert all(r["verdict"] != "退化" for r in diff["rows"])
+
+    conc = compute_conclusions(cur, diff)
+    assert conc["overall"] == "不可判"
+    assert "跨风格不可比" in conc["overall_reason"]
+    for layer in ("selection", "lexicon", "copy"):
+        assert conc["layers"][layer]["conclusion"] == "不可判"
+        assert "跨风格不可比" in conc["layers"][layer]["reason"]
+
+
+def test_compute_diff_same_style_still_judges() -> None:
+    base = {**_metrics(hit=0.5, unmatched=10), "style": "dense"}
+    cur = {**_metrics(hit=0.8, unmatched=8), "style": "dense"}
+    diff = compute_diff(cur, base)
+    assert diff["style_mismatch"] is False
+    assert "reason" not in diff
+    assert compute_conclusions(cur, diff)["overall"] == "通过"
+
+
+def test_run_eval_records_style_from_manifest(tmp_path: Path) -> None:
+    root = _make_fixture_root(tmp_path)
+    version_dir = root / "benchmark" / "v1"
+    manifest_payload = json.loads(
+        (root / "benchmark" / "manifest.json").read_text(encoding="utf-8")
+    )
+    manifest_payload["versions"][0]["sessions"][0]["style"] = "original"
+    (root / "benchmark" / "manifest.json").write_text(
+        json.dumps(manifest_payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+    first = run_eval(version_dir, None)
+    assert first.style == "original"
+    assert first.to_dict()["style"] == "original"
+    assert first.metrics["style"] == "original"
+    baseline = json.loads((version_dir / "baseline" / "metrics.json").read_text(encoding="utf-8"))
+    assert baseline["style"] == "original"
+    assert baseline["metrics"]["style"] == "original"

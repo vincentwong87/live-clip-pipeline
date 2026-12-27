@@ -1,10 +1,12 @@
-"""gold 三层标注读写 + 交互式标注（ADR-051 决策 3）。
+"""gold 四层标注读写 + 交互式标注 + CSV 批量标（ADR-051 决策 3 / ADR-054 决策 1/2）。
 
 **真值唯一来源 = 人**：AI 可预标，但未人确认的预标不得当真值入库。本模块的交互
 shell 是给人用的 CLI（STD-010 载体无关）—— 读 stdin、逐条问判、写 gold 文件；
 **已标注的跳过、未标注的续标**（每标一条立即落盘 ⇒ 随时 Ctrl-C 可恢复）。
+L3 词库层量大（两场 212 词）⇒ 另有 CSV 批量通道（:func:`export_items_csv` /
+:func:`import_gold_csv`：导出→Excel 填写→导回）。
 
-三层各自独立文件（``data/benchmark/<version>/gold/<session>/<layer>.json``）：
+四层各自独立文件（``data/benchmark/<version>/gold/<session>/<layer>.json``）：
 
 - ``L1`` 选片：``{group_id, keep, tier, top_k_pref?, annotator, annotated_at}``
   —— 输入 ``<recut>/scoring/quality_score.json`` 的 ``scores[]``
@@ -12,6 +14,10 @@ shell 是给人用的 CLI（STD-010 载体无关）—— 读 stdin、逐条问�
   —— 输入 ``<recut>/scoring/unmatched_words.json``
 - ``L2`` 表达：``{group_id, title_usable, desc_usable, selling_usable, issues[],
   annotator, annotated_at}`` —— 输入文案产物（见 :func:`l2_copy_source`）
+- ``L4`` 精剪对错：``{group_id, selling_complete, no_chitchat, no_wrong_style,
+  no_overlap, verdict, annotator, annotated_at}`` —— 输入 ``<recut>/trimmed/`` 的
+  精剪成片 + ``trim_report.json``（反例在 ``trimmed/_negative/``，其 gold 行
+  ``group_id = 1000 + 原组号`` 避免与正片撞键）
 
 **容错口径**：读 gold 时坏行（非 dict / 缺关键字段 / 枚举非法）跳过，不阻断；
 同一 key 重复出现时后写覆盖先写（续标语义）；文件缺失 → 空列表。
@@ -19,7 +25,10 @@ shell 是给人用的 CLI（STD-010 载体无关）—— 读 stdin、逐条问�
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -33,12 +42,18 @@ __all__ = [
     "L2_ISSUE_TAGS",
     "L2_USABLE",
     "L3_DECISIONS",
+    "L4_BOOL_FIELDS",
+    "L4_SELLING_COMPLETE",
+    "L4_VERDICTS",
     "LAYERS",
+    "CsvImportResult",
     "GoldError",
     "LabelItem",
     "LabelStats",
     "build_label_items",
+    "export_items_csv",
     "gold_layer_dir",
+    "import_gold_csv",
     "l2_copy_source",
     "label_session",
     "load_gold",
@@ -47,12 +62,15 @@ __all__ = [
     "parse_issues",
     "parse_l1_input",
     "parse_l3_decision",
+    "parse_selling_complete",
     "parse_usable",
+    "parse_verdict",
+    "parse_yes_no",
     "write_gold",
 ]
 
-#: 三层（顺序即文档顺序；L3 在 L2 前，与口径表一致）
-LAYERS: tuple[str, ...] = ("L1", "L3", "L2")
+#: 四层（顺序即文档顺序；L3 在 L2 前，L4 精剪对错追加在后，ADR-054 决策 1）
+LAYERS: tuple[str, ...] = ("L1", "L3", "L2", "L4")
 
 L1_DECISIONS: tuple[str, ...] = ("keep", "drop")
 L1_TIERS: tuple[str, ...] = ("推荐", "可用", "不要")
@@ -60,6 +78,50 @@ L3_DECISIONS: tuple[str, ...] = ("收", "不收")
 L2_USABLE: tuple[str, ...] = ("可用", "需改", "不可用")
 L2_FIELDS: tuple[str, ...] = ("title_usable", "desc_usable", "selling_usable")
 L2_ISSUE_TAGS: tuple[str, ...] = ("错字", "夸大", "与画面不符", "卖点不成立")
+L4_SELLING_COMPLETE: tuple[str, ...] = ("完整", "部分", "缺失")
+L4_BOOL_FIELDS: tuple[str, ...] = ("no_chitchat", "no_wrong_style", "no_overlap")
+L4_VERDICTS: tuple[str, ...] = ("对", "错")
+
+#: 反例（``trimmed/_negative/``）gold 行 group_id 偏移：1000 + 原组号 ⇒ 与正片不撞键
+_NEGATIVE_GROUP_OFFSET = 1000
+
+#: L4 成片文件名：``trimmed/group07_精剪.mp4``
+_L4_POSITIVE_RE = re.compile(r"^group(\d+)_精剪\.mp4$")
+_L4_NEGATIVE_GROUP_RE = re.compile(r"group(\d+)")
+
+#: CSV 列定义（display 列 + 各层标注列）
+_CSV_DISPLAY_COLUMNS: dict[str, tuple[str, ...]] = {
+    "L1": ("group_id", "final_score", "verdict", "duration", "group_range"),
+    "L3": ("word", "count"),
+    "L2": ("group_id", "title", "description", "selling", "hashtags"),
+    "L4": (
+        "group_id",
+        "negative",
+        "source_group",
+        "video",
+        "duration",
+        "selling_points_hit",
+        "parts",
+    ),
+}
+_CSV_ANNOTATION_COLUMNS: dict[str, tuple[str, ...]] = {
+    "L1": ("keep", "tier"),
+    "L3": ("decision", "correct_word", "asr_wrong"),
+    "L2": ("title_usable", "desc_usable", "selling_usable", "issues"),
+    "L4": ("selling_complete", *L4_BOOL_FIELDS, "verdict"),
+}
+_CSV_COMMENTS: dict[str, str] = {
+    "L1": "# keep∈keep/drop；tier∈推荐/可用/不要（keep=drop 时 tier 默认 不要）；未填=跳过",
+    "L3": "# decision∈收/不收；correct_word 仅 收 时填（空=同 word）；asr_wrong∈y/n",
+    "L2": (
+        "# title_usable/desc_usable/selling_usable∈可用/需改/不可用；"
+        "issues 逗号分隔（错字/夸大/与画面不符/卖点不成立）"
+    ),
+    "L4": (
+        "# selling_complete∈完整/部分/缺失；"
+        "no_chitchat/no_wrong_style/no_overlap∈y/n；verdict∈对/错"
+    ),
+}
 
 _BUSINESS_TZ = timezone(timedelta(hours=8))
 
@@ -93,6 +155,18 @@ class LabelStats:
     newly_labeled: int
     skipped: int
     source: str | None
+    labels_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class CsvImportResult:
+    """一次 ``import_gold_csv`` 的结果摘要。"""
+
+    layer: str
+    session_id: str
+    imported: int
+    skipped_empty: int
+    errors: tuple[str, ...]
     labels_path: str
 
 
@@ -133,8 +207,21 @@ def _normalize_row(layer: str, row: Any) -> dict[str, Any] | None:
             return None
         return dict(row)
     # L2
+    if layer == "L2":
+        gid = row.get("group_id")
+        if isinstance(gid, bool) or not isinstance(gid, int):
+            return None
+        return dict(row)
+    # L4 精剪对错（ADR-054 决策 1/2）
     gid = row.get("group_id")
     if isinstance(gid, bool) or not isinstance(gid, int):
+        return None
+    if row.get("selling_complete") not in L4_SELLING_COMPLETE:
+        return None
+    for field in L4_BOOL_FIELDS:
+        if not isinstance(row.get(field), bool):
+            return None
+    if row.get("verdict") not in L4_VERDICTS:
         return None
     return dict(row)
 
@@ -375,6 +462,105 @@ def _l2_items(session_dir: Path, recut_dir: Path) -> tuple[list[LabelItem], str 
     return items, path.as_posix()
 
 
+def _format_parts(parts: Any) -> str:
+    """把 trim_report row 的 ``parts``（区间列表）格式化成 ``a-b | c-d``。"""
+    if not isinstance(parts, list):
+        return ""
+    out: list[str] = []
+    for part in parts:
+        if not isinstance(part, (list, tuple)) or len(part) != 2:
+            continue
+        try:
+            out.append(f"{float(part[0]):.1f}-{float(part[1]):.1f}")
+        except (TypeError, ValueError):
+            continue
+    return " | ".join(out)
+
+
+def _l4_items(recut_dir: Path) -> tuple[list[LabelItem], str]:
+    """L4 精剪对错待标项：正常成片 ``trimmed/groupNN_精剪.mp4`` + 反例 ``trimmed/_negative/*.mp4``。
+
+    - 正片：key = ``str(group_id)``，display 含成片相对路径 / 时长 / 卖点命中数 / 区间
+    - 反例：文件名保留原 group 号，但 gold ``group_id = 1000 + 原组号`` 防撞键；
+      display 带 ``negative=是`` 与 ``source_group``
+    - 成片缺失（目录不存在 / 无 mp4）⇒ 空列表，不报错（与 L2 无 copy.json 同口径）
+    """
+    trimmed = recut_dir / "trimmed"
+    report_path = trimmed / "trim_report.json"
+    payload = _read_json_lenient(report_path)
+    rows_by_group: dict[int, dict[str, Any]] = {}
+    if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
+        for row in payload["rows"]:
+            if not isinstance(row, dict):
+                continue
+            gid = row.get("group")
+            if isinstance(gid, bool) or not isinstance(gid, int):
+                continue
+            rows_by_group[gid] = row
+    items: list[LabelItem] = []
+    if not trimmed.is_dir():
+        return items, report_path.as_posix()
+
+    positive: list[tuple[int, Path]] = []
+    for path in trimmed.iterdir():
+        if not path.is_file():
+            continue
+        match = _L4_POSITIVE_RE.match(path.name)
+        if match is None:
+            continue
+        positive.append((int(match.group(1)), path))
+    for gid, path in sorted(positive):
+        row = rows_by_group.get(gid, {})
+        duration = row.get("duration")
+        hits = row.get("selling_points_hit")
+        hit_count = len(hits) if isinstance(hits, list) else 0
+        items.append(
+            LabelItem(
+                key=str(gid),
+                display=(
+                    ("group_id", str(gid)),
+                    ("negative", "否"),
+                    ("source_group", str(gid)),
+                    ("video", path.relative_to(recut_dir).as_posix()),
+                    ("duration", f"{duration}s" if duration is not None else ""),
+                    ("selling_points_hit", str(hit_count)),
+                    ("parts", _format_parts(row.get("parts"))),
+                ),
+                payload={"group_id": gid},
+            )
+        )
+
+    negative_dir = trimmed / "_negative"
+    if negative_dir.is_dir():
+        for path in sorted(negative_dir.glob("*.mp4")):
+            match = _L4_NEGATIVE_GROUP_RE.search(path.name)
+            source_gid = int(match.group(1)) if match is not None else 0
+            gid = _NEGATIVE_GROUP_OFFSET + source_gid
+            duration_text = ""
+            try:
+                from liveclip.core.probe import ProbeError, probe
+
+                duration_text = f"{probe(path).duration_seconds:.3f}s"
+            except (ProbeError, OSError):
+                duration_text = ""
+            items.append(
+                LabelItem(
+                    key=str(gid),
+                    display=(
+                        ("group_id", str(gid)),
+                        ("negative", "是"),
+                        ("source_group", str(source_gid)),
+                        ("video", path.relative_to(recut_dir).as_posix()),
+                        ("duration", duration_text),
+                        ("selling_points_hit", ""),
+                        ("parts", ""),
+                    ),
+                    payload={"group_id": gid},
+                )
+            )
+    return items, report_path.as_posix()
+
+
 def build_label_items(
     version_dir: Path,
     layer: str,
@@ -392,6 +578,8 @@ def build_label_items(
         return _l1_items(recut_dir)
     if layer == "L3":
         return _l3_items(recut_dir)
+    if layer == "L4":
+        return _l4_items(recut_dir)
     return _l2_items(session_dir, recut_dir)
 
 
@@ -494,6 +682,71 @@ def parse_issues(line: str) -> list[str]:
     return [tok for tok in text.split() if tok]
 
 
+_SELLING_COMPLETE_MAP = {
+    "1": "完整",
+    "完整": "完整",
+    "2": "部分",
+    "部分": "部分",
+    "3": "缺失",
+    "缺失": "缺失",
+    "": "skip",
+    "s": "skip",
+    "skip": "skip",
+    "q": "quit",
+    "quit": "quit",
+}
+
+
+def parse_selling_complete(line: str) -> str | None:
+    """解析 L4 卖点完整度：``完整/部分/缺失`` / ``skip`` / ``quit``；未识别 → None。"""
+    return _SELLING_COMPLETE_MAP.get(line.strip().lower())
+
+
+_VERDICT_MAP = {
+    "1": "对",
+    "对": "对",
+    "ok": "对",
+    "2": "错",
+    "错": "错",
+    "ng": "错",
+    "": "skip",
+    "s": "skip",
+    "skip": "skip",
+    "q": "quit",
+    "quit": "quit",
+}
+
+
+def parse_verdict(line: str) -> str | None:
+    """解析 L4 整片判定：``对/错`` / ``skip`` / ``quit``；未识别 → None。"""
+    return _VERDICT_MAP.get(line.strip().lower())
+
+
+_BOOL_TEXT_MAP = {
+    "y": "true",
+    "yes": "true",
+    "是": "true",
+    "1": "true",
+    "true": "true",
+    "n": "false",
+    "no": "false",
+    "否": "false",
+    "0": "false",
+    "false": "false",
+    "": "skip",
+    "s": "skip",
+    "skip": "skip",
+    "q": "quit",
+    "quit": "quit",
+}
+
+
+def parse_yes_no(line: str) -> str | None:
+    """解析布尔问：``y/是/1/true`` → ``"true"``，``n/否/0/false`` → ``"false"``，
+    空/``s`` → ``"skip"``，``q`` → ``"quit"``；未识别 → ``None``。"""
+    return _BOOL_TEXT_MAP.get(line.strip().lower())
+
+
 # ── 交互式标注 shell ────────────────────────────────────────────────────────
 
 
@@ -583,6 +836,56 @@ def _label_l2(
     return "record", record
 
 
+_L4_FIELD_LABELS: dict[str, str] = {
+    "no_chitchat": "无闲聊残留",
+    "no_wrong_style": "无别款混入",
+    "no_overlap": "无重叠拼接",
+}
+
+
+def _label_l4(
+    reader: Callable[[str], str],
+    print_fn: Callable[[str], None],
+    item: LabelItem,
+) -> tuple[str, dict[str, Any] | None]:
+    """问一条 L4 精剪对错（提示成片路径供人看视频）。"""
+    video = dict(item.display).get("video", "")
+    if video:
+        print_fn(f"  ▶ 看片：{video}")
+    while True:
+        line = reader("  卖点完整 [1=完整 2=部分 3=缺失 s=跳过 q=退出] > ")
+        selling = parse_selling_complete(line)
+        if selling is None:
+            print_fn("  未识别，请重试")
+            continue
+        if selling in ("skip", "quit"):
+            return selling, None
+        break
+    flags: dict[str, Any] = {}
+    for field in L4_BOOL_FIELDS:
+        label = _L4_FIELD_LABELS[field]
+        while True:
+            line = reader(f"  {label}（y=是 n=否 s=跳过 q=退出）> ")
+            ans = parse_yes_no(line)
+            if ans is None:
+                print_fn("  未识别，请重试")
+                continue
+            if ans in ("skip", "quit"):
+                return ans, None
+            flags[field] = ans == "true"
+            break
+    while True:
+        line = reader("  整片判定 [1=对 2=错 s=跳过 q=退出] > ")
+        verdict = parse_verdict(line)
+        if verdict is None:
+            print_fn("  未识别，请重试")
+            continue
+        if verdict in ("skip", "quit"):
+            return verdict, None
+        break
+    return "record", {"selling_complete": selling, **flags, "verdict": verdict}
+
+
 def label_session(
     version_dir: Path,
     layer: str,
@@ -595,7 +898,7 @@ def label_session(
     """交互式标注一场一层的 gold（**可中断续标**：每标一条立即落盘）。
 
     :param version_dir: benchmark 版本目录（如 ``data/benchmark/v1``）
-    :param layer: ``L1`` / ``L3`` / ``L2``
+    :param layer: ``L1`` / ``L3`` / ``L2`` / ``L4``
     :param session_id: 场次 ID
     :param annotator: 标注人标识（写入每行 ``annotator``）
     :param input_fn: 读输入（默认 builtin ``input``；单测注入桩）
@@ -646,6 +949,8 @@ def label_session(
                 kind, fragment = _label_l1(reader, flush, item)
             elif layer == "L3":
                 kind, fragment = _label_l3(reader, flush, item)
+            elif layer == "L4":
+                kind, fragment = _label_l4(reader, flush, item)
             else:
                 kind, fragment = _label_l2(reader, flush, item)
         except _QuitRequested:
@@ -678,5 +983,243 @@ def label_session(
         newly_labeled=newly,
         skipped=skipped,
         source=source,
+        labels_path=labels_path.as_posix(),
+    )
+
+
+# ── CSV 批量标（导出→Excel 填写→导回；ADR-054）─────────────────────────────
+
+
+def export_items_csv(
+    version_dir: Path,
+    layer: str,
+    session_id: str,
+    out_path: Path | str,
+) -> int:
+    """把本层**待标项**（build_label_items 减去已标 gold）写成 CSV，返回行数。
+
+    - 首行是 ``#`` 注释行（枚举取值说明）；第二行是表头
+    - 列 = 该层 display 列（只读参考）+ 空的标注列（人填）
+    - 编码 utf-8-sig（Excel 直接打开不乱码）
+    """
+    _validate_layer(layer)
+    items, _source = build_label_items(version_dir, layer, session_id)
+    existing = load_gold(version_dir, layer, session_id)
+    existing_keys = {_row_key(layer, row) for row in existing}
+    pending = [it for it in items if it.key not in existing_keys]
+    display_cols = _CSV_DISPLAY_COLUMNS[layer]
+    annotation_cols = _CSV_ANNOTATION_COLUMNS[layer]
+    out = Path(out_path)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("w", encoding="utf-8-sig", newline="") as fh:
+            fh.write(_CSV_COMMENTS[layer] + "\n")
+            writer = csv.writer(fh)
+            writer.writerow([*display_cols, *annotation_cols])
+            for item in pending:
+                display_map = dict(item.display)
+                writer.writerow(
+                    [display_map.get(col, "") for col in display_cols] + [""] * len(annotation_cols)
+                )
+    except OSError as exc:
+        raise GoldError(f"导出 CSV 失败（{out}）：{exc}") from exc
+    return len(pending)
+
+
+def _parse_int_cell(text: str) -> int | None:
+    try:
+        return int(text.strip())
+    except ValueError:
+        return None
+
+
+def _parse_l1_csv_row(cells: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+    gid = _parse_int_cell(cells.get("group_id", ""))
+    if gid is None:
+        return None, f"group_id 非整数（{cells.get('group_id', '')!r}）"
+    keep_raw = cells.get("keep", "").strip().lower()
+    keep_map = {
+        "keep": "keep",
+        "保留": "keep",
+        "k": "keep",
+        "drop": "drop",
+        "丢弃": "drop",
+        "d": "drop",
+    }
+    keep = keep_map.get(keep_raw)
+    if keep is None:
+        return None, f"keep 非法（{cells.get('keep', '')!r}，应为 keep/drop）"
+    tier = cells.get("tier", "").strip() or ("不要" if keep == "drop" else "可用")
+    if tier not in L1_TIERS:
+        return None, f"tier 非法（{tier!r}，应为 {'/'.join(L1_TIERS)}）"
+    return {"group_id": gid, "keep": keep, "tier": tier}, ""
+
+
+def _parse_l3_csv_row(cells: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+    word = cells.get("word", "").strip()
+    if not word:
+        return None, "word 为空"
+    decision_raw = cells.get("decision", "").strip().lower()
+    decision_map = {
+        "收": "收",
+        "收进": "收",
+        "accept": "收",
+        "y": "收",
+        "yes": "收",
+        "1": "收",
+        "不收": "不收",
+        "拒绝": "不收",
+        "reject": "不收",
+        "n": "不收",
+        "no": "不收",
+        "0": "不收",
+    }
+    decision = decision_map.get(decision_raw)
+    if decision is None:
+        return None, f"decision 非法（{cells.get('decision', '')!r}，应为 收/不收）"
+    correct_word = cells.get("correct_word", "").strip() or word
+    asr_raw = cells.get("asr_wrong", "").strip()
+    if asr_raw == "":
+        asr_wrong = False
+    else:
+        ans = parse_yes_no(asr_raw)
+        if ans not in ("true", "false"):
+            return None, f"asr_wrong 非法（{asr_raw!r}，应为 y/n）"
+        asr_wrong = ans == "true"
+    return {
+        "word": word,
+        "decision": decision,
+        "correct_word": correct_word,
+        "asr_wrong": asr_wrong,
+    }, ""
+
+
+def _parse_l2_csv_row(cells: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+    gid = _parse_int_cell(cells.get("group_id", ""))
+    if gid is None:
+        return None, f"group_id 非整数（{cells.get('group_id', '')!r}）"
+    row: dict[str, Any] = {"group_id": gid}
+    for field in L2_FIELDS:
+        usable = parse_usable(cells.get(field, ""))
+        if usable not in L2_USABLE:
+            return None, f"{field} 非法（{cells.get(field, '')!r}，应为 {'/'.join(L2_USABLE)}）"
+        row[field] = usable
+    row["issues"] = parse_issues(cells.get("issues", ""))
+    return row, ""
+
+
+def _parse_l4_csv_row(cells: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+    gid = _parse_int_cell(cells.get("group_id", ""))
+    if gid is None:
+        return None, f"group_id 非整数（{cells.get('group_id', '')!r}）"
+    selling = parse_selling_complete(cells.get("selling_complete", ""))
+    if selling not in L4_SELLING_COMPLETE:
+        return (
+            None,
+            f"selling_complete 非法（{cells.get('selling_complete', '')!r}，应为 完整/部分/缺失）",
+        )
+    row: dict[str, Any] = {"group_id": gid, "selling_complete": selling}
+    for field in L4_BOOL_FIELDS:
+        ans = parse_yes_no(cells.get(field, ""))
+        if ans not in ("true", "false"):
+            return None, f"{field} 非法（{cells.get(field, '')!r}，应为 y/n）"
+        row[field] = ans == "true"
+    verdict = parse_verdict(cells.get("verdict", ""))
+    if verdict not in L4_VERDICTS:
+        return None, f"verdict 非法（{cells.get('verdict', '')!r}，应为 对/错）"
+    row["verdict"] = verdict
+    return row, ""
+
+
+_CSV_ROW_PARSERS: dict[str, Callable[[dict[str, str]], tuple[dict[str, Any] | None, str]]] = {
+    "L1": _parse_l1_csv_row,
+    "L3": _parse_l3_csv_row,
+    "L2": _parse_l2_csv_row,
+    "L4": _parse_l4_csv_row,
+}
+
+
+def import_gold_csv(
+    version_dir: Path,
+    layer: str,
+    session_id: str,
+    csv_path: Path | str,
+    *,
+    annotator: str = "csv",
+) -> CsvImportResult:
+    """读回 CSV → 逐行解析成 gold 行 → 合并进已有 gold（后写覆盖、原子写）。
+
+    - 整行标注列全空的视为「未标」跳过（不报错）
+    - 校验失败的行报行号 + 原因，**不整体阻断**（其余行照常导入）
+    - 没有任何行可导入时不改 gold 文件
+    """
+    _validate_layer(layer)
+    path = Path(csv_path)
+    if not path.is_file():
+        raise GoldError(f"CSV 文件不存在：{path}")
+    try:
+        raw_lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GoldError(f"读 CSV 失败（{path}）：{exc}") from exc
+
+    filtered: list[str] = []
+    linenos: list[int] = []
+    for lineno, line in enumerate(raw_lines, start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        filtered.append(line)
+        linenos.append(lineno)
+    if not filtered:
+        raise GoldError(f"CSV 为空（{path}）")
+
+    reader = csv.DictReader(io.StringIO("\n".join(filtered)))
+    if reader.fieldnames is None:
+        raise GoldError(f"CSV 缺表头（{path}）")
+    fieldnames = [name.strip() for name in reader.fieldnames if name is not None]
+    annotation_cols = _CSV_ANNOTATION_COLUMNS[layer]
+    missing = [col for col in annotation_cols if col not in fieldnames]
+    if missing:
+        raise GoldError(f"CSV 缺标注列：{', '.join(missing)}")
+
+    parser = _CSV_ROW_PARSERS[layer]
+    ts = _now_iso()
+    imported: list[dict[str, Any]] = []
+    errors: list[str] = []
+    skipped_empty = 0
+    for idx, raw_row in enumerate(reader):
+        lineno = linenos[idx + 1] if idx + 1 < len(linenos) else (linenos[-1] + 1 + idx)
+        cells = {
+            (key.strip() if isinstance(key, str) else ""): (val or "").strip()
+            for key, val in raw_row.items()
+            if key is not None
+        }
+        if all(not cells.get(col, "") for col in annotation_cols):
+            skipped_empty += 1
+            continue
+        row, reason = parser(cells)
+        if row is None:
+            errors.append(f"第 {lineno} 行：{reason}")
+            continue
+        row["annotator"] = annotator
+        row["annotated_at"] = ts
+        normalized = _normalize_row(layer, row)
+        if normalized is None:
+            errors.append(f"第 {lineno} 行：gold 行校验失败（字段不合 schema）")
+            continue
+        imported.append(normalized)
+
+    labels_path = gold_layer_dir(version_dir, session_id) / f"{layer}.json"
+    if imported:
+        existing = load_gold(version_dir, layer, session_id)
+        merged: dict[str, dict[str, Any]] = {_row_key(layer, r): r for r in existing}
+        for row in imported:
+            merged[_row_key(layer, row)] = row
+        labels_path = write_gold(version_dir, layer, list(merged.values()), session_id)
+    return CsvImportResult(
+        layer=layer,
+        session_id=session_id,
+        imported=len(imported),
+        skipped_empty=skipped_empty,
+        errors=tuple(errors),
         labels_path=labels_path.as_posix(),
     )

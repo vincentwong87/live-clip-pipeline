@@ -18,7 +18,8 @@
           "session_id": "7716544547778398996",
           "source": "data/sessions/7716544547778398996",
           "recut": "data/recut/7716544547778398996",
-          "gold": "data/benchmark/v1/gold/7716544547778398996/"
+          "gold": "data/benchmark/v1/gold/7716544547778398996/",
+          "style": "dense"
         }
       ]
     }
@@ -71,19 +72,23 @@ class SessionEntry:
     :param source: 素材/过程目录（``data/sessions/<id>``）
     :param recut: 选片产物目录（``data/recut/<id>``）
     :param gold: 该版本下本场 gold 目录（``data/benchmark/<version>/gold/<id>/``）
+    :param style: 剪辑风格（ADR-054 决策 3：style 一等公民，diff 仅同风格可比）；
+        旧版本 manifest 无此字段 ⇒ ``None``
     """
 
     session_id: str
     source: str
     recut: str
     gold: str
+    style: str | None = None
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
             "source": self.source,
             "recut": self.recut,
             "gold": self.gold,
+            "style": self.style,
         }
 
 
@@ -167,13 +172,18 @@ def _parse_manifest(payload: Any, path: Path) -> Manifest:
         for rs in raw_sessions:
             if not isinstance(rs, dict):
                 raise ManifestError(f"manifest 版本 {version} 的 sessions[] 条目必须是对象：{path}")
-            fields: list[str] = []
+            fields: dict[str, str] = {}
             for key in ("session_id", "source", "recut", "gold"):
                 val = rs.get(key)
                 if not isinstance(val, str) or not val:
                     raise ManifestError(f"manifest 版本 {version} 的 session 缺 {key}：{path}")
-                fields.append(val)
-            sessions.append(SessionEntry(*fields))
+                fields[key] = val
+            style = rs.get("style")
+            if style is not None and not isinstance(style, str):
+                raise ManifestError(
+                    f"manifest 版本 {version} 的 session style 必须是字符串或 null：{path}"
+                )
+            sessions.append(SessionEntry(**fields, style=style or None))
         versions.append(
             VersionEntry(
                 version=version,
@@ -211,12 +221,19 @@ def _write_manifest(root: Path, manifest: Manifest) -> None:
     tmp.replace(path)
 
 
-def add_version(root: Path, session_ids: list[str], note: str) -> str:
+def add_version(
+    root: Path,
+    session_ids: list[str],
+    note: str,
+    *,
+    style: str = "dense",
+) -> str:
     """append 一个新版本（旧版本原样保留），返回新版本号（``v1``/``v2``…）。
 
     :param root: data 根目录（如 ``data``）
     :param session_ids: 本版本纳入的场次 ID 列表（**非空**；重复项去重保序）
     :param note: 版本说明
+    :param style: 剪辑风格（ADR-054 决策 3；默认 ``dense``）
     :raises ManifestError: 场次为空 / 场次目录不存在 / manifest 损坏
     """
     ids: list[str] = []
@@ -249,6 +266,7 @@ def add_version(root: Path, session_ids: list[str], note: str) -> str:
                 source=(root / "sessions" / sid).as_posix(),
                 recut=(root / "recut" / sid).as_posix(),
                 gold=gold_dir.as_posix() + "/",
+                style=style,
             )
         )
 

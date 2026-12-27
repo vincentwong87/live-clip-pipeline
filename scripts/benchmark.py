@@ -5,13 +5,19 @@
 
 用法::
 
-    # 1) 建/追加 manifest 版本（append-only，旧版本不可变）
-    uv run python scripts/benchmark.py init --session <id> [--session <id> ...] [--note "..."]
+    # 1) 建/追加 manifest 版本（append-only，旧版本不可变；style 默认 dense）
+    uv run python scripts/benchmark.py init --session <id> [--session <id> ...] \
+        [--note "..."] [--style dense]
 
     # 2) 交互式 gold 标注（可中断续标；已标跳过）
     uv run python scripts/benchmark.py label --layer L1 --session <id> [--version v1]
     uv run python scripts/benchmark.py label --layer L3 --session <id>
     uv run python scripts/benchmark.py label --layer L2 --session <id>
+    uv run python scripts/benchmark.py label --layer L4 --session <id>
+
+    # 2b) CSV 批量标（导出待标项 → Excel 填 → 导回）
+    uv run python scripts/benchmark.py label --layer L3 --session <id> --export-csv /tmp/l3.csv
+    uv run python scripts/benchmark.py label --layer L3 --session <id> --import-csv /tmp/l3.csv
 
     # 3) 跑评测（只读生产产物；首次落基线快照，二次带 --baseline 出 diff）
     uv run python scripts/benchmark.py run --version v1
@@ -34,7 +40,12 @@ import sys
 from pathlib import Path
 
 from liveclip.benchmark.eval import EvalError, EvalResult, run_eval
-from liveclip.benchmark.label import GoldError, label_session
+from liveclip.benchmark.label import (
+    GoldError,
+    export_items_csv,
+    import_gold_csv,
+    label_session,
+)
 from liveclip.benchmark.manifest import (
     ManifestError,
     add_version,
@@ -64,13 +75,36 @@ def build_parser() -> argparse.ArgumentParser:
     _add_root(p_init)
     p_init.add_argument("--session", action="append", required=True, help="场次 ID（可多次传）")
     p_init.add_argument("--note", default="", help="版本说明")
+    p_init.add_argument(
+        "--style",
+        default="dense",
+        help="剪辑风格（ADR-054 决策 3；默认 dense，如 dense/original）",
+    )
 
-    p_label = sub.add_parser("label", help="交互式 gold 标注（可中断续标）")
+    p_label = sub.add_parser("label", help="gold 标注：交互式 或 CSV 批量（导出/导入）")
     _add_root(p_label)
-    p_label.add_argument("--layer", required=True, choices=["L1", "L3", "L2"], help="标注层")
+    p_label.add_argument(
+        "--layer",
+        required=True,
+        choices=["L1", "L3", "L2", "L4"],
+        help="标注层（L4=精剪对错，ADR-054）",
+    )
     p_label.add_argument("--session", required=True, help="场次 ID")
     p_label.add_argument("--version", default=None, help="benchmark 版本（默认含该场的最新版本）")
     p_label.add_argument("--annotator", default="cli", help="标注人标识（默认 cli）")
+    csv_group = p_label.add_mutually_exclusive_group()
+    csv_group.add_argument(
+        "--export-csv",
+        default=None,
+        metavar="PATH",
+        help="把待标项导出为 CSV（人用 Excel 填标注列）",
+    )
+    csv_group.add_argument(
+        "--import-csv",
+        default=None,
+        metavar="PATH",
+        help="读回填好的 CSV 写入 gold（坏行报行号跳过，不整体阻断）",
+    )
 
     p_run = sub.add_parser("run", help="跑评测并出报告（只读生产产物）")
     _add_root(p_run)
@@ -95,8 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    version = add_version(args.root, list(args.session), args.note)
-    print(f"已创建 benchmark 版本 {version}（场次：{', '.join(args.session)}）")
+    version = add_version(args.root, list(args.session), args.note, style=args.style)
+    print(f"已创建 benchmark 版本 {version}（style={args.style}，场次：{', '.join(args.session)}）")
     print(f"manifest: {(args.root / 'benchmark' / 'manifest.json').as_posix()}")
     return EXIT_OK
 
@@ -121,6 +155,26 @@ def _cmd_label(args: argparse.Namespace) -> int:
             print(f"错误：版本 {version} 不包含场次 {args.session}", file=sys.stderr)
             return EXIT_FAILED
     version_dir = version_dir_path(args.root, version)
+    if args.export_csv:
+        count = export_items_csv(version_dir, args.layer, args.session, args.export_csv)
+        print(f"已导出 {count} 条待标项：{args.layer} {args.session} → {args.export_csv}")
+        return EXIT_OK
+    if args.import_csv:
+        result = import_gold_csv(
+            version_dir,
+            args.layer,
+            args.session,
+            args.import_csv,
+            annotator="csv",
+        )
+        print(
+            f"CSV 导入完成：{result.layer} {result.session_id} "
+            f"导入 {result.imported} 条 / 空行跳过 {result.skipped_empty} 条 "
+            f"/ 错误 {len(result.errors)} 条 → {result.labels_path}"
+        )
+        for err in result.errors:
+            print(f"  {err}", file=sys.stderr)
+        return EXIT_OK
     stats = label_session(version_dir, args.layer, args.session, annotator=args.annotator)
     print(
         f"标注完成：{stats.layer} {stats.session_id} "

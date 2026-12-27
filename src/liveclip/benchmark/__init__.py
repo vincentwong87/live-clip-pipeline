@@ -5,7 +5,7 @@
 
 模块：
 - :mod:`liveclip.benchmark.manifest` —— append-only 版本化评测集清单
-- :mod:`liveclip.benchmark.label` —— gold 三层标注读写 + 交互式标注
+- :mod:`liveclip.benchmark.label` —— gold 四层标注读写 + 交互式标注 + CSV 批量标
 - :mod:`liveclip.benchmark.eval` —— 三层确定性指标计算 + LLM 评分接口（默认关）
 - :mod:`liveclip.benchmark.report` —— md + json 报告 + 基线 diff
 """
@@ -14,8 +14,11 @@ from __future__ import annotations
 
 from liveclip.benchmark.eval import EvalResult, run_eval
 from liveclip.benchmark.label import (
+    CsvImportResult,
     GoldError,
     LabelStats,
+    export_items_csv,
+    import_gold_csv,
     label_session,
     load_gold,
     write_gold,
@@ -29,12 +32,15 @@ from liveclip.benchmark.manifest import (
 from liveclip.benchmark.report import render_report
 
 __all__ = [
+    "CsvImportResult",
     "EvalResult",
     "GoldError",
     "LabelStats",
     "Manifest",
     "ManifestError",
     "add_version",
+    "export_items_csv",
+    "import_gold_csv",
     "label_session",
     "load_gold",
     "load_manifest",

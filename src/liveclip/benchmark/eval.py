@@ -131,10 +131,12 @@ class EvalResult:
     conclusions: dict[str, Any]
     llm_eval: dict[str, Any]
     notes: tuple[str, ...]
+    style: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "benchmark_version": self.benchmark_version,
+            "style": self.style,
             "generated_at": self.generated_at,
             "version_dir": self.version_dir,
             "report_dir": self.report_dir,
@@ -167,6 +169,7 @@ class EvalResult:
                 conclusions=_dict_field(payload.get("conclusions")),
                 llm_eval=_dict_field(payload.get("llm_eval")),
                 notes=tuple(str(x) for x in payload.get("notes", []) if isinstance(x, str)),
+                style=_opt_str(payload.get("style")),
             )
         except (KeyError, TypeError) as exc:
             raise EvalError(f"报告 json 结构非法：{exc}") from exc
@@ -579,7 +582,17 @@ def compute_diff(
     current_metrics: dict[str, Any],
     baseline_metrics: dict[str, Any],
 ) -> dict[str, Any]:
-    """当前指标 vs 基线指标逐项对比（只比数值型、两边都非 None 的指标）。"""
+    """当前指标 vs 基线指标逐项对比（只比数值型、两边都非 None 的指标）。
+
+    跨风格（``metrics["style"]`` 两边都是字符串且不相等）⇒ 数值 diff 仍列出，
+    但判定行 verdict 强制「不可判」（ADR-054 决策 3：diff 只在同风格内可比），
+    ``style_mismatch=True`` 由 :func:`compute_conclusions` 转成结论三元「不可判」。
+    """
+    cur_style = current_metrics.get("style")
+    base_style = baseline_metrics.get("style")
+    cross_style = (
+        isinstance(cur_style, str) and isinstance(base_style, str) and cur_style != base_style
+    )
     rows: list[dict[str, Any]] = []
     for layer in _ALL_LAYERS:
         cur_layer = current_metrics.get(layer)
@@ -618,6 +631,8 @@ def compute_diff(
                 and not isinstance(base, bool)
                 else _round(delta)
             )
+            if cross_style and direction != 0:
+                verdict = "不可判"
             rows.append(
                 {
                     "layer": layer,
@@ -630,7 +645,17 @@ def compute_diff(
                     "verdict": verdict,
                 }
             )
-    return {"rows": rows}
+    out: dict[str, Any] = {
+        "rows": rows,
+        "style_mismatch": cross_style,
+        "style": {
+            "baseline": base_style if isinstance(base_style, str) else None,
+            "current": cur_style if isinstance(cur_style, str) else None,
+        },
+    }
+    if cross_style:
+        out["reason"] = f"跨风格不可比（基线 {base_style} ≠ 当前 {cur_style}）"
+    return out
 
 
 def compute_conclusions(
@@ -688,6 +713,17 @@ def compute_conclusions(
         "reason": "形态层为辅助观察，不参与通过/退化判定",
     }
 
+    style_mismatch = bool(diff is not None and diff.get("style_mismatch"))
+    if style_mismatch:
+        reason = str(diff.get("reason") or "跨风格不可比") if diff is not None else "跨风格不可比"
+        for layer in _JUDGED_LAYERS:
+            per_layer[layer] = {
+                **per_layer[layer],
+                "conclusion": "不可判",
+                "reason": reason,
+            }
+        return {"overall": "不可判", "overall_reason": reason, "layers": per_layer}
+
     verdicts = [per_layer[layer]["conclusion"] for layer in _JUDGED_LAYERS]
     if "退化" in verdicts:
         overall, overall_reason = "退化", "至少一层判定退化"
@@ -719,11 +755,13 @@ def _write_baseline(
     generated_at: str,
     metrics: dict[str, Any],
     sessions: list[dict[str, Any]],
+    style: str | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "benchmark_version": version,
         "generated_at": generated_at,
+        "style": style,
         "metrics": metrics,
         "sessions": sessions,
     }
@@ -787,6 +825,8 @@ def run_eval(
         raise EvalError(f"manifest 里没有版本 {version}（先跑 benchmark init）")
 
     generated_at = datetime.now(_BUSINESS_TZ).isoformat(timespec="seconds")
+    styles = {s.style for s in entry.sessions if s.style}
+    style: str | None = next(iter(styles)) if len(styles) == 1 else None
     llm_cfg: BenchmarkLlmEvalConfig
     if config_path is not None and Path(config_path).exists():
         llm_cfg = load_benchmark_llm_config(Path(config_path))
@@ -794,6 +834,8 @@ def run_eval(
         llm_cfg = BenchmarkLlmEvalConfig()
 
     notes: list[str] = []
+    if len(styles) > 1:
+        notes.append(f"版本内场次 style 不一致（{sorted(styles)}）⇒ 顶层 style 记 None")
     sessions_out: list[dict[str, Any]] = []
 
     for sess in entry.sessions:
@@ -840,7 +882,8 @@ def run_eval(
 
     if not sessions_out:
         notes.append("该版本没有场次（manifest sessions 为空）")
-    metrics = _aggregate(sessions_out)
+    metrics: dict[str, Any] = _aggregate(sessions_out)
+    metrics["style"] = style
 
     baseline_path_str: str | None = None
     diff: dict[str, Any] | None = None
@@ -855,7 +898,7 @@ def run_eval(
         else:
             notes.append(f"基线不可读（{bpath}）⇒ 无 diff")
     elif not baseline_snapshot.exists():
-        _write_baseline(baseline_snapshot, version, generated_at, metrics, sessions_out)
+        _write_baseline(baseline_snapshot, version, generated_at, metrics, sessions_out, style)
         baseline_path_str = baseline_snapshot.parent.as_posix()
         notes.append(
             f"首次运行（无 --baseline）：已落基线快照 {baseline_snapshot.as_posix()}；"
@@ -904,4 +947,5 @@ def run_eval(
         conclusions=conclusions,
         llm_eval=llm_eval,
         notes=tuple(notes),
+        style=style,
     )

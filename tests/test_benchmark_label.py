@@ -300,3 +300,227 @@ def test_label_session_eof_treated_as_quit_and_keeps_written_rows(tmp_path: Path
     assert stats.newly_labeled == 1
     rows = load_gold(version_dir, "L1", "s1")
     assert [r["group_id"] for r in rows] == [1]
+
+
+# ── L4 精剪对错层（ADR-054）─────────────────────────────────────────────────
+
+
+def _make_l4_fixture(root: Path) -> Path:
+    recut = root / "recut" / "s1"
+    trimmed = recut / "trimmed"
+    trimmed.mkdir(parents=True)
+    (trimmed / "group07_精剪.mp4").write_bytes(b"fake")
+    (trimmed / "group08_精剪.mp4").write_bytes(b"fake")
+    _write_json(
+        trimmed / "trim_report.json",
+        {
+            "rows": [
+                {
+                    "group": 7,
+                    "status": "ok",
+                    "duration": 15.1,
+                    "selling_points_hit": ["a", "b", "c"],
+                    "parts": [[1.0, 4.5], [10.0, 12.0]],
+                },
+                {
+                    "group": 8,
+                    "status": "ok",
+                    "duration": 34.6,
+                    "selling_points_hit": ["d"],
+                    "parts": [[20.0, 30.0]],
+                },
+            ]
+        },
+    )
+    neg = trimmed / "_negative"
+    neg.mkdir()
+    (neg / "group07_neg_truncated.mp4").write_bytes(b"fake-neg")
+    return recut
+
+
+def test_l4_build_items_and_negative_offset(tmp_path: Path) -> None:
+    _make_l4_fixture(tmp_path)
+    version_dir = tmp_path / "benchmark" / "v1"
+    items, source = build_label_items(version_dir, "L4", "s1")
+    assert [it.payload["group_id"] for it in items] == [7, 8, 1007]
+    assert items[0].key == "7"
+    display0 = dict(items[0].display)
+    assert display0["video"] == "trimmed/group07_精剪.mp4"
+    assert display0["duration"] == "15.1s"
+    assert display0["selling_points_hit"] == "3"
+    assert display0["parts"] == "1.0-4.5 | 10.0-12.0"
+    assert display0["negative"] == "否"
+    neg_display = dict(items[2].display)
+    assert neg_display["negative"] == "是"
+    assert neg_display["source_group"] == "7"
+    assert neg_display["video"] == "trimmed/_negative/group07_neg_truncated.mp4"
+    assert source is not None and source.endswith("trim_report.json")
+
+
+def test_l4_build_items_empty_when_no_trimmed(tmp_path: Path) -> None:
+    version_dir = tmp_path / "benchmark" / "v1"
+    items, source = build_label_items(version_dir, "L4", "s1")
+    assert items == []
+    assert source is not None and source.endswith("trim_report.json")
+
+
+def test_l4_gold_normalize_and_bad_rows(tmp_path: Path) -> None:
+    version_dir = tmp_path / "benchmark" / "v1"
+    good = {
+        "group_id": 7,
+        "selling_complete": "完整",
+        "no_chitchat": True,
+        "no_wrong_style": True,
+        "no_overlap": True,
+        "verdict": "对",
+        "annotator": "me",
+        "annotated_at": "t",
+    }
+    bad: list[Any] = [
+        {**good, "group_id": "8"},  # group_id 非 int
+        {**good, "group_id": 9, "selling_complete": "齐全"},  # 枚举非法
+        {**good, "group_id": 10, "no_chitchat": "y"},  # bool 非 bool
+        {**good, "group_id": 11, "verdict": "也许"},  # verdict 非法
+        {**good, "group_id": 7, "selling_complete": "缺失", "verdict": "错"},  # 同 key 后写覆盖
+    ]
+    write_gold(version_dir, "L4", [good, bad[0], *bad[1:]], session_id="s1")
+    rows = load_gold(version_dir, "L4", "s1")
+    assert len(rows) == 1
+    assert rows[0]["group_id"] == 7
+    assert rows[0]["selling_complete"] == "缺失"
+    assert rows[0]["verdict"] == "错"
+
+
+def test_label_session_l4_flow(tmp_path: Path) -> None:
+    _make_l4_fixture(tmp_path)
+    version_dir = tmp_path / "benchmark" / "v1"
+    stats = label_session(
+        version_dir,
+        "L4",
+        "s1",
+        input_fn=_reader(["1", "y", "y", "y", "1", "s", "3", "n", "y", "n", "2"]),
+        print_fn=_silent,
+    )
+    assert stats.total_items == 3
+    assert stats.newly_labeled == 2
+    assert stats.skipped == 1
+    rows = load_gold(version_dir, "L4", "s1")
+    by_gid = {r["group_id"]: r for r in rows}
+    assert by_gid[7]["selling_complete"] == "完整"
+    assert by_gid[7]["no_chitchat"] is True
+    assert by_gid[7]["verdict"] == "对"
+    assert by_gid[1007]["selling_complete"] == "缺失"
+    assert by_gid[1007]["no_chitchat"] is False
+    assert by_gid[1007]["no_overlap"] is False
+    assert by_gid[1007]["verdict"] == "错"
+    assert 8 not in by_gid
+
+
+# ── CSV 批量标（导出 → 填 → 导回）───────────────────────────────────────────
+
+
+def _fill_csv_rows(path: Path, fill: Callable[[dict[str, str]], dict[str, str]]) -> None:
+    import csv
+
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    comment = lines[0]
+    reader = list(csv.DictReader(lines[1:]))
+    fields = list(reader[0].keys())
+    for row in reader:
+        row.update(fill(row))
+    with path.open("w", encoding="utf-8-sig", newline="") as fh:
+        fh.write(comment + "\n")
+        writer = csv.DictWriter(fh, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(reader)
+
+
+def test_csv_export_import_l3_roundtrip(tmp_path: Path) -> None:
+    from liveclip.benchmark.label import export_items_csv, import_gold_csv
+
+    recut = tmp_path / "recut" / "s1"
+    _write_json(
+        recut / "scoring" / "unmatched_words.json",
+        [
+            {"word": "真丝", "count": 3},
+            {"word": "噪声词", "count": 1},
+            {"word": "待定词", "count": 2},
+        ],
+    )
+    version_dir = tmp_path / "benchmark" / "v1"
+    csv_path = tmp_path / "l3.csv"
+
+    exported = export_items_csv(version_dir, "L3", "s1", csv_path)
+    assert exported == 3
+    raw = csv_path.read_text(encoding="utf-8-sig").splitlines()
+    assert raw[0].startswith("#") and "decision" in raw[0]
+    assert raw[1] == "word,count,decision,correct_word,asr_wrong"
+
+    def fill(row: dict[str, str]) -> dict[str, str]:
+        if row["word"] == "真丝":
+            return {"decision": "收", "correct_word": "真丝缎", "asr_wrong": "y"}
+        if row["word"] == "噪声词":
+            return {"decision": "不收", "asr_wrong": "n"}
+        return {"decision": "也许"}  # 坏行：枚举非法
+
+    _fill_csv_rows(csv_path, fill)
+    result = import_gold_csv(version_dir, "L3", "s1", csv_path)
+    assert result.imported == 2
+    assert result.skipped_empty == 0
+    assert len(result.errors) == 1 and "第 5 行" in result.errors[0]
+    rows = {r["word"]: r for r in load_gold(version_dir, "L3", "s1")}
+    assert rows["真丝"]["decision"] == "收"
+    assert rows["真丝"]["correct_word"] == "真丝缎"
+    assert rows["真丝"]["asr_wrong"] is True
+    assert rows["噪声词"]["decision"] == "不收"
+    assert rows["噪声词"]["asr_wrong"] is False
+    assert all(r["annotator"] == "csv" and r["annotated_at"] for r in rows.values())
+
+    # 再导出：已标 2 条跳过，只剩未标的「待定词」；blank 标注行导入时跳过
+    csv2 = tmp_path / "l3-2.csv"
+    assert export_items_csv(version_dir, "L3", "s1", csv2) == 1
+    result2 = import_gold_csv(version_dir, "L3", "s1", csv2)
+    assert result2.imported == 0 and result2.skipped_empty == 1 and result2.errors == ()
+
+
+def test_csv_import_l4_and_bad_values(tmp_path: Path) -> None:
+    from liveclip.benchmark.label import export_items_csv, import_gold_csv
+
+    _make_l4_fixture(tmp_path)
+    version_dir = tmp_path / "benchmark" / "v1"
+    csv_path = tmp_path / "l4.csv"
+    assert export_items_csv(version_dir, "L4", "s1", csv_path) == 3
+
+    def fill(row: dict[str, str]) -> dict[str, str]:
+        if row["group_id"] == "7":
+            return {
+                "selling_complete": "完整",
+                "no_chitchat": "y",
+                "no_wrong_style": "y",
+                "no_overlap": "y",
+                "verdict": "对",
+            }
+        if row["group_id"] == "1007":
+            return {
+                "selling_complete": "缺失",
+                "no_chitchat": "n",
+                "no_wrong_style": "y",
+                "no_overlap": "y",
+                "verdict": "错",
+            }
+        return {
+            "selling_complete": "完整",
+            "no_chitchat": "maybe",
+            "no_wrong_style": "y",
+            "no_overlap": "y",
+            "verdict": "对",
+        }
+
+    _fill_csv_rows(csv_path, fill)
+    result = import_gold_csv(version_dir, "L4", "s1", csv_path)
+    assert result.imported == 2
+    assert len(result.errors) == 1 and "no_chitchat" in result.errors[0]
+    rows = {r["group_id"]: r for r in load_gold(version_dir, "L4", "s1")}
+    assert rows[7]["verdict"] == "对"
+    assert rows[1007]["selling_complete"] == "缺失"
+    assert rows[1007]["no_chitchat"] is False
