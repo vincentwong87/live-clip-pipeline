@@ -1,0 +1,62 @@
+"""`scripts/archive_session.py` 归档白名单与 move 行为（ADR-020 决策 2/4）。"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from types import ModuleType
+
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "archive_session.py"
+
+
+def _load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("liveclip_test_archive_session", _SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ARCHIVE = _load()
+
+
+def test_intermediate_whitelist_includes_audio_excludes_packaged(tmp_path: Path) -> None:
+    paths = ARCHIVE._intermediate(tmp_path, "s1")
+    names = [p.relative_to(tmp_path).as_posix() for p in paths]
+    assert "sessions/s1/audio" in names
+    assert "sessions/s1/clips/_packaged" not in names
+    assert not any(p.name == "_packaged" for p in paths)
+
+
+def test_main_moves_intermediate_and_keeps_packaged(tmp_path: Path) -> None:
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "raw").mkdir(parents=True)
+    (session_dir / "raw" / "s1.mp4").write_bytes(b"raw")
+    (session_dir / "segments").mkdir(parents=True)
+    (session_dir / "segments" / "plan.json").write_text("{}", encoding="utf-8")
+    (session_dir / "audio").mkdir(parents=True)
+    (session_dir / "audio" / "a.wav").write_bytes(b"wav")
+    (session_dir / "unmatched").mkdir(parents=True)
+    (session_dir / "clips" / "_pending").mkdir(parents=True)
+    (session_dir / "clips" / "_dense").mkdir(parents=True)
+    (session_dir / "clips" / "_cover").mkdir(parents=True)
+    packaged = session_dir / "clips" / "_packaged"
+    packaged.mkdir(parents=True)
+    (packaged / "s1@0.000.mp4").write_bytes(b"final")
+
+    rc = ARCHIVE.main(["--session", "s1", "--root", str(tmp_path)])
+
+    assert rc == 0
+    archive_dir = tmp_path / "archive" / "s1"
+    assert (archive_dir / "raw" / "s1.mp4").exists()
+    assert (archive_dir / "segments" / "plan.json").exists()
+    assert (archive_dir / "audio" / "a.wav").exists()
+    assert (archive_dir / "clips" / "_pending").is_dir()
+    assert (archive_dir / "clips" / "_dense").is_dir()
+    assert (archive_dir / "clips" / "_cover").is_dir()
+    assert (archive_dir / "unmatched").is_dir()
+    assert not (session_dir / "raw").exists()
+    assert not (session_dir / "audio").exists()
+    # 交付物原地保留
+    assert (packaged / "s1@0.000.mp4").exists()
+    assert not (archive_dir / "clips" / "_packaged").exists()

@@ -9,6 +9,7 @@
 
     data/sessions/<id>/raw/<id>.mp4
     data/sessions/<id>/segments/
+    data/sessions/<id>/audio/
     data/sessions/<id>/clips/_pending/ _dense/ _cover/
     data/sessions/<id>/unmatched/
 
@@ -45,6 +46,7 @@ import sys
 from pathlib import Path
 
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
+from liveclip.core.workspace import Workspace
 
 __all__ = ["main"]
 
@@ -71,15 +73,17 @@ def _intermediate(root: Path, session: str) -> list[Path]:
     """一场直播的中间态清单 —— 只动这些，不碰 _packaged / ledger / reports。
 
     **白名单式硬编码**（不扫目录）—— 避免「顺手归档了交付物」。
+    路径统一由 :class:`Workspace` 派生（ADR-020 / ADR-003 决策 3）。
     """
-    session_dir = root / "sessions" / session
+    ws = Workspace(root=root, session_id=session)
     return [
-        session_dir / "raw",
-        session_dir / "segments",
-        session_dir / "clips" / "_dense",
-        session_dir / "clips" / "_pending",
-        session_dir / "clips" / "_cover",
-        session_dir / "unmatched",
+        ws.raw,
+        ws.segments,
+        ws.clips / "_dense",
+        ws.clips / "_pending",
+        ws.clips / "_cover",
+        ws.unmatched,
+        ws.audio,
     ]
 
 
@@ -91,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     session = args.session.strip()
+    ws = Workspace(root=args.root, session_id=session)
     targets = [p for p in _intermediate(args.root, session) if p.exists()]
 
     if not targets:
@@ -107,10 +112,10 @@ def main(argv: list[str] | None = None) -> int:
                     p.unlink()
                 print(f"已删：{p}")
         else:
-            archive_root = args.root / "archive" / session
+            archive_root = ws.archive / session
             for p in targets:
                 # 相对 session 目录，保持归档后的结构可回查
-                rel = p.relative_to(args.root / "sessions" / session)
+                rel = p.relative_to(ws.session_dir)
                 dest = archive_root / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(p), str(dest))

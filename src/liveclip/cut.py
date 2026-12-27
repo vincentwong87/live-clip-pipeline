@@ -117,7 +117,7 @@ def cut_range(
     # ⇒ 先 input seeking 粗跳到 ``start - 缓冲``，再用 output seeking ``-ss 缓冲``
     # 精裁 + ``-t`` 定时长：实测 buf=0.5/1.0/2.0 均把时长拉回期望（13.867s），
     # 耗时与 input seeking 同量级（0.44–2.3s），音频解码 md5 与 output seeking
-    # 完全一致。取证见 data/spike/cut-duration/FINDINGS.md。
+    # 完全一致。
     lead = max(0.0, start - _SEEK_BUFFER_SECONDS)
     skip = min(_SEEK_BUFFER_SECONDS, start)
     args = [

@@ -52,6 +52,8 @@
 > | 中间 | `data/sessions/<id>/raw|segments|unmatched|audio/`、`data/recut/<id>/`、`data/assets/candidates/` | 归档可 `--purge` 删，重跑便宜 |
 > | 缓存 | `data/cache/` | 可再生，随时删 |
 >
+> **收编进 Workspace（2026-12-27）**：`assets/`、`archive/` 已收编进 `Workspace`（全局部分 property `assets` / `archive`），路径派生权威从「脚本硬编码」回到「Workspace 单点」；`archive_session.py` 白名单改用 Workspace 派生并补上 `audio/`。
+>
 > **`data/spike/` 显式排除**：开发期实验数据（dense 实验 / e2e 冒烟沙箱 / bug 验证），**不属于生产链路「原始/过程/结果」任何一类**。结论已进 `docs/research/` / `docs/adr/`，数据闭环即删，不归档、不保留。实验若需长期留档，进 `data/benchmark/`（ADR-051），不进 spike。
 >
 > **按步骤产物清单**（查找索引。否决「按步骤编号重构目录」—— 收益仅美观，代价 = 重写 `workspace.py` + 全量路径 + 测试回归 + 存量迁移，不划算）：
