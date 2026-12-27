@@ -162,6 +162,7 @@
 | [051](adr/051-benchmark-evaluation-system.md) | 建 benchmark 评测体系（评测集 + 人审 gold 三层 + run&diff 报告） | 🟡 proposed | 2.3 核心：manifest 版本化 append-only + gold 三层（L1 选片 / L3 词库 / L2 表达）CLI 标注 + benchmark run/report 一条命令出报告；评测隔离（不写账本/不发布/不调开拍）；确定性指标优先、LLM 评测带预算上限与波动记录；数据落 `data/benchmark/`（已 gitignore 不入库） |
 | [052](adr/052-category-anomaly-list.md) | 品类/属性异常清单（收集 + 归因二分） | 🟡 proposed（⏸ 延 3.1） | 2.1 包 B 收口：cover 旁挂收集异常三类（字段缺失/低置信/4 档不适配）+ 归因二分（框架缺 vs 执行错），每场异常清单 + git 留档可回退，不自动改框架 |
 | [053](adr/053-expression-assetization.md) | 表达资产化 + 每场候选清单（改表达不改代码） | 🟡 proposed（⏸ 延 3.1） | 2.1 包 C 收口：钩子/标题句式/话题词从 prompt 抽到 config（与开场词表同机制）；每场候选清单复用 apply 闭环（asset_type=expression）；不自动调权 |
+| [054](adr/054-gold-layering-and-gating.md) | gold 分层定稿 + 门禁 warning 形态 | 🟡 proposed | 2.3 交付升级：分层轴改「修改点」定为四层（选片/词库/表达/精剪对错）；精剪层对错人标、好坏走 LLM；style 一等公民；门禁 warning（改参数必跑不阻断）；反例策略（L4 主动构造） |
 ## 特性文档
 
 | 文件 | 内容 |

@@ -1,6 +1,6 @@
 # 005 — 直播切片流水线 2.3 实施计划
 
-**状态**：设计中（02，2026-12-27 按 spec v0.4 收缩）—— 首版骨架 + 核心 ADR（051/052/053）已落；2.3 收缩为最小集（仅 P0），包 B/C/门禁/打分一致性延 3.1
+**状态**：设计中（02，2026-12-27）—— 首版骨架 + 核心 ADR（051/052/053/054）已落；2.3 = 最小集 P0 + gold 四层真标 + 门禁 warning 形态（ADR-054），包 B/C/打分一致性/S-3 延 3.1
 **日期**：2026-12-27
 **本文件讲 how**。what/why 见 [spec.md](spec.md)；决策论证见 [docs/adr](../../docs/README.md)；未决项台账见 [docs/README.md](../../docs/README.md)。
 
@@ -8,18 +8,19 @@
 
 ## 1. 目标与范围
 
-**做什么**：给主链路建一把「固定的尺」——评测集 + 人审 gold 三层 + run&diff 报告，让改打分 / 阈值 / 词库 / 剪辑参数 / 风格的改动前后可客观比较；同时收口 2.1 遗留**最小集**（T69 + S-2 / S-4 / S-6 / S-7 验收补齐；包 B / 包 C / 门禁 / 打分一致性 / S-3 **延 3.1**）。
+**做什么**：给主链路建一把「固定的尺」——评测集 + 人审 gold **四层**（选片/词库/表达/精剪对错，ADR-054）+ run&diff 报告 + **门禁 warning 形态**（改参数必跑、留档、不阻断），让改打分 / 阈值 / 词库 / 剪辑参数 / 风格的改动前后可客观比较；同时收口 2.1 遗留**最小集**（T69 + S-2 / S-4 / S-6 / S-7 验收补齐；包 B / 包 C / 打分一致性 / S-3 **延 3.1**）。
 
 **交付包**（spec §4 + §8 优先级，用户 2026-12-27 收缩为最小集）：
 
 | 批次 | 包 | 一句话 | 设计定案 |
 |---|---|---|---|
-| **2.3 交付（仅 P0 最小集）** | 包 A 评测集 | manifest 版本化 + 场次索引 + 增量加入约定 | [ADR-051](../../docs/adr/051-benchmark-evaluation-system.md) |
-| 2.3 | 包 B gold 标注 | L1 选片 / L3 词库 / L2 表达 三层人审真值，CLI 完成 | ADR-051 决策 3 |
-| 2.3 | 包 C 对比评测 | 一条命令出报告（md+json）+ 基线快照 + 隔离 | ADR-051 决策 4/5/6 |
+| **2.3 交付（仅 P0 最小集 + gold 四层 + 门禁 warning）** | 包 A 评测集 | manifest 版本化 + 场次索引 + 增量加入约定 | [ADR-051](../../docs/adr/051-benchmark-evaluation-system.md) |
+| 2.3 | 包 B gold 标注 | **四层**人审真值（L1 选片 / L3 词库 / L2 表达 / L4 精剪对错），CLI + CSV 批量标完成 | [ADR-054](../../docs/adr/054-gold-layering-and-gating.md) 决策 1 |
+| 2.3 | 包 C 对比评测 | 一条命令出报告（md+json）+ 基线快照 + 隔离 + style 一等公民 | ADR-051 决策 4/5/6 + ADR-054 决策 3 |
+| 2.3 | 门禁 warning 形态 | `run --baseline` 出 diff、改参数必跑、留档、不阻断 | ADR-054 决策 4 |
 | 2.3 | T69 | trim15 输入口径对齐 match scoring 候选集 | §6.5 |
-| 2.3 | 验收补齐（不依赖新账号） | S-2 抽检 / S-4 回退演练 / S-6 同场对照 / S-7 dense e2e 冒烟 | §6.5 |
-| **⏸ 延 3.1** | 包 D 回归门禁 + 打分一致性 | 报告式门禁（不阻断）+ 打分 vs 人工观感对照 + 可复现加固 + 增量场次演练 | ADR-051 + §6.4 |
+| 2.3 | 验收补齐（不依赖新账号） | S-2 真标 L3 gold / S-4 回退演练 / S-6 同场对照 / S-7 dense e2e 冒烟 | §6.5 |
+| **⏸ 延 3.1** | 打分一致性 | 打分 vs 人工观感对照 + 可复现加固 + 增量场次演练 | ADR-036 + §6.4 |
 | ⏸ 延 3.1 | 包 B 品类异常 | 异常清单 + 归因二分 | [ADR-052](../../docs/adr/052-category-anomaly-list.md) |
 | ⏸ 延 3.1 | 包 C 表达资产 | 资产化到 config + 每场候选清单 | [ADR-053](../../docs/adr/053-expression-assetization.md) |
 | ⏸ 延 3.1 | S-3 配置层验证 | 换账号只改配置不改代码 | §6.5 |
@@ -27,7 +28,7 @@
 
 **不做什么**（Non-Goals，spec §5）：2.3 不改主链路、不产新片；评测不调开拍。**3.0 = 快手回放 → 切片 → 多平台短视频带货**（下载 / 剪辑 / 上传，商品搬家待评）；多语言 / 多账号矩阵 / 效果归因 / 自动调权 / 多款合集等不影响 3.0 目标的事项延 3.1 / 4.0。
 
-**验收标准**：spec §6 S-2.3-1~10（唯一权威，不在此复述；其中 S-2.3-4 打分一致性 / S-2.3-6 门禁 / S-2.3-7 包 B / S-2.3-8 包 C 延 3.1）。
+**验收标准**：spec §6 S-2.3-1~10（唯一权威，不在此复述；其中 S-2.3-4 打分一致性 / S-2.3-7 包 B / S-2.3-8 包 C 延 3.1）。**⚠️ 交付标准升级（待 01 同步 spec）**：S-2.3-6 门禁按用户 2026-12-27 拍板改为 **warning 形态纳入 2.3**（阈值阻断版仍延 3.1，见 ADR-054 决策 4）；「gold 建设完成 + 门禁化」为 2.3 交付标准升级，spec §6 验收线需 01 同步。
 
 **执行载体原则（[STD-010](../../docs/standards/010-carrier-independence.md)，强制）**：标注 / 评测 / 报告都必须能脱离 AI 界面用 CLI 跑（ADR-051 决策 4），AI 只是驱动 CLI 的可选便利。
 
@@ -37,7 +38,7 @@
 手工下载回放（不限于 TikTok，含快手等）
   → 手工走现有 e2e 主链路跑通（复用 2.1 recut 线，不改）
   → 挑选部分场次 → benchmark init 建 manifest 版本（append-only）
-  → benchmark label 人审标注（L1 选片 / L3 词库 / L2 表达，可中断续标）
+  → benchmark label 人审标注（L1 选片 / L3 词库 / L2 表达 / L4 精剪对错，可中断续标 / CSV 批量标）
   → 改代码/参数（打分 / 阈值 / 词库 / 剪辑 / 风格）
   → benchmark run 对比评测（只读生产产物，不写账本 / 不发布 / 不调开拍）
   → benchmark report 出报告（md + json：通过 / 退化 / 不可判）+ 基线快照
@@ -48,7 +49,7 @@
 | 环节 | 输入 | 输出 | 详见 |
 |---|---|---|---|
 | init | 场次产物目录（sessions + recut） | manifest 新版本 | ADR-051 决策 2 |
-| label | 生产产物（scoring/quality_score、unmatched_words、transcript、copy） | gold 三层标注文件 | ADR-051 决策 3 |
+| label | 生产产物（scoring/quality_score、unmatched_words、copy、trimmed 成片） | gold 四层标注文件 | ADR-054 决策 1 |
 | run | manifest + gold + 当前代码/配置 | 指标 json + 报告 + 基线快照 | ADR-051 决策 4/5 |
 | report | 指标 json | 人读 md（结论三元） | ADR-051 决策 4 |
 
@@ -62,7 +63,7 @@
 |---|---|---|---|
 | benchmark CLI | `scripts/benchmark.py` | `init / label / run / report` 四子命令，唯一入口 | ADR-051 |
 | manifest 读写 | `src/liveclip/benchmark/manifest.py` | 版本化清单 append-only | ADR-051 决策 2 |
-| gold 标注 | `src/liveclip/benchmark/label.py` | 三层标注读写 + 可读导出 + 中断续标 | ADR-051 决策 3 |
+| gold 标注 | `src/liveclip/benchmark/label.py` | 四层标注读写 + CSV 批量标 + 中断续标 | ADR-054 决策 1 |
 | 评测内核 | `src/liveclip/benchmark/eval.py` | 三层指标计算（确定性优先）+ LLM 文案评分 | ADR-051 决策 5/6 |
 | 报告生成 | `src/liveclip/benchmark/report.py` | md + json 报告 + 基线 diff | ADR-051 决策 4 |
 | 候选集读取 | `src/liveclip/core/match_result.py` | 新增 `kept_group_ids()`（现只有 dropped） | §6.5 T69 |
@@ -114,6 +115,7 @@ data/benchmark/
     gold/<session>/L1.json           # L1 选片标注
     gold/<session>/L3.json           # L3 词库标注
     gold/<session>/L2.json           # L2 表达标注
+    gold/<session>/L4.json           # L4 精剪对错标注（ADR-054）
     baseline/                        # 基线快照
     reports/                         # 评测报告（md + json）
 ```
@@ -124,7 +126,8 @@ data/benchmark/
 - **gold L1**：`{group_id, keep(drop), tier, top_k_pref?, annotator, annotated_at}`。
 - **gold L3**：`{word, decision(收/不收), correct_word?, asr_wrong?, annotator, annotated_at}`。
 - **gold L2**：`{group_id, title/desc/selling_point 各自的 usable 档, issues[], annotator, annotated_at}`。
-- **报告**：`{benchmark_version, code/config 版本, 三层指标表, 与基线 diff, 结论(通过/退化/不可判), LLM 波动标注}`。
+- **gold L4**：`{group_id, selling_complete(完整/部分/缺失), no_chitchat, no_wrong_style, no_overlap, verdict(对/错), annotator, annotated_at}`（ADR-054 决策 1/2）。
+- **报告**：`{benchmark_version, code/config 版本, style, 四层指标表, 与基线 diff, 结论(通过/退化/不可判), LLM 波动标注}`。
 
 ## 6. 关键步骤结论
 
@@ -133,20 +136,23 @@ data/benchmark/
 - 版本化 append-only，新增场次 = 新版本，旧版本不可变；报告绑定版本可复现。详见 [ADR-051](../../docs/adr/051-benchmark-evaluation-system.md) 决策 1/2。
 - 2 场起步（`7716544547778398996`、`7719888801599179541`）；新素材手工下载走 e2e，部分沉淀为 gold。
 
-### 6.2 包 B gold 标注（三层）
+### 6.2 包 B gold 标注（四层）
 
-- L1 选片（~40 组/场）、L3 词库（对比 `s1_baseline.json` 122 词基线）、L2 表达（标题/描述/卖点可用性）三层一起建；人审为唯一真值，AI 只可预标。详见 ADR-051 决策 3。
-- **L2 先摸底工作量，量大抽样 + AI 预标人确认**（抽样比例待 02/03 估，spec §9）。
+- **L1 选片**（~40 组/场）、**L3 词库**（两场共 212 词）、**L2 表达**（标题/描述/卖点可用性）、**L4 精剪对错**（成片看视频）四层一起建；人审为唯一真值，AI 只可预标。分层轴 = 修改点（ADR-054 决策 1），精剪层「对错」人标 gold、「好坏」走 LLM（决策 2）。
+- **CSV 批量标模式**：词库层 212 词逐条 CLI 标注摩擦大，`label` 支持导出 CSV → 人用 Excel 标 → 导回（ADR-054 决策 1）。
+- **工作量**：单场全标约 30–60 分钟；两场选片(64 组)+词库(212 词)+771988 精剪(3 片)+表达 ≈ **半天到一天**（用户已授权 1–2 天，效果优先）。
+- **反例**：L1/L3 天然含反例（771654 白剪组、噪声词）；L4 主动构造（故意调坏 trim15 参数产坏剪，ADR-054 决策 5）。
 
 ### 6.3 包 C 对比评测（run & diff）
 
 - 一条命令出报告（md+json），三层指标 + 形态辅助；结论三元「通过/退化/不可判」。详见 ADR-051 决策 4/5。
 - **评测隔离** + **可复现**（确定性指标两次一致；LLM 指标记模型/版本 + 重复抽检）。详见 ADR-051 决策 5/6。
 
-### 6.4 包 D 回归门禁（报告式，不阻断）—— ⏸ 延 3.1（2026-12-27 移出 2.3）
+### 6.4 门禁 warning 形态（纳入 2.3）—— 打分一致性仍延 3.1
 
-- 挂到「改打分/阈值/词库/剪辑/风格后、合入前」跑，报告留档；**只出报告不阻断**，阈值由人定（本版不设硬门槛）。完整 benchmark 本地跑，CI 维持轻量单测/e2e（不下载大文件）。
-- ⏸ 本包连同「打分 vs 人工观感对照（S-2.3-4，还 ADR-036 债）」「可复现加固」「增量场次演练」一并延 3.1（spec v0.4）。
+- 挂到「改打分/阈值/词库/剪辑/风格后、合入前」跑 `benchmark run --baseline`，报告留档；**只出报告不阻断**，阈值由人定（本版不设硬门槛）。详见 ADR-054 决策 4。
+- SOP 固化一节「哪些改动触发门禁跑 + 报告留档位置」（实施交 03）。
+- ⏸ 「打分 vs 人工观感对照（S-2.3-4，还 ADR-036 债）」「可复现加固」「增量场次演练」延 3.1（spec v0.4）。
 
 ### 6.5 2.1 遗留收口
 
@@ -164,7 +170,7 @@ data/benchmark/
 
 | 项 | 2.3 做法 |
 |---|---|
-| S-2 候选误报率 | 并入 L3 词库 gold 评测，报告给「candidates 人判不收比例」 |
+| S-2 候选误报率 | 真标 L3 词库 gold（两场 212 词），报告「candidates 人判不收比例」 |
 | S-3 配置层验证 | ⏸ **延 3.1**（2026-12-27 收缩移出 2.3；原定只验配置层，浏览器登录/切换本就留 3.0） |
 | S-4 回退演练 | 随机挑 1 次资产变更走完整回退（git revert + 台账回退记录）留档 |
 | S-6 同场 original/dense 对照 | 同一场分别跑两档，人工抽检对照 |
@@ -176,18 +182,27 @@ data/benchmark/
 
 **完整台账见 [docs/README.md](../../docs/README.md)**（唯一权威位置）。2.3 相关的真未决/待估项：
 
-- **L2 标注量与抽样比例**：待 02/03 摸底后定（spec §9）。
-- **LLM 评测模型与预算上限**：模型已定复用 Flash，具体 token 上限待 03 实测标定（ADR-051 决策 6）。
+- **LLM 评测模型与预算上限**：精剪「好坏」层走 LLM（ADR-054 决策 2），模型复用 Flash，具体 token 上限待 03 实测标定。
 - **private repo 是否启用**：P0 不启用（`data/` 已 gitignore），跨机/多标注人时再评估（ADR-051 决策 1）。
+- **spec §6 验收线同步**：交付标准升级（gold 四层 + 门禁 warning）待 01 同步 spec §6。
 
 ## 附录 B. 实施顺序（单一来源）
 
-按 spec v0.4 —— 2.3 仅 P0 最小集，尽快收尾后进 3.0：
+按 spec v0.4 + ADR-054 —— 2.3 = P0 最小集 + gold 四层真标 + 门禁 warning。
 
-1. **benchmark 最小闭环**：manifest + gold 三层 + run&diff 报告（ADR-051）→ L3 补 S-1。
-2. **T69**：trim15 口径对齐（§6.5），零豆可验收。
-3. **验收补齐（不依赖新账号）**：S-2 抽检 / S-4 回退演练 / S-6 同场对照 / S-7 dense e2e 冒烟（§6.5）。
+已完成（✅）：
+1. benchmark 最小闭环：manifest + run&diff 报告 + 隔离。
+2. T69：trim15 口径对齐 + 真实复跑（S-2.3-9 通过）。
+3. S-7 dense e2e 冒烟：T69 kept 对齐负路径覆盖。
 
-**⏸ 延 3.1（不阻塞 3.0 目标）**：包 D 门禁 + 打分一致性（S-2.3-4）+ 可复现加固 + 增量场次演练；包 B 品类异常（ADR-052）+ 包 C 表达资产（ADR-053）+ S-3 配置层验证；场次扩充 + 指标扩展。
+待做（按序）：
+4. **label 工具补（03）**：L4 精剪层 + CSV 批量标 + style 一等公民 + 门禁 SOP（ADR-054）。
+5. **771988 表达层重建（03）**：重跑 subcopy 产 copy.json，供 L2 标注。
+6. **真标 gold（人，你）**：两场选片(64)+词库(212)+771988 精剪(3)+表达 ≈ 半天到一天。
+7. **门禁化验收**：标完 `run --baseline` 出基线，改参数 diff 报告留档（S-2.3-6 warning 形态）。
+8. **S-4 回退演练**：revert 命令已补，补一次人工 git revert + 台账 revert 留档。
+
+**⏸ 延 3.0**：S-6 同场对照（快手建集时做）。
+**⏸ 延 3.1（不阻塞 3.0 目标）**：打分一致性（S-2.3-4）+ 可复现加固 + 增量场次演练；包 B 品类异常（ADR-052）+ 包 C 表达资产（ADR-053）+ S-3 配置层验证；场次扩充 + 指标扩展。
 
 **3.0（2.3 close 后立即启动）**：快手回放 → 切片 → 多平台短视频带货（下载 / 剪辑 / 上传，商品搬家待评）。
