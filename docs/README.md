@@ -159,6 +159,9 @@
 | [048](adr/048-account-config-consolidation.md) | 账号配置收敛（账号 = 平台+地区，品类固定） | ✅ accepted | 账号级策略散落三处无实体 ⇒ 收敛到 `[accounts.<name>]` 每账号一段（dataclass AccountConfig）；7 迁入（hashtag_base/location/location_expect/schedule_slots/max_per_day/style/glossary）、4 不迁（mode/language/account 名/纯技术参数）；激活 = CLI `--account`（唯一真源）+ `default_account` 兜底，缺段硬报错；**账号语义 = 平台×地区、品类固定**（决策 7：platform 是身份标识 + 分发点 + 未实现报错，**不写抽象层**；多品类=资产重建与账号解耦）；字段缺 = 安全默认值 + 换账号检查清单；language 字段级预留 3.0；2.1 breaking 迁走旧字段；glossary 是资产指针不复制本体；不推翻 ADR-037 |
 | [049](adr/049-asset-inventory-and-tiering.md) | 资产盘点与迭代分工（四档归位） | ✅ accepted | S-5 盘点闭环：现存规则/词表全枚举 + 四档（自动迭代/仅收集/保持人工/交 02 决策）；四档判据 = 「改不改」「改成什么」能否从素材拿到（**业务判据≠保持人工**，保持人工唯一判据=依赖系统拿不到的信息）；5 类 asset_type 默认归位（term/asr_mapping/selling_class→自动迭代，category_field→仅收集，expression→自动迭代+排序权重保持人工）；asset_type 只覆盖可迭代资产、保持人工的（权重/放行条件/账号配置）不进 asset_type 但进盘点清单；盘点清单落点 `docs/assets-inventory.md` 长期维护；12 项现存资产初版标定、「交 02 决策」清零 |
 | [050](adr/050-timeline-unification-drift-fix.md) | 时间轴统一（漂移逐片 offset 映射 + 封面 -loop 1） | ✅ accepted | **B-3 bug fix**（spec 003 §9）：容器 PTS 轴 vs ASR 解码轴 0.5% 漂移，三步取证钉死为「ts 分片边界台阶式累积」（非线性，全局因子 C 残差 ±0.3s 否决）。决策：① 修法 = **逐片 offset 映射（C′）**，帧级精度（<42.7ms），否决 A 重编码（慢+有损）；② offset 表 `fetch_hls` concat 后一次性生成落 `raw/<id>.mp4.timeline.json`（副产品非每次重扫）；③ 换算注入切点计算最后一环（subclip/trim15concat/analyze 相对秒），统一 `to_container_pts`；④ bug② 音画错位 448ms = 封面 jpg 缺 `-loop 1` 只出 1 帧，加 `-loop 1` 恢复 ADR-014 设计意图；⑤ 两 bug 合并编号 B-3 一起交 03 |
+| [051](adr/051-benchmark-evaluation-system.md) | 建 benchmark 评测体系（评测集 + 人审 gold 三层 + run&diff 报告） | 🟡 proposed | 2.3 核心：manifest 版本化 append-only + gold 三层（L1 选片 / L3 词库 / L2 表达）CLI 标注 + benchmark run/report 一条命令出报告；评测隔离（不写账本/不发布/不调开拍）；确定性指标优先、LLM 评测带预算上限与波动记录；数据落 `data/benchmark/`（已 gitignore 不入库） |
+| [052](adr/052-category-anomaly-list.md) | 品类/属性异常清单（收集 + 归因二分） | 🟡 proposed | 2.1 包 B 收口：cover 旁挂收集异常三类（字段缺失/低置信/4 档不适配）+ 归因二分（框架缺 vs 执行错），每场异常清单 + git 留档可回退，不自动改框架 |
+| [053](adr/053-expression-assetization.md) | 表达资产化 + 每场候选清单（改表达不改代码） | 🟡 proposed | 2.1 包 C 收口：钩子/标题句式/话题词从 prompt 抽到 config（与开场词表同机制）；每场候选清单复用 apply 闭环（asset_type=expression）；不自动调权 |
 ## 特性文档
 
 | 文件 | 内容 |
@@ -170,6 +173,7 @@
 | [specs/003-live-clip-pipeline-v21/spec.md](../specs/003-live-clip-pipeline-v21/spec.md) | **2.1 需求收尾稿 v3.2**（2026-12-21，已按实现同步）—— 包 A 术语闭环 / 包 B 品类异常（延 2.1.x）/ 包 C 表达资产（延 2.1.x）/ 包 D 账号配置 / 包 E 风格 original+dense / B-1~B-5 缺陷修复；S-1~S-7 验收线与状态；**不做多平台/多语言/多账号（3.0）** |
 | [specs/003-live-clip-pipeline-v21/plan.md](../specs/003-live-clip-pipeline-v21/plan.md) | 2.1 架构与实施（how）—— 收尾中：底座 / 包 A / 包 D / 包 E / B-1~B-5 已实现并验收；包 B/C 延 2.1.x |
 | [specs/005-live-clip-pipeline-v23/spec.md](../specs/005-live-clip-pipeline-v23/spec.md) | **2.3 需求草案 v0.3**（2026-12-25）—— 2.2 整体并入 2.3（质量基准与回归守门：评测集 / gold 三层 / 对比评测 / 报告式门禁）+ **2.1 遗留收口**（包 B 品类异常 / 包 C 表达资产化 / T69 / S-2·S-3·S-4·S-6·S-7 验收补齐）；补 2.1 S-1、还 ADR-036 打分一致性对照债；**留 3.0：多语言 / 多平台 / 多账号矩阵 / 多款合集 / 自动调权 / 效果归因** |
+| [specs/005-live-clip-pipeline-v23/plan.md](../specs/005-live-clip-pipeline-v23/plan.md) | 2.3 架构与实施（how）—— 设计中（02，2026-12-25）：benchmark 评测体系（ADR-051）+ 包 B/C（ADR-052/053）+ T69 口径对齐 + 验收补齐 |
 | [RELEASE_NOTES.md](../RELEASE_NOTES.md) | **版本级摘要** —— 1.0 / 2.0 / 2.1（收尾）各发布了什么、修了什么、已知问题（面向使用者） |
 | [CHANGELOG.md](../CHANGELOG.md) | 改了什么（一行一条，按日） |
 
