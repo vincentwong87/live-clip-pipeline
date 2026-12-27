@@ -3,6 +3,11 @@
 > 规则：一天一段，只写「改了什么」+ 指针。为什么 → ADR；证据 → RES；待拍板 → `docs/README.md`；过程细节 → `.workbuddy/memory/` 日志。
 > 只保留对主线有影响的事项，一条一行。
 
+## 2026-12-28
+- **benchmark gold 四层升级（03，prompt-03-gold-four-layer-gate）**：`label.py` 加 L4 精剪对错层（正片 + 反例 `_negative/`，反例键 1000+原组号防撞）+ CSV 批量标（`--export-csv`/`--import-csv`）+ style 一等公民（manifest/eval/report，跨风格 diff 不可判）+ 门禁 SOP（STD-008 §6）；771988 重跑 subcopy 产 copy.json 22 条 + 构造 2 个 L4 坏剪反例；单测 +10 全绿。
+- **plan.md S-6 口径统一（02）**：S-6 同场对照从「2.3 验收补齐」统一改为「延 3.0」（原前 4 处挂 2.3 与附录 B 矛盾）；同步更新 spec v0.5 已同步状态、附录 B 标记 03 已完成。
+- **STD-013 gold 标注操作手册（02）**：四层判据 + CLI 命令（交互式/CSV 批量）+ 枚举值速查 + 出基线门禁流程 + 当前批次速查，落 `docs/standards/013-gold-labeling-sop.md`。
+
 ## 2026-12-27
 - **2.3 spec v0.5（01，同步 12-27 晚与 02 拍板）**：交付标准升级 —— 2.3 = **gold 四层真标**（选片 / 词库 / **表达** / **精剪对错**，轴改「修改点」；对错人标、好坏走 LLM）+ **门禁 warning 形态纳入 2.3**（改参数必跑、留档、不阻断；阈值阻断延 3.1）+ 反例策略（L1/L3 天然、L4 构造）+ style 一等公民（diff 同风格可比、跨风格不可判）；两场都标（771988 四层 / 771654 L1·L3；212 词 CSV 批量标）；**S-2 随 L3 gold 回到 2.3、S-6 延 3.0**；新增 S-2.3-11（精剪层成立）；Q-2.3-2/4 改定 + Q-2.3-11~14 新增。
 - **数据目录治理收编（03，prompt-03-data-dir-governance）**：`Workspace` 补全局 property `assets` / `archive`（ADR-049 / ADR-020）；`archive_session.py` 改 Workspace 派生白名单并补 `audio/`，两场中间态已 move 归档到 `data/archive/<id>/`（`_packaged` 原地保留、`recut/ledger/reports` 未动）；清 `cut.py` / `timeline.py` 两处 spike 死引用；ADR-020 2.1 块补收编说明；新增 `tests/test_workspace.py` / `tests/test_archive_session.py`。
