@@ -33,7 +33,7 @@
 |---|---|---|
 | **持久** | `data/ledger/` | **不入 git**（本地保留，2026-12-10 用户定，见决策 3） |
 | **交付** | `data/sessions/<id>/clips/_packaged/`、`data/reports/` | 本地保留，不入 git |
-| **中间** | `data/sessions/<id>/raw/`、`segments/`、`clips/_dense` / `_pending` / `_cover`、`unmatched/` | 默认归档，可 `--purge` 删（见决策 4） |
+| **中间** | `data/sessions/<id>/raw/`、`segments/`、`clips/_dense` / `_pending`、`unmatched/` | 默认直删，可 `--archive` 归档（见决策 4） |
 | **缓存** | `data/cache/` | 可再生，随时可删 |
 
 > **2.0 变更（2026-12-11）**：场次内聚 —— `data/raw|segments|clips|unmatched` 平铺
@@ -48,8 +48,8 @@
 > | 类别 | 目录 | 处置 |
 > |---|---|---|
 > | 持久 | `data/ledger/`、`data/assets/ledger.jsonl` | 本地保留，不入 git |
-> | 交付 | `data/sessions/<id>/clips/_packaged/`、`_cover/`、`data/reports/` | 保留（成片 8 豆/条、封面 15 豆/条，不可退） |
-> | 中间 | `data/sessions/<id>/raw|segments|unmatched|audio/`、`data/recut/<id>/`、`data/assets/candidates/` | 归档可 `--purge` 删，重跑便宜 |
+> | 交付 | `data/sessions/<id>/clips/_packaged/`（含 `<key>.cover.jpg` 封面内联）、`data/reports/` | 保留（成片 8 豆/条、封面 15 豆/条，不可退） |
+> | 中间 | `data/sessions/<id>/raw|segments|unmatched|audio/`、`data/recut/<id>/`、`data/assets/candidates/` | 默认直删（`--archive` 才归档），重跑便宜 |
 > | 缓存 | `data/cache/` | 可再生，随时删 |
 >
 > **收编进 Workspace（2026-12-27）**：`assets/`、`archive/` 已收编进 `Workspace`（全局部分 property `assets` / `archive`），路径派生权威从「脚本硬编码」回到「Workspace 单点」；`archive_session.py` 白名单改用 Workspace 派生并补上 `audio/`。
@@ -71,7 +71,7 @@
 > | match | match_result.json | `recut/<id>/match/` |
 > | trim15concat | `groupNN_精剪.mp4` | `recut/<id>/trimmed/` |
 > | package | 成片 | `sessions/<id>/clips/_packaged/` |
-> | cover | 封面 | `sessions/<id>/clips/_cover/` |
+> | cover | 封面 | `sessions/<id>/clips/_packaged/<key>.cover.jpg`（内联，无独立 `_cover/`） |
 > | upload_prepare | upload-prepare-*.json | `reports/` |
 > | publish | 发布记录 | `ledger/` |
 
@@ -89,9 +89,12 @@
 | 查重校准数据丢失 | `edited.json` 是「已剪过哪些款」的判据 | 同上；`deleted.jsonl` 同理 |
 | 文档口径需同步 | 本 ADR 与 README 的「唯一例外」表述同时失效 | 已同步（见本决策 + README「数据」表） |
 
-### 4. 归档默认 move，不删；`--purge` 才删
+### 4. 中间态默认直删；`--archive` 才归档（2026-12-27 用户改口径）
 
-新增 `scripts/archive_session.py`：把一场直播的中间态挪进 `data/archive/<id>/`，保留 `_packaged` + `ledger` + `reports`。默认 **move**（可回查、可反悔），`--purge` 才是直接删（不可逆）。依据：磁盘不紧张时，删掉中间态的唯一收益是省空间，但代价是「万一要回看原片/帧」不可逆 —— 不对称，默认归档更稳。
+`scripts/archive_session.py`：把一场直播的中间态删掉（或 `--archive` 归档），保留 `_packaged` + `ledger` + `reports`。
+
+- **原决策**（2026-12-10）：默认 **move**（可回查、可反悔），`--purge` 才是直接删。依据：磁盘不紧张时，删中间态唯一收益是省空间，代价是「回看原片/帧」不可逆 —— 不对称，默认归档更稳。
+- **现决策**（2026-12-27 用户改）：默认直删，`--archive` 才归档。依据：除「开拍」三环节（成片 8 豆/条、封面 15 豆/条、发布不可逆）外，其余中间态均可便宜重跑（ffmpeg 本地计算 / Flash 模型几十 K token）；归档「可回查」的收益不足以覆盖「目录膨胀、易误判」成本；需长期留档的评测数据由 `data/benchmark/` 承接（ADR-051），不进 `archive/`。
 
 ### 5. run_step.py **保留**为简单步骤薄壳执行器（不废弃）
 
@@ -108,10 +111,10 @@
 | 代价 | 说明 | 缓解 |
 |---|---|---|
 | **core/ 分层引入一次全库 import 改动** | 9 个模块的 `from liveclip.X` → `from liveclip.core.X` | 一次性 grep 全改，测试回归兜底 |
-| **归档目录随时间膨胀** | `data/archive/` 只进不出 | `--purge` 是显式出口；真需要清时人工删整目录 |
+| **归档目录随时间膨胀** | `data/archive/`（仅 `--archive` 时产生）只进不出 | 人工删整目录；默认直删故不常产生 |
 | **`.gitignore` 的 `data/*` 例外写法** | ~~若将来有其它 data 子目录要入库需再加例外~~ **已失效**（2026-12-10 起 `data/` 整体不例外，无任何 data 子目录入库） | 新增入库项须再走 ADR，并同时评估是否含真实业务数据 |
 
 ## 最可能错的地方
 
 - **core/ 越界**：把业务模块（如 `frames.py` 有抽帧业务语义）也塞进 core/ —— core/ 判据是「无业务编排的纯工具」，业务层保持拍平。
-- **归档时误动 `_packaged`**：`archive_session.py` 的中间态清单是白名单式硬编码（raw/_dense/_pending/_cover/unmatched），不扫目录、不碰 `_packaged`，避免「顺手归档交付物」。
+- **归档/删除时误动 `_packaged`**：`archive_session.py` 的中间态清单是白名单式硬编码（raw/_dense/_pending/unmatched/audio），不扫目录、不碰 `_packaged`，避免「顺手动交付物」。

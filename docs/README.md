@@ -128,7 +128,7 @@
 | [017](adr/017-hashtag-strategy.md) | hashtag 生成策略 | ✅ accepted（⚠️ **实现曾偏离，12-14 回填**） | **固定 5 格结构，LLM 只填最后一格**：品类词 + 丝绸 + 新加坡 + 马来西亚 + 视频特有词（1 个，差异化不堆属性词）。地域/宽泛词是账号级固定策略，不每条让 LLM 重定；数量上限 5；语言跟随 VO |
 | [018](adr/018-pipeline-orchestration.md) | 串流程编排 | ✅ accepted | **薄批处理脚本 `run_batch.py`**（subprocess 顺序调用 + 人工关口断点，不解析业务/不重试/不决策，修正 ADR-006 决策 2）；**直播列表 AI 驱动浏览器抓取**（先取证后固化）；**封面 1.0 脚本化**（`run_cover.py`）；**错峰定时**每天 1 个、中午/晚上交替；**烧帧 1.0 跳过**；**下载入口双形态**（本地文件 `ingest_local.py` / 直播回放按日期单选）；人工关口 1.0=预选确认+点发布、2.0 减到审计/不介入 |
 | [019](adr/019-chat-analysis-channel-and-failure-semantics.md) | chat_analysis 内容理解通道与单段失败语义 | ✅ accepted | **单段失败/超时 → 丢弃该段 + 告警 + 继续**（不中断整批，防重复会话）；**内容理解 2.0 从开拍 chat 演进到本地 ASR + 云端 LLM（MiniMax）**（口播理解为主，视觉卖点按需保留开拍）|
-| [020](adr/020-directory-structure-and-data-lifecycle.md) | 目录分层与 data 生命周期 | ✅ accepted | `src/liveclip/core/` 收 9 个纯工具、业务层拍平；data 四类生命周期（**持久 ledger 也不入库**（2026-12-10 用户定，含真实 video_id/款号）/ 交付 / 中间默认归档可 --purge / 缓存）；`run_step.py` **保留**为简单步骤薄壳执行器；`archive/poc/` 整体删 |
+| [020](adr/020-directory-structure-and-data-lifecycle.md) | 目录分层与 data 生命周期 | ✅ accepted | `src/liveclip/core/` 收 9 个纯工具、业务层拍平；data 四类生命周期（**持久 ledger 也不入库**（2026-12-10 用户定，含真实 video_id/款号）/ 交付 / 中间默认直删可 --archive / 缓存）；`run_step.py` **保留**为简单步骤薄壳执行器；`archive/poc/` 整体删 |
 | [021](adr/021-effect-feedback-timing.md) | 效果数据回流时机 | ✅ accepted | 后置到批量出片后、不早建；只采 2.0 新流水线的片、不回补 1.0；数据契约字段先定义、取数后做 |
 | [022](adr/022-qa-mechanical-criteria.md) | 质检机械层判据框架 | ✅ accepted | 机械层（确定性判据不调视觉模型）+ 主观层；四档强度；粗阈值只拦极端、实测上调；讲解密度/画面空白复用 A-2/A-1 信号不重算 |
 | [023](adr/023-form-exploration-acceptance.md) | 形态探索型验收口径 | ✅ accepted | 形态用「资产性」验收（可复用模板+差异规则），不进 D-1/D-2/D-3；资产须能拿去复现，否则退化成文档 |
