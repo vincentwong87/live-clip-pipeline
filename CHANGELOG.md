@@ -7,9 +7,8 @@
 - **数据目录治理收编（03，prompt-03-data-dir-governance）**：`Workspace` 补全局 property `assets` / `archive`（ADR-049 / ADR-020）；`archive_session.py` 改 Workspace 派生白名单并补 `audio/`，两场中间态已 move 归档到 `data/archive/<id>/`（`_packaged` 原地保留、`recut/ledger/reports` 未动）；清 `cut.py` / `timeline.py` 两处 spike 死引用；ADR-020 2.1 块补收编说明；新增 `tests/test_workspace.py` / `tests/test_archive_session.py`。
 - **数据目录整改（02，用户拍板）**：`data/` 38G→26G —— 删 `spike/` 12G（实验闭环，结论已进 ADR/RES）+ 4 个空壳目录（raw/segments/clips/unmatched）+ `cache/_cnt_test`；生产账本（ledger）与成片（_packaged/_cover）完好。
 - **回填 ADR-020**：补「按步骤产物清单（14 步→产物→落点）+ spike 生命周期 + recut/assets/archive 归类」（2.1 变更块）。
-
-## 2026-12-27
 - **2.3 收缩 + 3.0 重定位（01，用户定）**：尽快完成 2.3 ⇒ 2.3 只保原 P0 最小集（benchmark 最小闭环 + T69 + 验收补齐 S-2/S-4/S-6/S-7）；原 P1/P2（门禁 / 打分一致性 / 包 B / 包 C / S-3 配置层 / 场次扩充）移出 2.3 延 3.1。**3.0 = 快手回放 → 切片 → 多平台短视频带货**（下载 / 剪辑 / 上传 + 商品搬家待评）；其余不影响该目标的放 3.1 / 4.0。005 spec 升 v0.4。
+- **2.3 plan 配合收缩（02）**：`specs/005/plan.md` 交付包收敛为仅 P0 最小集（benchmark 闭环 + T69 + 验收补齐 S-2/S-4/S-6/S-7）；包 B/C/门禁/打分一致性/S-3/场次扩充标注延 3.1；3.0 定位改写为快手→多平台带货；ADR-052/053 头部标注延 3.1。
 
 ## 2026-12-25
 - **2.3 spec v0.3（01）**：Q-2.3-9 优先级拍板照 §8 执行；Q-2.3-10 定「第二账号有、但 Chrome 单账号限制属技术实现」⇒ S-3 收窄为配置层验证（真实第二账号浏览器登录/切换留 3.0 多账号重点）；§4.5.4 / §5 Out / §6 / §9 同步。快手引入的三点影响（发现下载 / 切片按场→按 sku / 发布）记为 3.0 输入，不进 2.3。

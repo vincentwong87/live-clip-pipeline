@@ -2,6 +2,7 @@
 
 **状态**：proposed
 **日期**：2026-12-25
+**节奏**：2.3 最小集实施（§4.1–4.3 benchmark 闭环，本 ADR 决策 1–6）；⏸ §4.4 门禁 / S-2.3-4 打分一致性 / S-2.3-6 门禁延 3.1（2026-12-27 spec v0.4）
 **关联**：spec [005 §4.1–4.4](../../specs/005-live-clip-pipeline-v23/spec.md) + §6 S-2.3-1~6 ｜ [STD-010](../standards/010-carrier-independence.md)（载体无关，强制）｜ [ADR-046](046-asset-ledger-audit-trail.md)（台账先例：文件不用 sqlite）｜ [ADR-036](036-scoring-ranking-instead-of-gate.md)（打分一致性债）
 
 ## 背景

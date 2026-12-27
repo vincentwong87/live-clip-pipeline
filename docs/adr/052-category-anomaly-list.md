@@ -2,6 +2,7 @@
 
 **状态**：proposed
 **日期**：2026-12-25
+**节奏**：⏸ 延 3.1（2026-12-27 spec v0.4：2.3 收缩为最小集，本包移出 2.3，不影响 3.0 目标）
 **关联**：spec [005 §4.5.1](../../specs/005-live-clip-pipeline-v23/spec.md) + §6 S-2.3-7 ｜ [ADR-049](049-asset-inventory-and-tiering.md)（`category_field` 仅收集档）｜ [ADR-046](046-asset-ledger-audit-trail.md)（台账）｜ [ADR-047](047-candidate-confirm-interaction.md)（apply 闭环）
 
 ## 背景
