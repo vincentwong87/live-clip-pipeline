@@ -21,7 +21,11 @@
     python scripts/apply.py edit 3 --asset-type=asr_mapping --target-word=四经绞罗 --word=四经角踝
     python scripts/apply.py edit 4 --asset-type=selling_class --selling-class=弱·工艺
 
-四态（ADR-047 决策 3）：
+    # 回退已生效变更：只记台账 revert（不改本体，本体回退由 git revert 负责）
+    python scripts/apply.py revert 1
+    python scripts/apply.py revert term:9f2a1b2c
+
+五态（ADR-047 决策 3 + 2.3 S-4 回退演练）：
 
 | 命令 | 语义 | 台账 | 本体 STD-005 |
 |---|---|---|---|
@@ -29,6 +33,7 @@
 | ``confirm <id>`` | 确认生效 | append ``confirm`` | 原子改（加行 / 加错词 / 改分类） |
 | ``reject <id>`` | 拒绝（不是删除） | append ``reject`` | 不动 |
 | ``edit <id> --...`` | 改后生效 | append ``edit`` | 原子改（用修改后的值） |
+| ``revert <id>`` | 撤销已生效变更（纯审计） | append ``revert`` | 不动（本体回退用 ``git revert``） |
 
 **改本体的原则**：只做行级/单元格级精确修改（锚定正词文本），其余部分逐字不变；
 改后先用生产解析器（``liveclip.glossary``）在临时文件上校验通过，再原子替换本体。
@@ -57,6 +62,7 @@ from liveclip.assets.ledger import (
     ledger_path,
     make_record,
     normalize_word,
+    now_iso,
     read_records,
 )
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
@@ -701,7 +707,7 @@ def _cmd_reject(args: argparse.Namespace) -> int:
     if any(record.action in ("confirm", "edit") for record in same):
         raise ApplyError(
             f"候选 {full_fp} 已生效（台账有 confirm/edit 记录），reject 不改本体；"
-            "如需撤销请用 git revert + 台账 revert 记录"
+            "如需撤销请用 `apply.py revert <id>` 记台账 + git revert 回退本体"
         )
     if any(record.action == "reject" for record in same):
         print(f"已拒绝，无需重复：{word}（未改本体、未记账）")
@@ -725,6 +731,72 @@ def _cmd_reject(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"⚠️ 候选清单状态回写失败（台账已记录）：{exc}", file=sys.stderr)
     print(f"✅ 已拒绝：{word}（台账 → {ledger_path(root)}）")
+    return EXIT_OK
+
+
+def _cmd_revert(args: argparse.Namespace) -> int:
+    """回退已生效变更的审计记录：只 append 台账 revert，**不改本体**（本体回退用 git revert）。"""
+    root: Path = args.root
+    word = ""
+    try:
+        res = _resolve_candidate(root, getattr(args, "session", None), str(args.id))
+    except _CandidateNotFound as exc:
+        # 候选清单重跑后可能已不含该词：完整 candidate_id 仍可按台账回退（同 confirm 兜底）
+        if ":" not in exc.ref:
+            raise
+        asset_type, fp_part = exc.ref.split(":", 1)
+        if asset_type not in ASSET_TYPES or not fp_part:
+            raise
+        full_fp = f"{asset_type}:{fp_part}"
+    else:
+        cand = res.candidate
+        asset_type = str(cand.get("asset_type", "") or "")
+        if asset_type not in ASSET_TYPES:
+            raise ApplyError(f"候选 asset_type 非法：{asset_type!r}")
+        word = normalize_word(str(cand.get("word", "") or ""))
+        raw_fp = str(cand.get("fingerprint", "") or "")
+        if ":" in raw_fp:
+            full_fp = raw_fp
+        elif raw_fp:
+            full_fp = f"{asset_type}:{raw_fp}"
+        elif word:
+            full_fp = f"{asset_type}:{content_fingerprint(word)}"
+        else:
+            raise ApplyError("候选词面为空且无指纹，无法回退")
+
+    records = read_records(ledger_path(root))
+    same = [
+        record
+        for record in records
+        if record.asset_type == asset_type and record.fingerprint == full_fp
+    ]
+    effective = [record for record in same if record.action in ("confirm", "edit")]
+    if not effective:
+        who = f"{word}（{full_fp}）" if word else full_fp
+        raise ApplyError(f"无已生效变更可回退：{who} 在台账无 confirm/edit 记录")
+    if same[-1].action == "revert":
+        print(f"已回退，无需重复：{word or effective[-1].word}（{full_fp}）（未改本体、未记账）")
+        return EXIT_OK
+
+    prev = effective[-1]
+    word = prev.word or word
+    summary = prev.semantic.strip() or word
+    ts = now_iso()
+    record = make_record(
+        asset_type=asset_type,
+        word=word,
+        action="revert",
+        semantic=f"撤销变更：{summary}",
+        evidence=f"revert 于 {ts}",
+        confirmed_by=CONFIRMED_BY,
+        changed_file=prev.changed_file or GLOSSARY_REL,
+        fingerprint=full_fp,
+        ts=ts,
+    )
+    print(f"将记台账（revert）：{word}（{full_fp}）—— 不改本体")
+    append_record(ledger_path(root), record)
+    print("✅ 台账已记 revert。本体回退请用 git revert（改动的 commit）")
+    print(f"   台账 → {ledger_path(root)}")
     return EXIT_OK
 
 
@@ -778,6 +850,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="selling_class 的新卖点分类（值域见 STD-005 SELLING_POINT_CLASSES）",
     )
+
+    p_revert = sub.add_parser(
+        "revert",
+        help="回退已生效变更：只记台账 revert（不改本体，本体回退用 git revert）",
+    )
+    p_revert.add_argument("id", help="短序号 / candidate_id / 词面")
+    p_revert.add_argument("--session", default=None, help="场次 ID（默认最近一个）")
     return parser
 
 
@@ -793,6 +872,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_reject(args)
         if args.command == "edit":
             return _cmd_apply(args, "edit")
+        if args.command == "revert":
+            return _cmd_revert(args)
     except (ApplyError, LedgerError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return EXIT_FAILED
