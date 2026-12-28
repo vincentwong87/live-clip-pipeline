@@ -91,7 +91,16 @@ _L4_NEGATIVE_GROUP_RE = re.compile(r"group(\d+)")
 
 #: CSV 列定义（display 列 + 各层标注列）
 _CSV_DISPLAY_COLUMNS: dict[str, tuple[str, ...]] = {
-    "L1": ("group_id", "final_score", "verdict", "duration", "group_range", "strong_hits", "transcript", "video_description"),
+    "L1": (
+        "group_id",
+        "final_score",
+        "verdict",
+        "duration",
+        "group_range",
+        "strong_hits",
+        "transcript",
+        "video_description",
+    ),
     "L3": ("word", "count"),
     "L2": ("group_id", "title", "description", "selling", "hashtags"),
     "L4": (

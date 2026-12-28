@@ -10,6 +10,7 @@
     uv run python scripts/describe_groups.py --session 7719888801599179541
     uv run python scripts/describe_groups.py --all --dry-run
 """
+
 from __future__ import annotations
 
 import argparse
@@ -18,8 +19,9 @@ import json
 import sys
 import tempfile
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from liveclip.core.ffmpeg import run_ffmpeg
 from liveclip.core.probe import probe
@@ -41,7 +43,7 @@ PROMPT = (
 )
 
 
-def _read_json(path: Path):
+def _read_json(path: Path) -> Any:
     if not path.is_file():
         return None
     try:
@@ -74,14 +76,14 @@ def _extract_frames(mp4: Path, n: int, dur: float) -> list[Path]:
     return sorted(tmp.glob("f_*.jpg"))[:n]
 
 
-def _describe(mp4: Path) -> tuple[str, dict]:
+def _describe(mp4: Path) -> tuple[str, dict[str, Any]]:
     info = probe(mp4)
     if info.duration_seconds <= 0:
         return "", {"error": "no_duration"}
     frames = _extract_frames(mp4, FRAMES, info.duration_seconds)
     if not frames:
         return "", {"error": "no_frames"}
-    parts: list[dict] = [{"type": "text", "text": PROMPT}]
+    parts: list[dict[str, Any]] = [{"type": "text", "text": PROMPT}]
     parts += [{"type": "image_url", "image_url": {"url": _b64(f)}} for f in frames]
     content, usage = call_llm_with_usage(
         parts,
@@ -100,12 +102,16 @@ def _all_groups(sid: str) -> list[int]:
     return sorted(out)
 
 
-def _existing(sid: str) -> dict[str, dict]:
-    out: dict[str, dict] = {}
+def _existing(sid: str) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
     m = _read_json(DATA / sid / "match" / "match_result.json")
     if isinstance(m, dict):
         for g in m.get("groups") or []:
-            if isinstance(g, dict) and isinstance(g.get("group_id"), int) and g.get("video_description"):
+            if (
+                isinstance(g, dict)
+                and isinstance(g.get("group_id"), int)
+                and g.get("video_description")
+            ):
                 out[str(g["group_id"])] = {
                     "video_description": g["video_description"],
                     "source": "match",
@@ -118,10 +124,10 @@ def _existing(sid: str) -> dict[str, dict]:
     return out
 
 
-def _write(sid: str, groups: dict[str, dict]) -> None:
+def _write(sid: str, groups: dict[str, dict[str, Any]]) -> None:
     out_path = DATA / sid / "scoring" / "group_descriptions.json"
     payload = {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "model": MODEL,
         "frames_per_group": FRAMES,
         "groups": groups,

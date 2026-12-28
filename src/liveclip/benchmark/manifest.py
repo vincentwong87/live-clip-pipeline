@@ -192,9 +192,7 @@ def _parse_manifest(payload: Any, path: Path) -> Manifest:
                 raise ManifestError(
                     f"manifest 版本 {version} 的 session snapshot 必须是字符串或 null：{path}"
                 )
-            sessions.append(
-                SessionEntry(**fields, style=style or None, snapshot=snapshot or None)
-            )
+            sessions.append(SessionEntry(**fields, style=style or None, snapshot=snapshot or None))
         versions.append(
             VersionEntry(
                 version=version,

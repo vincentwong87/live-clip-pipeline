@@ -8,19 +8,21 @@ ASR 原句 —— 比 ``strong_hits``（词库命中）更完整，不受词库�
     uv run python scripts/extract_group_transcripts.py --session 7719888801599179541
     uv run python scripts/extract_group_transcripts.py --all
 """
+
 from __future__ import annotations
 
 import argparse
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 
 
-def _read_json(path: Path):
+def _read_json(path: Path) -> Any:
     if not path.is_file():
         return None
     try:
@@ -29,7 +31,7 @@ def _read_json(path: Path):
         return None
 
 
-def _group_transcripts(sid: str) -> dict[str, dict] | None:
+def _group_transcripts(sid: str) -> dict[str, dict[str, Any]] | None:
     t = _read_json(DATA / "sessions" / sid / "segments" / "transcript.json")
     if not isinstance(t, dict):
         return None
@@ -40,7 +42,7 @@ def _group_transcripts(sid: str) -> dict[str, dict] | None:
     if not isinstance(q, dict):
         return None
 
-    out: dict[str, dict] = {}
+    out: dict[str, dict[str, Any]] = {}
     for g in q.get("scores") or []:
         gid = g.get("group_id")
         rng = g.get("group_range")
@@ -85,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         out_path = DATA / "recut" / sid / "scoring" / "group_transcripts.json"
         payload = {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
             "source": f"data/sessions/{sid}/segments/transcript.json",
             "groups": groups,
         }
