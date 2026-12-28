@@ -1918,7 +1918,8 @@ class OrphanGroup:
 class TermFix:
     """一次术语纠错的留痕（N-13：被改的东西必须看得见）。
 
-    :param field: 被纠错的字段（``title`` / ``description`` / ``hashtags``）
+    :param field: 被纠错的字段（``title`` / ``description`` / ``hashtag`` /
+        ``basis[<i>].claim``）
     :param wrong: 错词
     :param right: 正词
     :param count: 出现次数
@@ -2989,6 +2990,9 @@ def apply_term_fixes(
     """对多个字段逐个过词表层纠错，返回纠正结果与**留痕**。
 
     :param fields: ``{字段名: 文本}``
+
+    ⚠️ 调用方 ``subcopy`` 把 ``title`` / ``description`` / ``hashtag`` 与
+    每条 ``basis[i].claim`` 都传进来（claim 同样可能照抄 ASR 错字）。
     :return: ``(纠正后的字段字典, (TermFix, ...))``
 
     ⚠️ **不静默改**（N-13）—— 每处纠正都留一条 :class:`TermFix`，
