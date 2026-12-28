@@ -54,6 +54,7 @@ from liveclip.benchmark.manifest import (
     version_dir_path,
 )
 from liveclip.benchmark.report import render_report
+from liveclip.benchmark.snapshot import snapshot_session
 from liveclip.core.config import ConfigError
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK
 
@@ -125,6 +126,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_report = sub.add_parser("report", help="只读重渲染已有指标 json 为 md")
     _add_root(p_report)
     p_report.add_argument("--version", required=True, help="benchmark 版本（如 v1）")
+
+    p_snapshot = sub.add_parser("snapshot", help="复制评测输入快照，使 benchmark 自包含（ADR-055）")
+    _add_root(p_snapshot)
+    p_snapshot.add_argument("--version", required=True, help="benchmark 版本（如 v1）")
+    p_snapshot.add_argument(
+        "--skip-video",
+        action="store_true",
+        help="只快照 json，跳过 L4 成片 mp4（磁盘紧张时；L4 复核能力随之失去）",
+    )
     return parser
 
 
@@ -230,6 +240,31 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_snapshot(args: argparse.Namespace) -> int:
+    manifest = load_manifest(args.root)
+    entry = manifest.get(args.version)
+    if entry is None:
+        print(f"错误：manifest 里没有版本 {args.version}", file=sys.stderr)
+        return EXIT_FAILED
+    version_dir = version_dir_path(args.root, args.version)
+    for sess in entry.sessions:
+        sid = sess.session_id
+        recut_dir = args.root / "recut" / sid
+        session_dir = args.root / "sessions" / sid
+        result = snapshot_session(
+            version_dir,
+            sid,
+            recut_dir=recut_dir,
+            session_dir=session_dir,
+            skip_video=args.skip_video,
+        )
+        print(
+            f"已快照 {sid}：json {result['json']} 个 / 视频 {result['video']} 个 / 源缺失 {result['missing']} 个"
+        )
+    print(f"快照目录: {(version_dir / 'snapshot').as_posix()}")
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -241,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_run(args)
         if args.command == "report":
             return _cmd_report(args)
+        if args.command == "snapshot":
+            return _cmd_snapshot(args)
     except (ManifestError, GoldError, EvalError, ConfigError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return EXIT_FAILED

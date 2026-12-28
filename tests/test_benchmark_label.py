@@ -123,6 +123,9 @@ def test_write_gold_multi_session_requires_session_id(tmp_path: Path) -> None:
 
 
 def test_parse_l1_input() -> None:
+    assert parse_l1_input("1") == L1Answer(kind="record", keep="keep", tier="推荐")
+    assert parse_l1_input("2") == L1Answer(kind="record", keep="keep", tier="可用")
+    assert parse_l1_input("3") == L1Answer(kind="record", keep="keep", tier="不要")
     assert parse_l1_input("k1") == L1Answer(kind="record", keep="keep", tier="推荐")
     assert parse_l1_input("k2") == L1Answer(kind="record", keep="keep", tier="可用")
     assert parse_l1_input("k3") == L1Answer(kind="record", keep="keep", tier="不要")

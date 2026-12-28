@@ -74,6 +74,8 @@ class SessionEntry:
     :param gold: 该版本下本场 gold 目录（``data/benchmark/<version>/gold/<id>/``）
     :param style: 剪辑风格（ADR-054 决策 3：style 一等公民，diff 仅同风格可比）；
         旧版本 manifest 无此字段 ⇒ ``None``
+    :param snapshot: 输入快照目录（ADR-055；``data/benchmark/<version>/snapshot/<id>/``）；
+        旧版本 manifest 无此字段 ⇒ ``None``
     """
 
     session_id: str
@@ -81,6 +83,7 @@ class SessionEntry:
     recut: str
     gold: str
     style: str | None = None
+    snapshot: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -89,6 +92,7 @@ class SessionEntry:
             "recut": self.recut,
             "gold": self.gold,
             "style": self.style,
+            "snapshot": self.snapshot,
         }
 
 
@@ -183,7 +187,14 @@ def _parse_manifest(payload: Any, path: Path) -> Manifest:
                 raise ManifestError(
                     f"manifest 版本 {version} 的 session style 必须是字符串或 null：{path}"
                 )
-            sessions.append(SessionEntry(**fields, style=style or None))
+            snapshot = rs.get("snapshot")
+            if snapshot is not None and not isinstance(snapshot, str):
+                raise ManifestError(
+                    f"manifest 版本 {version} 的 session snapshot 必须是字符串或 null：{path}"
+                )
+            sessions.append(
+                SessionEntry(**fields, style=style or None, snapshot=snapshot or None)
+            )
         versions.append(
             VersionEntry(
                 version=version,
@@ -260,6 +271,8 @@ def add_version(
     for sid in ids:
         gold_dir = version_dir_path(root, version) / "gold" / sid
         gold_dir.mkdir(parents=True, exist_ok=True)
+        snap_dir = version_dir_path(root, version) / "snapshot" / sid
+        snap_dir.mkdir(parents=True, exist_ok=True)
         entries.append(
             SessionEntry(
                 session_id=sid,
@@ -267,6 +280,7 @@ def add_version(
                 recut=(root / "recut" / sid).as_posix(),
                 gold=gold_dir.as_posix() + "/",
                 style=style,
+                snapshot=snap_dir.as_posix() + "/",
             )
         )
 

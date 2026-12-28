@@ -215,6 +215,12 @@ def _safe_json(path: Path) -> Any | None:
         return None
 
 
+def _prefer_snapshot(snap_dir: Path, prod: Path, rel: str) -> Path:
+    """快照优先（ADR-055）：``snap_dir/rel`` 存在则用它，否则回退生产产物 ``prod``。"""
+    snap = snap_dir / rel
+    return snap if snap.is_file() else prod
+
+
 def _as_int(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
@@ -842,23 +848,44 @@ def run_eval(
         sid = sess.session_id
         session_dir = root / "sessions" / sid
         recut_dir = root / "recut" / sid
+        snap_dir = version_dir / "snapshot" / sid
 
         gold_l1 = load_gold(version_dir, "L1", sid)
         gold_l3 = load_gold(version_dir, "L3", sid)
         gold_l2 = load_gold(version_dir, "L2", sid)
 
-        score_payload = _safe_json(recut_dir / "scoring" / "quality_score.json")
+        score_payload = _safe_json(
+            _prefer_snapshot(
+                snap_dir, recut_dir / "scoring" / "quality_score.json", "scoring/quality_score.json"
+            )
+        )
         scores = score_payload.get("scores") if isinstance(score_payload, dict) else None
         if not isinstance(scores, list):
             scores = None
-        unmatched = _safe_json(recut_dir / "scoring" / "unmatched_words.json")
-        match_payload = _safe_json(recut_dir / "match" / "match_result.json")
+        unmatched = _safe_json(
+            _prefer_snapshot(
+                snap_dir, recut_dir / "scoring" / "unmatched_words.json", "scoring/unmatched_words.json"
+            )
+        )
+        match_payload = _safe_json(
+            _prefer_snapshot(
+                snap_dir, recut_dir / "match" / "match_result.json", "match/match_result.json"
+            )
+        )
         if not isinstance(match_payload, dict):
             match_payload = None
-        trim_payload = _safe_json(recut_dir / "trimmed" / "trim_report.json")
+        trim_payload = _safe_json(
+            _prefer_snapshot(
+                snap_dir, recut_dir / "trimmed" / "trim_report.json", "trimmed/trim_report.json"
+            )
+        )
         if not isinstance(trim_payload, dict):
             trim_payload = None
-        checklist_payload = _safe_json(recut_dir / "quality_checklist.json")
+        checklist_payload = _safe_json(
+            _prefer_snapshot(
+                snap_dir, recut_dir / "quality_checklist.json", "quality_checklist.json"
+            )
+        )
         if not isinstance(checklist_payload, dict):
             checklist_payload = None
 
@@ -866,7 +893,7 @@ def run_eval(
             notes.append(f"{sid}: 缺少 scoring/quality_score.json ⇒ 选片排序指标为 None")
         if match_payload is None:
             notes.append(f"{sid}: 缺少 match/match_result.json ⇒ 候选集/Top-k 指标为 None")
-        if gold_l2 and l2_copy_source(session_dir, recut_dir) is None:
+        if gold_l2 and l2_copy_source(session_dir, recut_dir) is None and not (snap_dir / "copy.json").is_file():
             notes.append(f"{sid}: 有 L2 gold 但未找到文案产物（copy.json）")
 
         sessions_out.append(

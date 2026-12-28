@@ -164,6 +164,8 @@
 | [052](adr/052-category-anomaly-list.md) | 品类/属性异常清单（收集 + 归因二分） | 🟡 proposed（⏸ 延 3.1） | 2.1 包 B 收口：cover 旁挂收集异常三类（字段缺失/低置信/4 档不适配）+ 归因二分（框架缺 vs 执行错），每场异常清单 + git 留档可回退，不自动改框架 |
 | [053](adr/053-expression-assetization.md) | 表达资产化 + 每场候选清单（改表达不改代码） | 🟡 proposed（⏸ 延 3.1） | 2.1 包 C 收口：钩子/标题句式/话题词从 prompt 抽到 config（与开场词表同机制）；每场候选清单复用 apply 闭环（asset_type=expression）；不自动调权 |
 | [054](adr/054-gold-layering-and-gating.md) | gold 分层定稿 + 门禁 warning 形态 | 🟡 proposed | 2.3 交付升级：分层轴改「修改点」定为四层（选片/词库/表达/精剪对错）；精剪层对错人标、好坏走 LLM；style 一等公民；门禁 warning（改参数必跑不阻断）；反例策略（L4 主动构造） |
+| [055](adr/055-benchmark-input-snapshot-self-contained.md) | benchmark 输入快照自包含（gold 评测不依赖生产目录） | 🟡 proposed | 评测/复核依赖的生产产物（quality_score/unmatched_words/match/trim_report/quality_checklist/copy.json + L4 成片 mp4）快照进 `version_dir/snapshot/<sid>/`；eval 读快照优先、回退生产；新增 `benchmark snapshot` 命令（`--skip-video` 降级）；manifest `SessionEntry` 加 `snapshot` 字段 |
+| [056](adr/056-benchmark-code-data-separation.md) | benchmark 代码/数据分离（代码公开、gold 数据私有） | 🟡 proposed | 代码可公开、gold 标注结果（口播/画面/话术/肖像）不公开；`data/benchmark/` 作独立 private git 仓库版本化 gold+manifest+基线+快照 json（<500K），主仓库 `data/*` 继续 ignore 保证数据零混入 public 仓；L4 成片 mp4 不进任何 git |
 ## 特性文档
 
 | 文件 | 内容 |

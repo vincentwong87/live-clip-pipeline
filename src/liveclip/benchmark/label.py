@@ -77,7 +77,7 @@ L1_TIERS: tuple[str, ...] = ("推荐", "可用", "不要")
 L3_DECISIONS: tuple[str, ...] = ("收", "不收")
 L2_USABLE: tuple[str, ...] = ("可用", "需改", "不可用")
 L2_FIELDS: tuple[str, ...] = ("title_usable", "desc_usable", "selling_usable")
-L2_ISSUE_TAGS: tuple[str, ...] = ("错字", "夸大", "与画面不符", "卖点不成立")
+L2_ISSUE_TAGS: tuple[str, ...] = ("错字", "夸大", "与画面不符", "卖点不成立", "逻辑性")
 L4_SELLING_COMPLETE: tuple[str, ...] = ("完整", "部分", "缺失")
 L4_BOOL_FIELDS: tuple[str, ...] = ("no_chitchat", "no_wrong_style", "no_overlap")
 L4_VERDICTS: tuple[str, ...] = ("对", "错")
@@ -91,7 +91,7 @@ _L4_NEGATIVE_GROUP_RE = re.compile(r"group(\d+)")
 
 #: CSV 列定义（display 列 + 各层标注列）
 _CSV_DISPLAY_COLUMNS: dict[str, tuple[str, ...]] = {
-    "L1": ("group_id", "final_score", "verdict", "duration", "group_range"),
+    "L1": ("group_id", "final_score", "verdict", "duration", "group_range", "strong_hits", "transcript", "video_description"),
     "L3": ("word", "count"),
     "L2": ("group_id", "title", "description", "selling", "hashtags"),
     "L4": (
@@ -115,7 +115,7 @@ _CSV_COMMENTS: dict[str, str] = {
     "L3": "# decision∈收/不收；correct_word 仅 收 时填（空=同 word）；asr_wrong∈y/n",
     "L2": (
         "# title_usable/desc_usable/selling_usable∈可用/需改/不可用；"
-        "issues 逗号分隔（错字/夸大/与画面不符/卖点不成立）"
+        "issues 逗号分隔（错字/夸大/与画面不符/卖点不成立/逻辑性）"
     ),
     "L4": (
         "# selling_complete∈完整/部分/缺失；"
@@ -350,6 +350,8 @@ def l2_copy_source(session_dir: Path, recut_dir: Path) -> Path | None:
 def _l1_items(recut_dir: Path) -> tuple[list[LabelItem], str]:
     path = recut_dir / "scoring" / "quality_score.json"
     payload = _read_json_lenient(path)
+    desc_map = _group_descriptions(recut_dir)
+    transcript_map = _group_transcripts(recut_dir)
     rows = payload.get("scores") if isinstance(payload, dict) else None
     items: list[LabelItem] = []
     if isinstance(rows, list):
@@ -368,6 +370,7 @@ def _l1_items(recut_dir: Path) -> tuple[list[LabelItem], str]:
         scored.sort(key=lambda t: (-t[0], t[1]))
         for final, gid, row in scored:
             duration = row.get("duration", row.get("dense_estimate_seconds", ""))
+            strong = " / ".join(str(w) for w in row.get("strong_hits", []) or [])
             items.append(
                 LabelItem(
                     key=str(gid),
@@ -377,11 +380,53 @@ def _l1_items(recut_dir: Path) -> tuple[list[LabelItem], str]:
                         ("verdict", str(row.get("verdict", ""))),
                         ("duration", f"{duration}s"),
                         ("group_range", str(row.get("group_range", ""))),
+                        ("strong_hits", strong),
+                        ("transcript", transcript_map.get(str(gid), "")),
+                        ("video_description", desc_map.get(str(gid), "")),
                     ),
                     payload={"group_id": gid},
                 )
             )
     return items, path.as_posix()
+
+
+def _group_descriptions(recut_dir: Path) -> dict[str, str]:
+    """读 ``scoring/group_descriptions.json`` 的画面描述，返回 ``{group_id: 描述}``。
+
+    该文件由 ``scripts/describe_groups.py`` 生成（match 已有描述 + 逐组补全），
+    供 L1 选片标注回显画面内容、辅助独立判断。
+    """
+    payload = _read_json_lenient(recut_dir / "scoring" / "group_descriptions.json")
+    if not isinstance(payload, dict):
+        return {}
+    groups = payload.get("groups")
+    if not isinstance(groups, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in groups.items():
+        if isinstance(v, dict) and v.get("video_description"):
+            out[str(k)] = str(v["video_description"])
+    return out
+
+
+def _group_transcripts(recut_dir: Path) -> dict[str, str]:
+    """读 ``scoring/group_transcripts.json`` 的 ASR 口播原句，返回 ``{group_id: 转写}``。
+
+    该文件由 ``scripts/extract_group_transcripts.py`` 生成（transcript.json 按
+    group_range 区间对齐取句），供 L1 标注回显口播原文 —— 比 strong_hits
+    更完整、不依赖词库匹配准确率。
+    """
+    payload = _read_json_lenient(recut_dir / "scoring" / "group_transcripts.json")
+    if not isinstance(payload, dict):
+        return {}
+    groups = payload.get("groups")
+    if not isinstance(groups, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in groups.items():
+        if isinstance(v, dict) and v.get("transcript"):
+            out[str(k)] = str(v["transcript"])
+    return out
 
 
 def _l3_items(recut_dir: Path) -> tuple[list[LabelItem], str]:
@@ -601,7 +646,8 @@ _L1_KEEP_TIER = {"1": "推荐", "2": "可用", "3": "不要"}
 def parse_l1_input(line: str) -> L1Answer | None:
     """解析 L1 单行输入。
 
-    - ``k1`` / ``k2`` / ``k3``（或 ``keep 1``…）→ 保留 + tier 推荐/可用/不要
+    - ``1`` / ``2`` / ``3`` → 保留 + tier 推荐/可用/不要（**快捷**）
+    - ``k1`` / ``k2`` / ``k3``（或 ``keep 1``…）→ 保留 + tier 推荐/可用/不要（兼容旧）
     - ``k`` / ``keep`` → 保留 + tier 默认可用
     - ``d`` / ``drop`` → 丢弃（tier=不要）
     - ``s`` / ``skip`` / 空行 → 跳过（不写 gold）
@@ -613,6 +659,8 @@ def parse_l1_input(line: str) -> L1Answer | None:
         return L1Answer(kind="skip")
     if text in ("q", "quit", "exit"):
         return L1Answer(kind="quit")
+    if text in _L1_KEEP_TIER:
+        return L1Answer(kind="record", keep="keep", tier=_L1_KEEP_TIER[text])
     if text in ("d", "drop"):
         return L1Answer(kind="record", keep="drop", tier="不要")
     if text in ("k", "keep"):
@@ -762,6 +810,23 @@ def _fmt_fields(fields: tuple[tuple[str, str], ...]) -> str:
     return " | ".join(f"{k}={v}" for k, v in fields)
 
 
+#: 交互回显里单独换行展示的长字段（其余字段走 _fmt_fields 单行）
+_LONG_DISPLAY_KEYS = ("transcript", "video_description")
+_LONG_DISPLAY_LABELS = {"transcript": "口播", "video_description": "画面"}
+
+
+def _render_display(item: LabelItem) -> str:
+    """渲染一条待标项的交互回显：短字段一行，长字段（口播/画面）单独换行。"""
+    m = dict(item.display)
+    short = _fmt_fields(tuple((k, v) for k, v in item.display if k not in _LONG_DISPLAY_KEYS))
+    lines = [short]
+    for key in _LONG_DISPLAY_KEYS:
+        val = m.get(key, "")
+        if val:
+            lines.append(f"    {_LONG_DISPLAY_LABELS[key]}: {val}")
+    return "\n".join(lines)
+
+
 def _label_l1(
     reader: Callable[[str], str],
     print_fn: Callable[[str], None],
@@ -769,7 +834,7 @@ def _label_l1(
 ) -> tuple[str, dict[str, Any] | None]:
     """问一条 L1；返回 (kind, row 片段)。"""
     while True:
-        line = reader("  [k1=保留·推荐 k2=保留·可用 k3=保留·不要 d=丢弃 s=跳过 q=退出] > ")
+        line = reader("  [1=推荐 2=可用 3=不要 d=丢弃 s=跳过 q=退出] > ")
         ans = parse_l1_input(line)
         if ans is None:
             print_fn("  未识别，请重试")
@@ -831,7 +896,7 @@ def _label_l2(
                 return val, None
             record[field] = val
             break
-    issues_line = reader("  issues（逗号分隔：错字/夸大/与画面不符/卖点不成立，可空）> ")
+    issues_line = reader("  issues（逗号分隔：错字/夸大/与画面不符/卖点不成立/逻辑性，可空）> ")
     record["issues"] = parse_issues(issues_line)
     return "record", record
 
@@ -943,7 +1008,7 @@ def label_session(
     newly = 0
     quit_now = False
     for idx, item in enumerate(pending, start=1):
-        flush(f"[{idx}/{len(pending)}] {_fmt_fields(item.display)}")
+        flush(f"[{idx}/{len(pending)}] {_render_display(item)}")
         try:
             if layer == "L1":
                 kind, fragment = _label_l1(reader, flush, item)
