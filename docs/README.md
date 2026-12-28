@@ -179,6 +179,7 @@
 | [specs/003-live-clip-pipeline-v21/plan.md](../specs/003-live-clip-pipeline-v21/plan.md) | 2.1 架构与实施（how）—— 收尾中：底座 / 包 A / 包 D / 包 E / B-1~B-5 已实现并验收；包 B/C 延 2.1.x |
 | [specs/005-live-clip-pipeline-v23/spec.md](../specs/005-live-clip-pipeline-v23/spec.md) | **2.3 需求草案 v0.5**（2026-12-27 晚，交付标准升级）—— 2.3 = benchmark 最小闭环 + **gold 四层真标**（选片 / 词库 / 表达 / **精剪对错**，按修改点分层）+ **门禁 warning 形态**（改参数必跑、留档、不阻断；阈值阻断延 3.1）+ T69 + 验收补齐（S-2·S-4·S-7）；**S-6 延 3.0**；**延 3.1**：打分一致性 / 包 B / 包 C / S-3 / 场次扩充；**3.0 = 快手回放 → 切片 → 多平台短视频带货（下载 / 剪辑 / 上传 + 商品搬家待评）** |
 | [specs/005-live-clip-pipeline-v23/plan.md](../specs/005-live-clip-pipeline-v23/plan.md) | 2.3 架构与实施（how）—— 设计中（02，2026-12-25）：benchmark 评测体系（ADR-051）+ 包 B/C（ADR-052/053）+ T69 口径对齐 + 验收补齐 |
+| [specs/006-live-clip-pipeline-v24/spec.md](../specs/006-live-clip-pipeline-v24/spec.md) | **2.4 需求草案 v0.1**（2026-12-28）—— 3.0 前插「用尺子修质量」：选片归因（三选一：cap / gold 口径 / 打分，先归因后修）+ 词库补词清洗（141 收未入库 / 71 不收含 20 错字）+ 文案可用率（54.5%→提案 ≥0.70）+ 反例补齐（L4 混款·重叠 / L2 编造）；**不动架构、不扩平台**；时间盒 12-29 收尾、12-30 进 3.0 |
 | [RELEASE_NOTES.md](../RELEASE_NOTES.md) | **版本级摘要** —— 1.0 / 2.0 / 2.1（收尾）各发布了什么、修了什么、已知问题（面向使用者） |
 | [CHANGELOG.md](../CHANGELOG.md) | 改了什么（一行一条，按日） |
 
