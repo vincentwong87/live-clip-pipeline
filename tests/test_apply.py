@@ -299,7 +299,14 @@ def test_edit_asr_mapping_appends_token_to_target_row_only(sandbox: _Sandbox) ->
     assert len(changed) == 1
     old_line, new_line = changed[0]
     assert old_line.startswith("| **四经绞罗** |")
-    assert new_line == old_line.replace("`四经角罗`|", "`四经角罗` `测试错词甲`|", 1)
+    # 只改「常见 ASR 错词」单元格：其余单元格逐字不变，错词追加在既有 token 之后
+    # （不写死该行原有错词列内容 —— 词库增删错词不应让测试变红）
+    old_cells = old_line.split("|")
+    new_cells = new_line.split("|")
+    assert new_cells[:4] == old_cells[:4]
+    assert new_cells[5:] == old_cells[5:]
+    trail = old_cells[4][len(old_cells[4].rstrip()) :]
+    assert new_cells[4] == f"{old_cells[4].rstrip()} `测试错词甲`{trail}"
     assert "`测试错词甲`" in new_line
 
     fp = content_fingerprint("测试错词甲")
