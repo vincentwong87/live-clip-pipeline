@@ -527,3 +527,144 @@ def test_csv_import_l4_and_bad_values(tmp_path: Path) -> None:
     assert rows[7]["verdict"] == "对"
     assert rows[1007]["selling_complete"] == "缺失"
     assert rows[1007]["no_chitchat"] is False
+
+
+def test_csv_export_import_l1_roundtrip_and_bad_values(tmp_path: Path) -> None:
+    from liveclip.benchmark.label import export_items_csv, import_gold_csv
+
+    recut = tmp_path / "recut" / "s1"
+    _write_json(
+        recut / "scoring" / "quality_score.json",
+        {
+            "scores": [
+                {
+                    "group_id": 7,
+                    "final_score": 88.5,
+                    "verdict": "可用",
+                    "duration": 30.0,
+                    "group_range": "10-40",
+                    "strong_hits": ["真丝"],
+                },
+                {"group_id": 8, "final_score": 60.0, "verdict": "可用"},
+                {"group_id": 9, "final_score": 50.0, "verdict": "可用"},
+                {"group_id": 10, "final_score": 40.0, "verdict": "可用"},
+                {"group_id": 11, "final_score": 30.0, "verdict": "可用"},
+            ]
+        },
+    )
+    version_dir = tmp_path / "benchmark" / "v1"
+    csv_path = tmp_path / "l1.csv"
+
+    assert export_items_csv(version_dir, "L1", "s1", csv_path) == 5
+    raw = csv_path.read_text(encoding="utf-8-sig").splitlines()
+    assert raw[0].startswith("#") and "keep" in raw[0]
+    assert raw[1].endswith("keep,tier")
+
+    def fill(row: dict[str, str]) -> dict[str, str]:
+        gid = row["group_id"]
+        if gid == "7":
+            return {"keep": "保留", "tier": "推荐"}
+        if gid == "8":
+            return {"keep": "DROP", "tier": ""}
+        if gid == "9":
+            return {"keep": "k", "tier": ""}
+        if gid == "10":
+            return {"keep": "maybe", "tier": ""}
+        return {"keep": "d", "tier": "乱写"}
+
+    _fill_csv_rows(csv_path, fill)
+    result = import_gold_csv(version_dir, "L1", "s1", csv_path)
+    assert result.imported == 3
+    assert result.skipped_empty == 0
+    assert len(result.errors) == 2
+    assert any("keep 非法" in e for e in result.errors)
+    assert any("tier 非法" in e for e in result.errors)
+    rows = {r["group_id"]: r for r in load_gold(version_dir, "L1", "s1")}
+    assert rows[7]["keep"] == "keep" and rows[7]["tier"] == "推荐"
+    assert rows[8]["keep"] == "drop" and rows[8]["tier"] == "不要"
+    assert rows[9]["keep"] == "keep" and rows[9]["tier"] == "可用"
+    assert 10 not in rows and 11 not in rows
+    assert all(r["annotator"] == "csv" and r["annotated_at"] for r in rows.values())
+
+
+def test_csv_export_import_l2_roundtrip_and_bad_values(tmp_path: Path) -> None:
+    from liveclip.benchmark.label import export_items_csv, import_gold_csv
+
+    recut = tmp_path / "recut" / "s1"
+    _write_json(
+        recut / "match" / "copy.json",
+        [
+            {
+                "style_index": 1,
+                "title": "香云纱真丝上衣",
+                "description": "描述一",
+                "selling_points": ["真丝", "手工"],
+                "hashtags": ["#香云纱", "#真丝"],
+            },
+            {
+                "group_id": 2,
+                "title": "款二",
+                "description": "描述二",
+                "basis": [{"claim": "卖点A"}],
+                "hashtags": [],
+            },
+            {"group_id": 3, "title": "款三"},
+            {"group_id": 4, "title": "款四"},
+        ],
+    )
+    version_dir = tmp_path / "benchmark" / "v1"
+    csv_path = tmp_path / "l2.csv"
+
+    assert export_items_csv(version_dir, "L2", "s1", csv_path) == 4
+    raw = csv_path.read_text(encoding="utf-8-sig").splitlines()
+    assert raw[1] == (
+        "group_id,title,description,selling,hashtags,title_usable,desc_usable,selling_usable,issues"
+    )
+
+    def fill(row: dict[str, str]) -> dict[str, str]:
+        gid = row["group_id"]
+        if gid == "1":
+            return {
+                "title_usable": "可用",
+                "desc_usable": "需改",
+                "selling_usable": "不可用",
+                "issues": "夸大，与画面不符",
+            }
+        if gid == "2":
+            return {
+                "title_usable": "1",
+                "desc_usable": "2",
+                "selling_usable": "3",
+                "issues": "错字、逻辑性",
+            }
+        if gid == "3":
+            return {
+                "title_usable": "可用",
+                "desc_usable": "乱写",
+                "selling_usable": "可用",
+                "issues": "",
+            }
+        return {
+            "title_usable": "可用",
+            "desc_usable": "可用",
+            "selling_usable": "可用",
+            "issues": "",
+        }
+
+    _fill_csv_rows(csv_path, fill)
+    result = import_gold_csv(version_dir, "L2", "s1", csv_path)
+    assert result.imported == 3
+    assert result.skipped_empty == 0
+    assert len(result.errors) == 1 and "desc_usable 非法" in result.errors[0]
+    rows = {r["group_id"]: r for r in load_gold(version_dir, "L2", "s1")}
+    assert rows[1]["title_usable"] == "可用"
+    assert rows[1]["desc_usable"] == "需改"
+    assert rows[1]["selling_usable"] == "不可用"
+    assert rows[1]["issues"] == ["夸大", "与画面不符"]
+    assert rows[2]["title_usable"] == "可用"
+    assert rows[2]["desc_usable"] == "需改"
+    assert rows[2]["selling_usable"] == "不可用"
+    assert rows[2]["issues"] == ["错字", "逻辑性"]
+    assert rows[4]["issues"] == []
+    assert 3 not in rows
+    assert all(r["annotator"] == "csv" and r["annotated_at"] for r in rows.values())
