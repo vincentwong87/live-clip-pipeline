@@ -13,6 +13,7 @@ from liveclip.benchmark.eval import (
     compute_conclusions,
     compute_diff,
     copy_metrics,
+    finishing_metrics,
     lexicon_metrics,
     run_eval,
     selection_metrics,
@@ -176,6 +177,80 @@ def test_shape_metrics() -> None:
     assert empty["trimmed_count"] == 0
     assert empty["dropped_rate"] is None
     assert empty["selling_point_retention"] is None
+
+
+def test_finishing_metrics() -> None:
+    gold_l4: list[dict[str, Any]] = [
+        # 正片 3：2 对 1 错（含 1 个 selling_complete=部分）
+        {
+            "group_id": 7,
+            "selling_complete": "完整",
+            "no_chitchat": True,
+            "no_wrong_style": True,
+            "no_overlap": True,
+            "verdict": "对",
+        },
+        {
+            "group_id": 8,
+            "selling_complete": "完整",
+            "no_chitchat": True,
+            "no_wrong_style": True,
+            "no_overlap": True,
+            "verdict": "对",
+        },
+        {
+            "group_id": 20,
+            "selling_complete": "部分",
+            "no_chitchat": True,
+            "no_wrong_style": True,
+            "no_overlap": True,
+            "verdict": "错",
+        },
+        # 反例 2（group_id >= 1000）：均 verdict=错
+        {
+            "group_id": 1007,
+            "selling_complete": "缺失",
+            "no_chitchat": True,
+            "no_wrong_style": True,
+            "no_overlap": True,
+            "verdict": "错",
+        },
+        {
+            "group_id": 1008,
+            "selling_complete": "部分",
+            "no_chitchat": False,
+            "no_wrong_style": True,
+            "no_overlap": True,
+            "verdict": "错",
+        },
+    ]
+    out = finishing_metrics(gold_l4)
+    assert out["positive_count"] == 3
+    assert out["positive_correct"] == 2
+    assert out["positive_correct_rate"] == round(2 / 3, 4)
+    assert out["negative_count"] == 2
+    assert out["negative_correct"] == 2
+    assert out["negative_correct_rate"] == 1.0
+    assert out["selling_complete_missing"] == 0
+    assert out["selling_complete_partial"] == 1
+    assert out["has_chitchat"] == 0
+
+    # 边界：无正片 / 无反例 ⇒ 对应 rate 为 None
+    only_negative = [row for row in gold_l4 if row["group_id"] >= 1000]
+    out_neg = finishing_metrics(only_negative)
+    assert out_neg["positive_count"] == 0
+    assert out_neg["positive_correct_rate"] is None
+    assert out_neg["negative_correct_rate"] == 1.0
+
+    only_positive = [row for row in gold_l4 if row["group_id"] < 1000]
+    out_pos = finishing_metrics(only_positive)
+    assert out_pos["positive_correct_rate"] == round(2 / 3, 4)
+    assert out_pos["negative_count"] == 0
+    assert out_pos["negative_correct_rate"] is None
+
+    empty = finishing_metrics([])
+    assert empty["positive_count"] == 0 and empty["negative_count"] == 0
+    assert empty["positive_correct_rate"] is None and empty["negative_correct_rate"] is None
 
 
 def _metrics(

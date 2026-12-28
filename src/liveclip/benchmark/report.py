@@ -24,6 +24,7 @@ LAYER_TITLES: dict[str, str] = {
     "lexicon": "词库层（L3）",
     "copy": "文案层（L2）",
     "shape": "形态层（辅助观察）",
+    "finishing": "精剪层（L4）",
 }
 
 _LAYER_SHORT: dict[str, str] = {
@@ -31,6 +32,7 @@ _LAYER_SHORT: dict[str, str] = {
     "lexicon": "词库 L3",
     "copy": "文案 L2",
     "shape": "形态（辅助）",
+    "finishing": "精剪 L4",
 }
 
 #: 指标中文名（报告表格用；未收录的 key 原样展示）
@@ -79,6 +81,16 @@ METRIC_LABELS: dict[str, str] = {
     "trim_succeeded": "trim 成功",
     "trim_failed": "trim 失败",
     "trim_skipped": "trim 跳过",
+    # finishing（L4 精剪对错）
+    "positive_count": "正片数",
+    "positive_correct": "正片判对数",
+    "positive_correct_rate": "正片对率",
+    "negative_count": "反例数",
+    "negative_correct": "反例正确识别数",
+    "negative_correct_rate": "反例识别率",
+    "selling_complete_missing": "正片卖点缺失数",
+    "selling_complete_partial": "正片卖点部分数",
+    "has_chitchat": "正片含闲聊数",
 }
 
 
@@ -131,7 +143,7 @@ def render_markdown(result: EvalResult) -> str:
     lines.append("| 层 | 结论 | 样本量 | 最少样本 | 说明 |")
     lines.append("|---|---|---|---|---|")
     layers_obj = result.conclusions.get("layers", {})
-    for layer in ("selection", "lexicon", "copy", "shape"):
+    for layer in ("selection", "lexicon", "copy", "shape", "finishing"):
         info = layers_obj.get(layer, {})
         lines.append(
             f"| {_LAYER_SHORT[layer]} | {info.get('conclusion', '—')} | "
@@ -157,6 +169,11 @@ def render_markdown(result: EvalResult) -> str:
     lines.append("## 形态层（辅助观察，不参与通过/退化判定）")
     lines.append("")
     lines.extend(_layer_table(result.metrics, "shape"))
+    lines.append("")
+
+    lines.append("## 精剪层（L4）（辅助观察，不参与判定）")
+    lines.append("")
+    lines.extend(_layer_table(result.metrics, "finishing"))
     lines.append("")
 
     # ── 基线 diff ───────────────────────────────────────────────────────

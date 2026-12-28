@@ -4,7 +4,7 @@
 **不写任何生产目录**、不调开拍（不烧豆）；产出只落 ``<version_dir>/reports/`` 与
 ``<version_dir>/baseline/``。
 
-**确定性优先级**：选片 / 词库 / 文案 / 形态四组指标全部由生产产物 + gold 纯计算得出
+**确定性优先级**：选片 / 词库 / 文案 / 形态 / 精剪（L4 静态快照）五组指标全部由生产产物 + gold 纯计算得出
 （不调 LLM、不依赖随机数）⇒ 同一版本连跑两次指标 json 逐字段一致。
 
 **LLM 文案评分**：接口预留、**默认关闭**（``[benchmark.llm_eval] enabled=false``）；
@@ -38,6 +38,7 @@ __all__ = [
     "compute_conclusions",
     "compute_diff",
     "copy_metrics",
+    "finishing_metrics",
     "lexicon_metrics",
     "run_eval",
     "selection_metrics",
@@ -78,6 +79,13 @@ _SUM_KEYS = frozenset(
         "trim_succeeded",
         "trim_failed",
         "trim_skipped",
+        "positive_count",
+        "positive_correct",
+        "negative_count",
+        "negative_correct",
+        "selling_complete_missing",
+        "selling_complete_partial",
+        "has_chitchat",
     }
 )
 
@@ -96,6 +104,8 @@ _DIRECTION: dict[tuple[str, str], int] = {
     ("copy", "typo_hits"): -1,
     ("copy", "exaggeration_hits"): -1,
     ("shape", "selling_point_retention"): 1,
+    ("finishing", "positive_correct_rate"): 1,
+    ("finishing", "negative_correct_rate"): 1,
 }
 
 _DIRECTION_LABEL = {1: "越高越好", -1: "越低越好", 0: "观察项"}
@@ -105,9 +115,14 @@ _SAMPLE_KEY = {
     "selection": "gold_annotated",
     "lexicon": "gold_l3_total",
     "copy": "gold_l2_groups",
+    "finishing": "positive_count",
 }
 _JUDGED_LAYERS: tuple[str, ...] = ("selection", "lexicon", "copy")
-_ALL_LAYERS: tuple[str, ...] = ("selection", "lexicon", "copy", "shape")
+_ALL_LAYERS: tuple[str, ...] = ("selection", "lexicon", "copy", "shape", "finishing")
+
+#: L4 反例 group_id 偏移（对齐 ``label.py`` 的 ``_NEGATIVE_GROUP_OFFSET``）：
+#: 反例 ``group_id = 1000 + 原组号`` ⇒ ``group_id >= 1000`` 即反例
+_L4_NEGATIVE_OFFSET = 1000
 
 
 class EvalError(ValueError):
@@ -541,6 +556,55 @@ def shape_metrics(
     }
 
 
+def finishing_metrics(gold_l4: list[dict[str, Any]]) -> dict[str, Any]:
+    """精剪层（L4）指标：正片对率 + 反例正确识别率 + 失败形态计数。
+
+    静态质量快照观察层（没有 AI 预测可对账）；反例 ``group_id >= 1000``
+    （对齐 ``label.py`` 的 ``_NEGATIVE_GROUP_OFFSET = 1000``），其余为正片。
+    """
+    positive_count = 0
+    positive_correct = 0
+    negative_count = 0
+    negative_correct = 0
+    selling_complete_missing = 0
+    selling_complete_partial = 0
+    has_chitchat = 0
+    for row in gold_l4:
+        gid = _as_int(row.get("group_id"))
+        if gid is None:
+            continue
+        verdict = row.get("verdict")
+        if gid >= _L4_NEGATIVE_OFFSET:
+            negative_count += 1
+            if verdict == "错":
+                negative_correct += 1
+            continue
+        positive_count += 1
+        if verdict == "对":
+            positive_correct += 1
+        if row.get("selling_complete") == "缺失":
+            selling_complete_missing += 1
+        elif row.get("selling_complete") == "部分":
+            selling_complete_partial += 1
+        if row.get("no_chitchat") is False:
+            has_chitchat += 1
+    return {
+        "positive_count": positive_count,
+        "positive_correct": positive_correct,
+        "positive_correct_rate": (
+            _round(positive_correct / positive_count) if positive_count else None
+        ),
+        "negative_count": negative_count,
+        "negative_correct": negative_correct,
+        "negative_correct_rate": (
+            _round(negative_correct / negative_count) if negative_count else None
+        ),
+        "selling_complete_missing": selling_complete_missing,
+        "selling_complete_partial": selling_complete_partial,
+        "has_chitchat": has_chitchat,
+    }
+
+
 def _aggregate(sessions: list[dict[str, Any]]) -> dict[str, Any]:
     """跨场聚合：计数类求和，其余数值取场次简单平均；``issue_counts`` 求和合并。"""
     out: dict[str, Any] = {}
@@ -712,11 +776,25 @@ def compute_conclusions(
             "min_samples": MIN_GOLD_SAMPLES,
             "reason": reason,
         }
+    shape_metrics_data = metrics.get("shape")
     per_layer["shape"] = {
         "conclusion": "观察项",
-        "sample": metrics.get("shape", {}).get("trimmed_count", 0),
+        "sample": (
+            shape_metrics_data.get("trimmed_count", 0)
+            if isinstance(shape_metrics_data, dict)
+            else 0
+        ),
         "min_samples": None,
         "reason": "形态层为辅助观察，不参与通过/退化判定",
+    }
+    finishing_data = metrics.get("finishing")
+    per_layer["finishing"] = {
+        "conclusion": "观察项",
+        "sample": (
+            finishing_data.get("positive_count", 0) if isinstance(finishing_data, dict) else 0
+        ),
+        "min_samples": None,
+        "reason": "精剪层为静态质量快照，不参与通过/退化判定",
     }
 
     style_mismatch = bool(diff is not None and diff.get("style_mismatch"))
@@ -853,6 +931,7 @@ def run_eval(
         gold_l1 = load_gold(version_dir, "L1", sid)
         gold_l3 = load_gold(version_dir, "L3", sid)
         gold_l2 = load_gold(version_dir, "L2", sid)
+        gold_l4 = load_gold(version_dir, "L4", sid)
 
         score_payload = _safe_json(
             _prefer_snapshot(
@@ -864,7 +943,9 @@ def run_eval(
             scores = None
         unmatched = _safe_json(
             _prefer_snapshot(
-                snap_dir, recut_dir / "scoring" / "unmatched_words.json", "scoring/unmatched_words.json"
+                snap_dir,
+                recut_dir / "scoring" / "unmatched_words.json",
+                "scoring/unmatched_words.json",
             )
         )
         match_payload = _safe_json(
@@ -893,17 +974,27 @@ def run_eval(
             notes.append(f"{sid}: 缺少 scoring/quality_score.json ⇒ 选片排序指标为 None")
         if match_payload is None:
             notes.append(f"{sid}: 缺少 match/match_result.json ⇒ 候选集/Top-k 指标为 None")
-        if gold_l2 and l2_copy_source(session_dir, recut_dir) is None and not (snap_dir / "copy.json").is_file():
+        if (
+            gold_l2
+            and l2_copy_source(session_dir, recut_dir) is None
+            and not (snap_dir / "copy.json").is_file()
+        ):
             notes.append(f"{sid}: 有 L2 gold 但未找到文案产物（copy.json）")
 
         sessions_out.append(
             {
                 "session_id": sid,
-                "gold_samples": {"L1": len(gold_l1), "L3": len(gold_l3), "L2": len(gold_l2)},
+                "gold_samples": {
+                    "L1": len(gold_l1),
+                    "L3": len(gold_l3),
+                    "L2": len(gold_l2),
+                    "L4": len(gold_l4),
+                },
                 "selection": selection_metrics(scores, gold_l1, match_payload),
                 "lexicon": lexicon_metrics(unmatched, gold_l3),
                 "copy": copy_metrics(gold_l2),
                 "shape": shape_metrics(scores, match_payload, trim_payload, checklist_payload),
+                "finishing": finishing_metrics(gold_l4),
             }
         )
 
