@@ -1,6 +1,6 @@
 # ADR-056 — benchmark 代码/数据分离（代码公开、gold 数据私有）
 
-**状态**：proposed
+**状态**：accepted
 **日期**：2026-12-28
 **关联**：[ADR-051](051-benchmark-evaluation-system.md)（benchmark 体系）｜ [ADR-055](055-benchmark-input-snapshot-self-contained.md)（快照自包含）｜ [STD-013](../standards/013-gold-labeling-sop.md)（标注手册）
 

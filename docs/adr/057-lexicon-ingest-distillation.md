@@ -1,6 +1,6 @@
 # ADR-057 — L3 gold「收」词入词库的提炼口径（术语 / 错词 / 卖点句 三路）
 
-**状态**：proposed
+**状态**：accepted
 **日期**：2026-12-28
 **节奏**：2.4 包 B 实施口径（spec [006 §4.2](../../specs/006-live-clip-pipeline-v24/spec.md)）
 **关联**：[ADR-054](054-gold-layering-and-gating.md)（gold 四层，L3 锚定「STD-005 词表 / ASR 映射」）｜ [ADR-047](047-candidate-confirm-interaction.md)（apply 唯一写入口）｜ [STD-005](../standards/005-fabric-glossary.md)（术语表权威源）｜ [STD-013](../standards/013-gold-labeling-sop.md)（标注手册）
