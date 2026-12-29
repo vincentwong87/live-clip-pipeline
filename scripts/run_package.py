@@ -50,6 +50,7 @@ from liveclip.core.visual_description import (
 )
 from liveclip.core.workspace import Workspace, resolve_unit_id
 from liveclip.package import TitleOverlay, extract_frames, load_submitted, package_many
+from liveclip.product_resolve import suggest_style_code
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -560,6 +561,9 @@ def _load_items_from_recut(
 
     ranges = _group_ranges(recut_dir)
     skus = _matched_skus(recut_dir)
+    # 快手链路（match 退役）：款号走商品反查产物（recut/product/product_resolve.json）；
+    # TikTok 链路无该产物 ⇒ 空串，行为不变。
+    product_sku = suggest_style_code(recut_dir.parent)
     dropped_groups = dedup_dropped_group_ids(recut_dir)
     trim_rows = load_trim_report_rows(trimmed_dir) if trimmed_dir.exists() else []
 
@@ -569,7 +573,7 @@ def _load_items_from_recut(
         if group_id in dropped_groups:
             print(f"⏭ 跳过 group{group_id:02d}：同款去重已剔除（重复款，不剪辑不出片）")
             continue
-        sku = skus.get(group_id, "")
+        sku = skus.get(group_id, "") or product_sku
         # 多款号 sku（斜杠分隔）照常出片记账，1.0 口径（plan §6.7 B-4，2026-12-19 定案）。
         # 未来若要「账本款号唯一」再在此处加拦截，触发条件 = 下游选品/上架依赖单一款号。
         # ⚠️ **出片候选集 = match（confirmed ∪ out_of_library）∧ dedup kept**

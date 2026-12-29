@@ -46,7 +46,9 @@ from liveclip.core.config import (
     GalleryConfig,
     LedgerConfig,
     MatchConfig,
+    OpeningCutConfig,
     PrescreenConfig,
+    ProductResolveConfig,
     ScoreConfig,
     SegmentConfig,
     SubclipConfig,
@@ -153,6 +155,18 @@ def _scoring_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcom
     return scoring.run(ws, cfg, report)  # type: ignore[arg-type]
 
 
+def _opening_cut_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import opening_cut
+
+    return opening_cut.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _product_resolve_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import product_resolve
+
+    return product_resolve.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
 #: 步骤注册表 —— 唯一注册点
 STEPS: dict[str, StepFn] = {
     "download": _download_run,
@@ -170,6 +184,8 @@ STEPS: dict[str, StepFn] = {
     "subcopy": _subcopy_run,
     "trim15concat": _trim15concat_run,
     "scoring": _scoring_run,
+    "opening_cut": _opening_cut_run,
+    "product_resolve": _product_resolve_run,
 }
 
 
@@ -194,6 +210,8 @@ def step_config_class(step_name: str) -> type[object]:
         "subcopy": SubCopyConfig,
         "trim15concat": Trim15ConcatConfig,
         "scoring": ScoreConfig,
+        "opening_cut": OpeningCutConfig,
+        "product_resolve": ProductResolveConfig,
     }
     if step_name not in mapping:
         raise KeyError(f"未知步骤：{step_name}（已注册：{', '.join(sorted(STEPS))}）")

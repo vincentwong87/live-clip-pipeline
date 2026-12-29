@@ -60,6 +60,7 @@ from liveclip.cover import (
     pick_frame,
     resolve_cover_reference,
 )
+from liveclip.product_resolve import suggest_style_code
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -229,6 +230,8 @@ def main(argv: list[str] | None = None) -> int:
     # copy.json 的 style_code 是空的（款号是**禁传字段**，模型不接触）。
     # 不回绑 ⇒ cover 的 sku 恒空 ⇒ `--vision` 全跳（2026-12-15 实测）。
     matched_skus: dict[int, str] = _matched_skus(recut_work) if recut_work is not None else {}
+    # 快手链路（match 退役）：款号走商品反查产物；TikTok 链路无该产物 ⇒ 空串（行为不变）。
+    product_sku = suggest_style_code(recut_work.parent) if recut_work is not None else ""
     # ⚠️ **封面帧秒数从 match_result.json 回绑** —— 只有 **manual 档**才有
     # （人填的成片秒数）；llm 档 cover_sec 恒为 None（cover_frame 已退役，任务九C），
     # llm 档定位人台帧走 locate_torso_frame(mode=llm) 在**成片**上重新抽帧让 M4 挑。
@@ -285,7 +288,14 @@ def main(argv: list[str] | None = None) -> int:
                 "basis": [],
                 "style_code": "",
             }
-        key = f"{ws.session_id}@{float(copy_item.get('start', 0.0)):.3f}"
+        # ⚠️ **key 口径 = 打分产物 group_range[0]**（与 run_package 同口径）——
+        # copy.json 的 start 是 dense 原值（如 73.11），而打分产物/质检清单把
+        # group_range 舍入到 1 位小数（73.1）⇒ 直接用 copy.start 拼 key 会与
+        # package 落盘的 `@73.100.mp4` 对不上（实测快手首条出片踩到：73.110 vs 73.100）。
+        _key_start = float(copy_item.get("start", 0.0))
+        if args.recut_session and group_ranges.get(_style_index) is not None:
+            _key_start = float(group_ranges[_style_index][0])
+        key = f"{ws.session_id}@{_key_start:.3f}"
         if args.only and key != args.only:
             continue
         if _style_index in dropped_groups:
@@ -323,8 +333,10 @@ def main(argv: list[str] | None = None) -> int:
                 style["path"] = str(trimmed)
             else:
                 style["path"] = str(raw_clip)
-        sku_for_style = str(matched_skus.get(_style_index, "") or "") or str(
-            copy_item.get("style_code", "") or ""
+        sku_for_style = (
+            str(matched_skus.get(_style_index, "") or "")
+            or str(copy_item.get("style_code", "") or "")
+            or product_sku
         )
         style["sku"] = sku_for_style
         style["cover_sec"] = matched_cover_secs.get(_style_index)

@@ -132,18 +132,61 @@ class UnitMeta:
     :param platform: 来源平台（``tiktok`` / ``kuaishou``）
     :param source_id: 平台原始 ID（TikTok = replay_id，快手 = video_id）
     :param unit_id: 落盘单位 ID（带前缀，如 ``tt_<replay_id>``）
+    :param video_id: 快手表：讲解回放视频 ID（= ``source_id``，冗余可读列）
+    :param item_id: 快手表：商品 ID（款号反查键，ADR-061 决策 5）
+    :param item_title: 快手表：商品标题（标题精确匹配反查用）
+    :param quality: 快手表：质量标签（``1`` = 合格）
+    :param live_stream_id: 快手表：所属直播场次 ID
+    :param video_time: 快手表：录制时间（毫秒时间戳）
+    :param photo_info: 快手表：mp4 直链（无签名；留档便于追溯）
+    :param duration: 快手表：中文时长串（如 ``"7分38秒"``）
+    :param duration_seconds: 快手表：解析后的时长（秒；解析失败为 0）
+    :param sha256: 下载文件 sha256
+    :param size_bytes: 下载文件字节数
+
+    ⚠️ 快手扩展字段只在**有值**时才写进 ``to_dict`` —— TikTok 的 meta.json 保持
+    原样（``unit_id/platform/source_id`` 三键），不因扩展而漂移。
     """
 
     platform: str
     source_id: str
     unit_id: str = ""
+    # ── 快手讲解回放扩展（ADR-058/061；TikTok 单位留默认）──────────────
+    video_id: str = ""
+    item_id: str = ""
+    item_title: str = ""
+    quality: int = 0
+    live_stream_id: str = ""
+    video_time: int = 0
+    photo_info: str = ""
+    duration: str = ""
+    duration_seconds: float = 0.0
+    sha256: str = ""
+    size_bytes: int = 0
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "unit_id": self.unit_id,
             "platform": self.platform,
             "source_id": self.source_id,
         }
+        extras: dict[str, object] = {
+            "video_id": self.video_id,
+            "item_id": self.item_id,
+            "item_title": self.item_title,
+            "quality": self.quality,
+            "live_stream_id": self.live_stream_id,
+            "video_time": self.video_time,
+            "photo_info": self.photo_info,
+            "duration": self.duration,
+            "duration_seconds": self.duration_seconds,
+            "sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+        }
+        for key, value in extras.items():
+            if value not in ("", 0, 0.0):
+                out[key] = value
+        return out
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> UnitMeta:
@@ -151,6 +194,17 @@ class UnitMeta:
             unit_id=str(payload.get("unit_id", "")),
             platform=str(payload.get("platform", "")),
             source_id=str(payload.get("source_id", "")),
+            video_id=str(payload.get("video_id", "")),
+            item_id=str(payload.get("item_id", "")),
+            item_title=str(payload.get("item_title", "")),
+            quality=int(payload.get("quality", 0) or 0),
+            live_stream_id=str(payload.get("live_stream_id", "")),
+            video_time=int(payload.get("video_time", 0) or 0),
+            photo_info=str(payload.get("photo_info", "")),
+            duration=str(payload.get("duration", "")),
+            duration_seconds=float(payload.get("duration_seconds", 0.0) or 0.0),
+            sha256=str(payload.get("sha256", "")),
+            size_bytes=int(payload.get("size_bytes", 0) or 0),
         )
 
 

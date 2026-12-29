@@ -1,0 +1,577 @@
+"""快手运营后台「讲解回放」素材入口（3.0 包 A，ADR-058 / ADR-060 / ADR-061）。
+
+**纯接口抓取，不做浏览器自动化**（取证结论，2026-12-29）::
+
+    POST https://zs.kwaixiaodian.com/rest/pc/live/assistant/shopCar/getItemVideoRecordList
+    Content-Type: application/json
+    Cookie: <快手小店登录会话>       ← 必需（无 cookie → result=109）
+
+- **无额外签名 header**：带 ``Content-Type`` + cookie 即可（页面上下文实测重放成功）。
+- **没有批量导出** ⇒ 只能分页（``pageSize`` 实测 10/50/100 均可）。
+- 响应每条带 ``photoInfo`` = **无签名、无 query 的 mp4 直链**（curl Range 实测 206）
+  ⇒ 复用 :func:`liveclip.download.fetch_replay`（分片 + 断点续传 + 幂等跳过）。
+
+流程（:func:`ingest_window`）::
+
+    time window (毫秒时间戳) → 分页拉列表 → quality==1 才进链路（其余留痕不下载）
+      → fetch_replay 下载 → data/raw/ks_<videoId>/ks_<videoId>.mp4
+      → data/raw/ks_<videoId>/meta.json（write_unit_meta）
+      → data/raw/kuaishou_manifest_<时间窗>.json（全部条目 + 筛掉 + 下载结果 + 失败原因）
+
+⚠️ **只读**：不发布、不点任何页面按钮、不改后台数据。
+⚠️ **cookie 只用于本次请求** —— 不落盘、不写进 manifest / 日志。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import hashlib
+import json
+import re
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from liveclip.core.meta import UnitMeta, read_unit_meta, write_unit_meta
+from liveclip.download import DownloadError, fetch_replay
+
+__all__ = [
+    "API_LIST_URL",
+    "DEFAULT_PAGE_INTERVAL_SECONDS",
+    "DEFAULT_PAGE_SIZE",
+    "INGEST_QUALITY_OK",
+    "KuaishouError",
+    "fetch_record_list",
+    "ingest_window",
+    "load_browser_cookies",
+    "manifest_path",
+    "parse_duration_zh",
+    "window_label",
+]
+
+#: 讲解回放列表接口（XHR JSON）
+API_LIST_URL = "https://zs.kwaixiaodian.com/rest/pc/live/assistant/shopCar/getItemVideoRecordList"
+#: 路由/接口所在域名（cookie 取值用）
+API_HOST = "zs.kwaixiaodian.com"
+#: 从浏览器取 cookie 时要的域后缀（快手小店 cookie 分布在 kwaixiaodian.com 各子域）
+COOKIE_DOMAINS: tuple[str, ...] = ("kwaixiaodian.com", "kuaishou.com")
+
+#: 默认每页条数（实测 100 可）
+DEFAULT_PAGE_SIZE = 100
+#: 翻页间隔（秒）—— 频控未验证，翻页之间留间隔（prompt §1.5 ≥0.5s）
+DEFAULT_PAGE_INTERVAL_SECONDS = 0.5
+
+#: 第一层筛：质量标签「合格」对应 ``quality == 1``
+INGEST_QUALITY_OK = 1
+
+#: 请求体默认值（取证实测；``queryTimeStart/End`` 与 ``pageNum/pageSize`` 由调用方填）
+_BASE_BODY: dict[str, Any] = {
+    "type": 10,  # 「全部」Tab
+    "videoId": 0,
+    "itemId": 0,
+    "publishStatus": 0,
+    "dataIntervalStart": 0,
+    "dataIntervalEnd": 0,
+    "publishType": 0,
+    "itemRecordDisplay": 0,
+    "isAsc": True,
+}
+
+#: 没登录时接口返回的 result（取证实测）
+_RESULT_NOT_LOGIN = 109
+
+
+class KuaishouError(RuntimeError):
+    """快手入口抓取失败（未登录 / 频控 / 响应异常）。"""
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Cookie：从已登录的 Chrome（CDP 9222）取，只用于本次请求，不落盘
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def load_browser_cookies(
+    *,
+    port: int = 9222,
+    domains: Iterable[str] = COOKIE_DOMAINS,
+    timeout: float = 10.0,
+) -> dict[str, str]:
+    """从 Chrome（CDP）读 kuaishou 域 cookie → ``{name: value}``。
+
+    ⚠️ **只取内存里的会话 cookie，不写盘、不打印值**（安全红线）。
+    走 browser 级 websocket（``/json/version`` 的 ``webSocketDebuggerUrl``）调
+    ``Storage.getCookies`` —— 页面级只能看当前 URL 的 cookie，拿不全多域会话。
+
+    :raises KuaishouError: CDP 连不上 / 取不到 kwaixiaodian cookie（如实报测不到）
+    """
+    import websocket  # websocket-client（已在依赖里，publish.py 同款）
+
+    suffixes = tuple(d.lower().lstrip(".") for d in domains)
+    try:
+        version = httpx.get(f"http://127.0.0.1:{port}/json/version", timeout=timeout).json()
+    except Exception as exc:
+        raise KuaishouError(
+            f"连不上本机 Chrome 调试端口 {port}（需以 --remote-debugging-port 启动并已登录快手小店）：{exc}"
+        ) from exc
+    ws_url = version.get("webSocketDebuggerUrl", "")
+    if not ws_url:
+        raise KuaishouError(f"Chrome 调试端口 {port} 未返回 webSocketDebuggerUrl")
+
+    try:
+        conn = websocket.create_connection(ws_url, timeout=timeout)
+    except Exception as exc:
+        raise KuaishouError(f"连接 Chrome CDP 失败：{exc}") from exc
+    try:
+        conn.send(json.dumps({"id": 1, "method": "Storage.getCookies", "params": {}}))
+        while True:
+            message = json.loads(conn.recv())
+            if message.get("id") == 1:
+                break
+    except Exception as exc:
+        raise KuaishouError(f"读取 Chrome cookie 失败：{exc}") from exc
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
+
+    if "error" in message:
+        raise KuaishouError(f"Storage.getCookies 报错：{message['error']}")
+
+    jar: dict[str, str] = {}
+    for cookie in (message.get("result") or {}).get("cookies", []) or []:
+        host = str(cookie.get("domain", "")).lower().lstrip(".")
+        if not host.endswith(suffixes):
+            continue
+        name = str(cookie.get("name", "") or "")
+        value = str(cookie.get("value", "") or "")
+        if name:
+            jar[name] = value
+
+    if not jar:
+        # 这里只判「有没有拿到 cookie」，不判「cookie 是否有效」——
+        # 有效性由接口 result==109 兜底报告（不猜登录态）。
+        raise KuaishouError(
+            f"Chrome 里没有快手域（{'/'.join(suffixes)}）的 cookie —— 请先在 Chrome 登录快手小店后台"
+        )
+    return jar
+
+
+def _cookie_header(jar: Mapping[str, str]) -> str:
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 列表抓取
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def _build_body(
+    *,
+    time_start_ms: int,
+    time_end_ms: int,
+    page_num: int,
+    page_size: int,
+) -> dict[str, Any]:
+    return {
+        **_BASE_BODY,
+        "queryTimeStart": int(time_start_ms),
+        "queryTimeEnd": int(time_end_ms),
+        "pageNum": int(page_num),
+        "pageSize": int(page_size),
+    }
+
+
+def fetch_record_list(
+    cookies: Mapping[str, str],
+    *,
+    time_start_ms: int,
+    time_end_ms: int,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    page_interval_seconds: float = DEFAULT_PAGE_INTERVAL_SECONDS,
+    client: httpx.Client | None = None,
+    max_pages: int | None = None,
+    progress: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """在时间窗内分页拉全讲解回放记录。
+
+    :param cookies: 快手域 cookie（:func:`load_browser_cookies` 的返回）
+    :param time_start_ms: 录制时间窗起点（**毫秒时间戳**）
+    :param time_end_ms: 终点（毫秒时间戳）
+    :param page_size: 每页条数（默认 100）
+    :param page_interval_seconds: 翻页间隔（防频控；遇 429 立即停不重试硬闯）
+    :param client: 测试注入口（默认自建 httpx.Client）
+    :param max_pages: 最多翻几页（防呆；``None`` = 不限）
+    :param progress: 可选回调 ``(page_num, got, total) -> None``（打日志用）
+    :return: ``(records, meta)`` —— records 按 videoId 去重；meta 含 total/pages 等
+    :raises KuaishouError: 未登录（result=109）/ 429 / 响应异常
+    """
+    if time_start_ms <= 0 or time_end_ms <= 0:
+        raise KuaishouError("时间窗必须给正的毫秒时间戳（--time-start/--time-end，不写死默认值）")
+    if time_end_ms <= time_start_ms:
+        raise KuaishouError(f"时间窗非法：time_end({time_end_ms}) <= time_start({time_start_ms})")
+
+    own_client = client is None
+    http = client or httpx.Client(timeout=30.0)
+    headers = {
+        "Content-Type": "application/json",
+        "Cookie": _cookie_header(cookies),
+        "Referer": "https://zs.kwaixiaodian.com/page/record-playback",
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+        ),
+    }
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    total = 0
+    page = 0
+    try:
+        while True:
+            page += 1
+            if max_pages is not None and page > max_pages:
+                break
+            if page > 1 and page_interval_seconds > 0:
+                time.sleep(page_interval_seconds)
+            resp = http.post(
+                API_LIST_URL,
+                json=_build_body(
+                    time_start_ms=time_start_ms,
+                    time_end_ms=time_end_ms,
+                    page_num=page,
+                    page_size=page_size,
+                ),
+                headers=headers,
+            )
+            if resp.status_code == 429:
+                raise KuaishouError(
+                    f"列表接口返回 429（频控）—— 第 {page} 页停手，已拉到 {len(records)} 条；不重试硬闯"
+                )
+            if resp.status_code != 200:
+                raise KuaishouError(f"列表接口 HTTP {resp.status_code}（第 {page} 页）")
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise KuaishouError(f"列表接口返回非 JSON（第 {page} 页）：{exc}") from exc
+            result = payload.get("result")
+            if result == _RESULT_NOT_LOGIN:
+                raise KuaishouError(
+                    "日志登录态失效（result=109）—— 请在 Chrome 重新登录快手小店后台后再跑"
+                )
+            if result != 1:
+                raise KuaishouError(
+                    f"列表接口 result={result}（{payload.get('error_msg', '')}）页面 {page}"
+                )
+            data = payload.get("data") or {}
+            total = int(data.get("total", 0) or 0)
+            rows = data.get("itemVideoRecordList") or []
+            if progress is not None:
+                progress(page, len(rows), total)
+            if not rows:
+                break
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                key = str(row.get("videoId", ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                records.append(row)
+            if len(records) >= total or len(rows) < page_size:
+                break
+    finally:
+        if own_client:
+            http.close()
+    meta = {
+        "total": total,
+        "fetched": len(records),
+        "pages": page,
+        "page_size": page_size,
+    }
+    return records, meta
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 小工具
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def parse_duration_zh(text: str) -> float | None:
+    """中文时长串 → 秒（取证样本形态：``"7分38秒"`` / ``"20分7秒"`` / ``"18秒"``）。
+
+    解析不了返回 ``None``（不硬猜）。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    match = re.fullmatch(r"(?:(\d+)\s*(?:小时|时))?\s*(?:(\d+)\s*分)?\s*(?:(\d+)\s*秒)?", raw)
+    if not match or not any(match.groups()):
+        # 纯数字（秒数）也认
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+    hours, minutes, seconds = (int(g) if g else 0 for g in match.groups())
+    return float(hours * 3600 + minutes * 60 + seconds)
+
+
+def window_label(time_start_ms: int, time_end_ms: int) -> str:
+    """时间窗 → 文件名片段（毫秒时间戳原样，避免本地时区歧义）。"""
+    return f"{int(time_start_ms)}-{int(time_end_ms)}"
+
+
+def manifest_path(root: Path, time_start_ms: int, time_end_ms: int) -> Path:
+    """manifest 落盘路径：``<root>/raw/kuaishou_manifest_<窗>.json``。"""
+    return root / "raw" / f"kuaishou_manifest_{window_label(time_start_ms, time_end_ms)}.json"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+#: manifest 每条保留的记录字段（取证 23 字段里的消费用子集 + 数据字段）
+_RECORD_FIELDS: tuple[str, ...] = (
+    "videoId",
+    "itemId",
+    "itemTitle",
+    "photoInfo",
+    "coverInfo",
+    "duration",
+    "videoTime",
+    "liveStreamId",
+    "quality",
+    "videoType",
+    "amountGmv",
+    "shortVideoGmv",
+    "itemShowCnt",
+    "itemClickCnt",
+    "showVideoBuyerNum",
+)
+
+
+def _pick_record(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: row.get(key) for key in _RECORD_FIELDS}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 入口编排：抓列表 → 筛选 → 下载 → meta → manifest
+# ══════════════════════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True, slots=True)
+class IngestSummary:
+    """一次时间窗入库的汇总（CLI 打印 / 报告用）。"""
+
+    manifest_path: Path
+    fetched: int
+    quality_ok: int
+    skipped_quality: int
+    downloaded: int
+    already_present: int
+    failed: int
+    capped: int
+
+
+def _entry_meta_path(root: Path, video_id: str) -> Path:
+    return root / "raw" / f"ks_{video_id}" / "meta.json"
+
+
+def ingest_window(
+    root: Path,
+    *,
+    cookies: Mapping[str, str],
+    time_start_ms: int,
+    time_end_ms: int,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    page_interval_seconds: float = DEFAULT_PAGE_INTERVAL_SECONDS,
+    max_downloads: int = 10,
+    download: bool = True,
+    client: httpx.Client | None = None,
+    progress: Any = None,
+) -> tuple[IngestSummary, dict[str, Any]]:
+    """把一个时间窗的讲解回放抓下来入库（读列表 → 筛选 → 下载 → meta → manifest）。
+
+    :param root: 数据根（``data/``）
+    :param cookies: 快手域 cookie
+    :param time_start_ms / time_end_ms: **录制时间窗**（毫秒时间戳）
+    :param max_downloads: 本次最多下载几条（开发期小批量上限；超出留痕不下载）
+    :param download: ``False`` = 只抓列表写 manifest（dry-run，不下载）
+    :return: ``(summary, manifest_payload)``
+    """
+    records, list_meta = fetch_record_list(
+        cookies,
+        time_start_ms=time_start_ms,
+        time_end_ms=time_end_ms,
+        page_size=page_size,
+        page_interval_seconds=page_interval_seconds,
+        client=client,
+        progress=progress,
+    )
+
+    entries: list[dict[str, Any]] = []
+    quality_ok = 0
+    skipped_quality = 0
+    downloaded = 0
+    already_present = 0
+    failed = 0
+    capped = 0
+    attempts = 0
+
+    for row in records:
+        entry = _pick_record(row)
+        video_id = str(row.get("videoId", ""))
+        unit_id = f"ks_{video_id}"
+        quality = row.get("quality")
+        entry["unit_id"] = unit_id
+        entry["status"] = "pending"
+        entry["skipped_reason"] = None
+        entry["dest"] = None
+        entry["sha256"] = None
+        entry["error"] = None
+
+        if quality != INGEST_QUALITY_OK:
+            skipped_quality += 1
+            entry["status"] = "skipped"
+            entry["skipped_reason"] = f"quality={quality}（非合格，第一层筛不下载）"
+            entries.append(entry)
+            continue
+
+        quality_ok += 1
+        dest = root / "raw" / unit_id / f"{unit_id}.mp4"
+        meta = UnitMeta(
+            unit_id=unit_id,
+            platform="kuaishou",
+            source_id=video_id,
+            video_id=video_id,
+            item_id=str(row.get("itemId", "")),
+            item_title=str(row.get("itemTitle", "") or ""),
+            quality=int(quality),
+            live_stream_id=str(row.get("liveStreamId", "") or ""),
+            video_time=int(row.get("videoTime", 0) or 0),
+            photo_info=str(row.get("photoInfo", "") or ""),
+            duration=str(row.get("duration", "") or ""),
+            duration_seconds=parse_duration_zh(str(row.get("duration", "") or "")) or 0.0,
+        )
+
+        if not download:
+            entry["status"] = "dry_run"
+            entry["dest"] = str(dest)
+            entries.append(entry)
+            continue
+
+        if attempts >= max_downloads:
+            capped += 1
+            entry["status"] = "skipped"
+            entry["skipped_reason"] = f"超出本次下载上限（max_downloads={max_downloads}）"
+            entries.append(entry)
+            continue
+
+        url = str(row.get("photoInfo", "") or "")
+        if not url:
+            failed += 1
+            entry["status"] = "download_failed"
+            entry["error"] = "缺 photoInfo（mp4 直链）"
+            entries.append(entry)
+            continue
+
+        attempts += 1
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            existed = dest.exists() and dest.stat().st_size > 0
+            result = fetch_replay(url, dest)
+            sha = _sha256_file(dest)
+            meta = dataclasses.replace(meta, sha256=sha, size_bytes=dest.stat().st_size)
+            write_unit_meta(dest.parent, meta)
+            entry["dest"] = str(dest)
+            entry["sha256"] = sha
+            entry["status"] = "already_present" if (existed and result.skipped) else "downloaded"
+            entry["bytes"] = result.total_bytes
+            if existed and result.skipped:
+                already_present += 1
+            else:
+                downloaded += 1
+        except (DownloadError, OSError) as exc:
+            failed += 1
+            entry["status"] = "download_failed"
+            entry["error"] = str(exc)
+        entries.append(entry)
+
+    summary = IngestSummary(
+        manifest_path=manifest_path(root, time_start_ms, time_end_ms),
+        fetched=list_meta["fetched"],
+        quality_ok=quality_ok,
+        skipped_quality=skipped_quality,
+        downloaded=downloaded,
+        already_present=already_present,
+        failed=failed,
+        capped=capped,
+    )
+    payload = {
+        "platform": "kuaishou",
+        "source": API_LIST_URL,
+        "time_start": int(time_start_ms),
+        "time_end": int(time_end_ms),
+        "time_start_iso": _ms_to_iso(time_start_ms),
+        "time_end_iso": _ms_to_iso(time_end_ms),
+        "fetched_at": _now_iso(),
+        "params": {
+            "time_start": int(time_start_ms),
+            "time_end": int(time_end_ms),
+            "page_size": page_size,
+            "page_interval_seconds": page_interval_seconds,
+            "max_downloads": max_downloads,
+            "download": download,
+        },
+        "list_total": list_meta["total"],
+        "fetched": list_meta["fetched"],
+        "pages": list_meta["pages"],
+        "counts": {
+            "fetched": list_meta["fetched"],
+            "quality_ok": quality_ok,
+            "skipped_quality": skipped_quality,
+            "downloaded": downloaded,
+            "already_present": already_present,
+            "failed": failed,
+            "capped": capped,
+        },
+        "entries": entries,
+    }
+    out_path = summary.manifest_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return summary, payload
+
+
+def _ms_to_iso(ms: int) -> str:
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000.0).astimezone().isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def read_manifest(path: Path) -> dict[str, Any]:
+    """读 manifest（测试 / 下游用）。"""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise KuaishouError(f"manifest 根节点不是对象：{path}")
+    return payload
+
+
+def read_unit_product(root: Path, unit_id: str) -> tuple[str, str]:
+    """从 ``data/raw/<unit_id>/meta.json`` 取 ``(item_id, item_title)``（商品反查的入参）。"""
+    meta = read_unit_meta(root / "raw" / unit_id)
+    if meta is None:
+        raise KuaishouError(f"缺少单位元数据 {root / 'raw' / unit_id / 'meta.json'}")
+    return str(meta.item_id), str(meta.item_title)

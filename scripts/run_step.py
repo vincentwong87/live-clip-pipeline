@@ -124,6 +124,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--account",
+        default=None,
+        help=(
+            "账号名（[accounts.<name>] 的 key）—— 只影响账号级注入字段"
+            "（hashtag 固定格 / 词库路径）。不传 = default_account。"
+            "快手来源步骤传 --account kuaishou_xys"
+        ),
+    )
+    parser.add_argument(
         "--style",
         choices=["original", "dense"],
         default=None,
@@ -177,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config_cls = step_config_class(args.step)
-        cfg: Any = load_step_config(args.config, args.step, config_cls)
+        cfg: Any = load_step_config(args.config, args.step, config_cls, account=args.account)
     except KeyError as exc:
         print(f"参数错误：{exc}", file=sys.stderr)
         return EXIT_USAGE

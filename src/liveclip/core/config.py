@@ -745,6 +745,51 @@ class SubCopyConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class OpeningCutConfig:
+    """快手「剪开价」规则引擎 + 短片段口径（ADR-061 决策 1/4，3.0 包 B）。
+
+    :param enabled: 特性开关（关掉时步骤跳过，不写任何产物）
+    :param banned_words: **开价 / 营销敏感词表**（规则命中 ⇒ 命中句起点之后整段剪掉）。
+        默认值只在本 dataclass 定义处 —— 这份是**初始词表**（prompt 指定的 4 个 +
+        12-28 真实 ASR 里发现的明显开价词），完整清单由 02 后续补。
+    :param min_video_seconds: **短片段口径阈值**（秒，ADR-058 决策 5）：
+        讲解回放时长 < 本值 ⇒ 低价值信号，降级/淘汰并如实记录（**不设直接成片档**）
+    :param min_keep_seconds: 剪开价剪后剩余可用区间下限（秒）：低于本值 ⇒
+        记「开价命中过早 / 剪后无可用内容」，不出片（不猜）
+    """
+
+    enabled: bool = True
+    banned_words: tuple[str, ...] = (
+        # prompt 指定的 4 个
+        "上车",
+        "开价",
+        "倒计时",
+        "321",  # 归一后覆盖「3 2 1」/「3、2、1」
+        "三二一",
+        # 12-28 真实 ASR 里发现的明显开价词
+        "改价",
+        "小黄车",
+        "一号链接",
+        "秒杀",
+    )
+    min_video_seconds: float = 60.0
+    min_keep_seconds: float = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class ProductResolveConfig:
+    """快手商品反查配置（ADR-061 决策 5）。
+
+    :param enabled: 特性开关
+    :param accounts_config: 数据源来源配置（读其中 ``platform == "kuaishou"`` 的账号段 =
+        数据源列表，谁先命中用谁；**加源 = 加一段配置**）
+    """
+
+    enabled: bool = True
+    accounts_config: str = "config.toml"
+
+
+@dataclass(frozen=True, slots=True)
 class TrimConfig:
     """剪辑侧：**话题单元 × 硬切拼接 + 静音去气口**（ADR-035 成片形态）。
 
@@ -1102,8 +1147,8 @@ def load_default_account(path: Path) -> str:
     return raw
 
 
-#: 2.1 已实现的平台白名单（平台分发点只此一处，ADR-048 决策 7）
-_SUPPORTED_PLATFORMS: tuple[str, ...] = ("tiktok",)
+#: 已实现的平台白名单（平台分发点只此一处，ADR-048 决策 7；3.0 加 kuaishou）
+_SUPPORTED_PLATFORMS: tuple[str, ...] = ("tiktok", "kuaishou")
 
 
 def load_account_config(path: Path, name: str) -> AccountConfig:
@@ -1125,7 +1170,7 @@ def load_account_config(path: Path, name: str) -> AccountConfig:
         raise ConfigError(f"config.toml 的 [accounts.{name}] 必须是表，实际是 {type(raw).__name__}")
     cfg = _build(AccountConfig, raw, f"accounts.{name}")
     if cfg.platform not in _SUPPORTED_PLATFORMS:
-        raise ConfigError(f"平台 {cfg.platform} 未实现（2.1 只支持 tiktok）")
+        raise ConfigError(f"平台 {cfg.platform} 未实现（3.0 支持 tiktok / kuaishou）")
     return cfg
 
 

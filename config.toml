@@ -39,6 +39,25 @@ max_per_day = 1
 glossary = "docs/standards/005-fabric-glossary.md"
 # language = "zh"        # 3.0 多语言预留，2.1 不启用
 
+[accounts.kuaishou_xys]
+# 3.0 快手来源账号段（ADR-058/061）。账号名仅作可读标注 + 商品反查的数据源名
+# （product_resolve 遍历 accounts 里 platform=="kuaishou" 的段 = 数据源，谁先命中用谁）。
+# ⚠️ 不按账号段写任何店铺/ID 分支 —— 加源 = 加一段配置。
+platform = "kuaishou"
+# 国内平台 hashtag 固定格（本地拼，不经 LLM；不再用东南亚地区词）
+hashtag_base = ["香云纱", "丝绸"]
+glossary = "docs/standards/005-fabric-glossary.md"
+
+[steps.opening_cut]
+# 快手「剪开价」规则引擎 + 短片段口径（ADR-061 决策 1 / ADR-058 决策 5）
+# 命中敏感词 ⇒ 命中句起点之后整段剪掉（开价是平台违规内容，规则命中即可，不做 LLM 判断）。
+# 初始词表（prompt 指定 4 个 + 12-28 真实 ASR 发现的明显开价词）；完整清单 02 后续补。
+banned_words = ["上车", "开价", "倒计时", "321", "三二一", "改价", "小黄车", "一号链接", "秒杀"]
+# 短片段口径：讲解回放 < 本值 ⇒ 低价值信号，降级/淘汰并如实记录（不设直接成片档）
+min_video_seconds = 60.0
+# 剪开价剪后剩余可用区间下限（秒）：低于本值 ⇒ 无可用内容，不出片
+min_keep_seconds = 5.0
+
 [steps.download]
 # 分片大小（字节）。ADR-004 决策 5：单片重试代价小，812MB ≈ 102 片
 chunk_bytes = 8388608
