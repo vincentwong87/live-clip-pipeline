@@ -95,6 +95,35 @@ GitHub → vincentwong87/live-clip-pipeline
 
 ---
 
+## 6. benchmark 门禁（warning 形态）
+
+**依据**：[ADR-054](../adr/054-gold-layering-and-gating.md) 决策 4 —— 门禁 = warning 形态，不是阻断。
+
+**触发（改完之后、合入之前必跑）**：
+
+- 改 scoring 打分阈值 / 权重
+- 改 `keep_top_n`（match 选片上限）
+- 改词库（STD-005 术语表）
+- 改 trim15 参数（滑窗 / 地板 / 拼接）
+- 改 copy 文案 prompt / 句式
+- 改剪辑风格（`style`）
+
+**动作**：
+
+```bash
+python scripts/benchmark.py run --version <v> --baseline data/benchmark/<v>/baseline
+```
+
+- 报告自动留档 `data/benchmark/<v>/reports/`（md + json，`data/` 已 gitignore 不入库）
+- 跨风格（基线 `style` ≠ 当前 `style`）diff 结论强制「不可判」—— 只在同风格内比
+
+**边界**：
+
+- **只出报告、不阻断合入**；报告结论「退化 / 不可判」是 review 输入，不是合并闸门
+- 阈值阻断（spec S-2.3-6「包 D 回归门禁」）**延 3.1**（gold 积累不够，硬门槛会误伤）
+
+---
+
 ## 关联
 
 - 用户级 `MEMORY.md`「Git 授权边界」—— 红线全文（本文件的上游）

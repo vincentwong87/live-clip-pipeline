@@ -103,6 +103,21 @@ class Workspace:
         """本地缓存目录（款图缓存等）。"""
         return self.root / "cache"
 
+    @property
+    def assets(self) -> Path:
+        """资产目录（全局）—— 资产台账 + 候选清单（ADR-049 资产清单与分层，2.1 新增）。
+
+        现状由 ``assets/ledger.py::ledger_path(root)`` 与
+        ``assets/collector.py::candidates_path(root, session)`` 直接 ``root / "assets"``
+        硬编码；此处补权威入口，将来加租户前缀只改 Workspace 一处（ADR-003 决策 3）。
+        """
+        return self.root / "assets"
+
+    @property
+    def archive(self) -> Path:
+        """归档目录（全局）—— ``archive_session.py`` 归档中间态的目标（ADR-020）。"""
+        return self.root / "archive"
+
     # ── 常用子路径的便捷派生（仍只到目录层，不含文件名） ────────────────────
     @property
     def feishu_img(self) -> Path:

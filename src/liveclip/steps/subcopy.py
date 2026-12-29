@@ -512,6 +512,22 @@ def run(
             fixes = fixes + tag_hits
         fixed_tags = list(merge_hashtags(fixed_specific, hashtag_base))
 
+        # ⚠️ **basis.claim 也走同一套词表纠错**（扩覆盖范围，纠错逻辑本身不变）——
+        # 主张复述主播原话，同样会照抄 ASR 错字（实测 g16 claim 仍写「高织棉」）。
+        # 留痕字段名 ``basis[<i>].claim`` 指明是哪条依据被纠。
+        fixed_basis = generated.basis
+        if generated.basis:
+            claim_fields = {
+                f"basis[{idx}].claim": basis.claim for idx, basis in enumerate(generated.basis)
+            }
+            fixed_claims, claim_fixes = apply_term_fixes(claim_fields, glossary)
+            if claim_fixes:
+                fixed_basis = tuple(
+                    replace(basis, claim=fixed_claims[f"basis[{idx}].claim"])
+                    for idx, basis in enumerate(generated.basis)
+                )
+                fixes = fixes + claim_fixes
+
         item = StyleCopy(
             style_index=material.style_index,
             segment_id=material.segment_id,
@@ -521,7 +537,7 @@ def run(
             description=corrected["description"],
             hashtags=tuple(fixed_tags),
             specific_tag=fixed_specific,
-            basis=generated.basis,
+            basis=fixed_basis,
             term_fixes=tuple(fixes),
         )
 

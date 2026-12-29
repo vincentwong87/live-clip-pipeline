@@ -808,3 +808,12 @@ title_color = "white"
 subtitle_color = "0xFFE08A"
 title_y = 165
 subtitle_y = 305
+
+[benchmark.llm_eval]
+# benchmark LLM 文案评分开关 + 预算上限（ADR-051 决策 6 / 2.3 最小闭环）
+# ⚠️ 2.3 最小闭环默认关闭 —— 确定性指标优先，LLM 只补「无确定性判据」的文案层。
+# ⚠️ 预算上限 max_tokens_per_run / max_calls 为建议初值，**待 03 实测标定**（报 02 后按实测调整）。
+enabled = false
+model = "MiniMax-M3.1-Flash"
+max_tokens_per_run = 20000
+max_calls = 20
