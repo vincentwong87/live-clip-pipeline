@@ -13,6 +13,7 @@ from typing import Any
 from liveclip.core.match_result import (
     MATCH_RESULT_REL,
     dedup_dropped_group_ids,
+    kept_group_ids,
     load_match_result,
 )
 
@@ -96,3 +97,42 @@ def test_dedup_dropped_group_ids_corrupt_file_returns_empty(tmp_path: Path) -> N
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{broken", encoding="utf-8")
     assert dedup_dropped_group_ids(tmp_path) == set()
+
+
+def test_kept_group_ids_missing_or_malformed_returns_none(tmp_path: Path) -> None:
+    # 1) 文件缺失 → None（match 没跑）
+    assert kept_group_ids(tmp_path) is None
+
+    # 2) 损坏文件 → None
+    path = tmp_path / MATCH_RESULT_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{broken", encoding="utf-8")
+    assert kept_group_ids(tmp_path) is None
+
+    # 3) 无 dedup 块 → None
+    _write(tmp_path, {"groups": []})
+    assert kept_group_ids(tmp_path) is None
+
+    # 4) dedup 不是 dict → None
+    _write(tmp_path, {"dedup": ["x"]})
+    assert kept_group_ids(tmp_path) is None
+
+    # 5) 无 kept 字段 → None
+    _write(tmp_path, {"dedup": {"dropped": [{"group_id": 1}]}})
+    assert kept_group_ids(tmp_path) is None
+
+    # 6) kept 不是 list → None
+    _write(tmp_path, {"dedup": {"kept": "7"}})
+    assert kept_group_ids(tmp_path) is None
+
+
+def test_kept_group_ids_empty_list_returns_empty_set(tmp_path: Path) -> None:
+    _write(tmp_path, {"dedup": {"kept": [], "dropped": []}})
+    result = kept_group_ids(tmp_path)
+    assert result == set()
+    assert result is not None
+
+
+def test_kept_group_ids_parses_int_list_and_skips_invalid(tmp_path: Path) -> None:
+    _write(tmp_path, {"dedup": {"kept": [7, 4, "9", None, "abc", True, 3.5]}})
+    assert kept_group_ids(tmp_path) == {7, 4}

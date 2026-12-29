@@ -37,11 +37,15 @@ from pathlib import Path
 import pytest
 from smoke_fixtures import (
     DENSE_GROUP_LONG,
+    DENSE_GROUP_OUT,
     DENSE_GROUP_SHORT,
     DENSE_LONG_RANGE,
     DENSE_SHORT_RANGE,
+    DENSE_SUBSET_LONG_RANGE,
+    DENSE_SUBSET_OUT_RANGE,
     SmokeFixture,
     build_dense_fixture,
+    build_dense_fixture_kept_subset,
     build_fixture,
 )
 from smoke_support import StubEnv, build_stub_env, run_batch_cli
@@ -81,6 +85,15 @@ def dense_fixture(tmp_path: Path, ffmpeg_path: str) -> SmokeFixture:
     repo_root = Path(__file__).resolve().parents[2]
     config = repo_root / "config.toml"
     return build_dense_fixture(root, config, ffmpeg_path)
+
+
+@pytest.fixture
+def kept_subset_fixture(tmp_path: Path, ffmpeg_path: str) -> SmokeFixture:
+    """T69 kept 对齐负路径 dense 场次（3 组：``dedup.kept=[1,2]``，组 3 在 kept 外）。"""
+    root = tmp_path / "data"
+    repo_root = Path(__file__).resolve().parents[2]
+    config = repo_root / "config.toml"
+    return build_dense_fixture_kept_subset(root, config, ffmpeg_path)
 
 
 def _env(fixture: SmokeFixture) -> StubEnv:
@@ -523,3 +536,80 @@ def test_package_decoupled_from_copy_json(
     meta = json.loads((dense_fixture.packaged_dir / f"{long_key}.json").read_text(encoding="utf-8"))
     assert meta.get("title") == "香云纱·盘扣·真丝", meta
     assert meta.get("style_code") == "SMOKE-SKU-001", meta
+
+
+# ── T69：dense kept 对齐负路径（S-7 验收）──────────────────────────────────
+
+
+def test_dense_style_kept_alignment(
+    kept_subset_fixture: SmokeFixture,
+    repo_root: Path,
+) -> None:
+    """T69：dense 精剪保留组 = 聚类组 ∩ match ``dedup.kept``（负路径端到端）。
+
+    夹具 3 个 dense 区间 → 3 组，match ``dedup.kept = [1, 2]``：
+
+    - 组 1 short（kept 内，锚定 1.2s < 地板）⇒ 被地板跳过；
+    - 组 2 long（kept 内，锚定 11.4s ≥ 地板）⇒ 出片；
+    - 组 3 long（kept 外，锚定 11.4s ≥ 地板）⇒ 应被 kept 对齐剔除。
+
+    ⚠️ 组 3 时长 ≥ 地板是**区分度关键**：T69 未修（旧口径只按 dropped 反向过滤）
+    时组 3 会真出片；kept 对齐后它不该出片。
+    """
+    floor = _trim_floor(kept_subset_fixture)
+    proc = run_batch_cli(
+        _dense_cli_args(kept_subset_fixture),
+        env=_env(kept_subset_fixture).env,
+        cwd=repo_root,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 0, output
+
+    trimmed = kept_subset_fixture.recut_dir / "trimmed"
+    trim_report = json.loads((trimmed / "trim_report.json").read_text(encoding="utf-8"))
+
+    # ── 1. kept 对齐口径（T69 新字段）──────────────────────────────────
+    assert trim_report.get("style") == "dense", trim_report
+    assert trim_report.get("candidate_source") == "match_kept", trim_report
+    assert trim_report.get("clusters_total") == 3, trim_report
+    assert trim_report.get("groups_total") == 2, trim_report
+    assert trim_report.get("kept_aligned_dropped") == [DENSE_GROUP_OUT], trim_report
+    assert DENSE_GROUP_SHORT not in trim_report.get("kept_aligned_dropped", []), trim_report
+    assert DENSE_GROUP_LONG not in trim_report.get("kept_aligned_dropped", []), trim_report
+
+    # ── 2. 正路径不受影响：组 1 被地板跳过、组 2 正常出片 ──────────────
+    assert trim_report.get("skipped") == 1, trim_report
+    assert trim_report.get("succeeded") == 1, trim_report
+    assert trim_report.get("failed") == 0, trim_report
+    trim_rows = trim_report.get("rows")
+    assert isinstance(trim_rows, list) and len(trim_rows) == 1, trim_report
+    long_row = trim_rows[0]
+    assert int(long_row["group"]) == DENSE_GROUP_LONG, long_row
+    assert long_row.get("status") == "ok", long_row
+    assert long_row.get("style") == "dense", long_row
+    assert float(long_row["duration"]) >= floor, long_row
+
+    # ── 3. trimmed/ 只含 kept 内长组（组 2）；组 1（地板）/ 组 3（kept 外）无产物 ──
+    trimmed_mp4s = sorted(p.name for p in trimmed.glob("*.mp4"))
+    assert trimmed_mp4s == [f"group{DENSE_GROUP_LONG:02d}_精剪.mp4"], trimmed_mp4s
+    assert not (trimmed / f"group{DENSE_GROUP_SHORT:02d}_精剪.mp4").exists()
+    assert not (trimmed / f"group{DENSE_GROUP_OUT:02d}_精剪.mp4").exists()
+
+    # ── 4. package 只出组 2 成片（组 3 无精剪 ⇒ 不进成片）──────────────
+    _assert_packaged(kept_subset_fixture, output)
+    long_key = f"{kept_subset_fixture.session}@{DENSE_SUBSET_LONG_RANGE[0]:.3f}"
+    out_key = f"{kept_subset_fixture.session}@{DENSE_SUBSET_OUT_RANGE[0]:.3f}"
+    short_key = f"{kept_subset_fixture.session}@{DENSE_SHORT_RANGE[0]:.3f}"
+    # upload_prepare 会多产一份 ``<key>.published.mp4`` ⇒ 只比成片主文件
+    packaged_names = sorted(
+        p.name
+        for p in kept_subset_fixture.packaged_dir.glob("*.mp4")
+        if not p.name.endswith(".published.mp4")
+    )
+    assert packaged_names == [f"{long_key}.mp4"], packaged_names
+    assert not (kept_subset_fixture.packaged_dir / f"{out_key}.mp4").exists()
+    assert not (kept_subset_fixture.packaged_dir / f"{short_key}.mp4").exists()
+    meta = json.loads(
+        (kept_subset_fixture.packaged_dir / f"{long_key}.json").read_text(encoding="utf-8")
+    )
+    assert meta.get("title") == "香云纱盘扣上衣2", meta

@@ -299,7 +299,14 @@ def test_edit_asr_mapping_appends_token_to_target_row_only(sandbox: _Sandbox) ->
     assert len(changed) == 1
     old_line, new_line = changed[0]
     assert old_line.startswith("| **四经绞罗** |")
-    assert new_line == old_line.replace("`四经角罗`|", "`四经角罗` `测试错词甲`|", 1)
+    # 只改「常见 ASR 错词」单元格：其余单元格逐字不变，错词追加在既有 token 之后
+    # （不写死该行原有错词列内容 —— 词库增删错词不应让测试变红）
+    old_cells = old_line.split("|")
+    new_cells = new_line.split("|")
+    assert new_cells[:4] == old_cells[:4]
+    assert new_cells[5:] == old_cells[5:]
+    trail = old_cells[4][len(old_cells[4].rstrip()) :]
+    assert new_cells[4] == f"{old_cells[4].rstrip()} `测试错词甲`{trail}"
     assert "`测试错词甲`" in new_line
 
     fp = content_fingerprint("测试错词甲")
@@ -353,8 +360,16 @@ def test_edit_selling_class_updates_only_class_cell(sandbox: _Sandbox) -> None:
     changed = [(old, new) for old, new in zip(before_lines, after_lines, strict=True) if old != new]
     assert len(changed) == 1
     old_line, new_line = changed[0]
-    assert old_line == "| **压皱的处理** | — | — |  | 待补：依据 |"
-    assert new_line == "| **压皱的处理** | 强·工艺 | — |  | 待补：依据 |"
+    old_cells = old_line.split("|")
+    new_cells = new_line.split("|")
+    # 结构断言（不写死备注列字面 —— 词库回填依据后备注列会变）：
+    # 行格式 = | 词 | 卖点分类 | 其他列... |；只允许卖点分类列变化，其余列逐字节一致
+    assert len(old_cells) == len(new_cells) == 7  # 首尾空段 + 5 列
+    assert old_cells[1].strip() == "**压皱的处理**"
+    assert old_cells[2].strip() == "—"
+    assert new_cells[2].strip() == "强·工艺"
+    assert old_cells[:2] == new_cells[:2]
+    assert old_cells[3:] == new_cells[3:]
 
     fp = content_fingerprint("压皱的处理")
     records = sandbox.ledger_records()
