@@ -420,9 +420,25 @@ def save_resolve_cache(root: Path, cache: dict[str, Any]) -> Path:
     return path
 
 
-def _cache_key(product_id: str, title: str) -> str:
+def _source_fingerprint(sources: Sequence[ProductSource]) -> str:
+    """数据源名单指纹：``":".join(sorted(name))``（空名单 → 空串）。
+
+    缓存 key 带指纹 ⇒ **数据源名单一变（如加入店 B 账号段）旧缓存自然 miss**，
+    不会用「只有店 A 时查不到」的负缓存挡住「店 A + 店 B」的命中（ADR-061 决策 5）。
+    """
+    return ":".join(sorted(str(source.name) for source in sources))
+
+
+def _cache_key(
+    product_id: str,
+    title: str,
+    sources: Sequence[ProductSource] = (),
+) -> str:
+    """反查缓存 key：``id:{pid}@{fp}`` / ``title:{title}@{fp}``（正/负缓存统一带指纹）。"""
     pid = (product_id or "").strip()
-    return f"id:{pid}" if pid else f"title:{title.strip()}"
+    fp = _source_fingerprint(sources)
+    base = f"id:{pid}" if pid else f"title:{title.strip()}"
+    return f"{base}@{fp}"
 
 
 def _info_from_dict(payload: Mapping[str, Any]) -> ProductInfo:
@@ -477,7 +493,7 @@ def resolve_product(
         raw_entries = cache.setdefault("entries", {})
         if isinstance(raw_entries, dict):
             entries = raw_entries
-    key = _cache_key(pid, ttl)
+    key = _cache_key(pid, ttl, sources)
 
     if entries is not None and key in entries:
         cached = entries[key]
