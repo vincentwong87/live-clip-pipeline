@@ -11,13 +11,17 @@ STD-004 §1 的三条硬规定：
 ADR-003 决策 3 挂载点 1：路径由 ``Workspace`` 对象派生，改布局只改一处。
 
 **3.0 生命周期分层**（ADR-060，2026-12-29）—— ``data/`` 顶层按生命周期分层，
-来源降级为 ``session_id``（= **unit_id**，带平台前缀，如 ``tt_<replay_id>``）的前缀：
+来源降级为 ``session_id``（= **unit_id**，带平台前缀）的前缀：
+
+- TikTok（单段）：``unit_id = tt_<replayId>`` → 目录单层 ``<unit>/``；
+- 快手（两段，商品→回放，ADR-058 决策 2）：``unit_id = ks_<itemId>_<videoId>``
+  → 目录**两层** ``ks_<itemId>/<videoId>/``（unit_id 里第二个 ``_`` = 目录的 ``/``）。
 
 ```
-data/raw/<unit_id>/             原始素材（不可变，只增不删）
-data/work/<unit_id>/            过程数据（可重算，可安全清理）
+data/raw/<unit_dir>/             原始素材（不可变，只增不删）
+data/work/<unit_dir>/            过程数据（可重算，可安全清理）
   segments/ audio/ unmatched/ clips/ recut/
-data/output/<unit_id>/          成片（交付物，要备份；原 clips/_packaged/）
+data/output/<unit_dir>/          成片（交付物，要备份；原 clips/_packaged/）
 data/ledger/ reports/ cache/ assets/ archive/   全局状态（不变）
 ```
 
@@ -37,9 +41,11 @@ from pathlib import Path
 __all__ = [
     "PREFIX_PLATFORMS",
     "UNIT_PLATFORMS",
+    "UnitKey",
     "Workspace",
     "make_unit_id",
     "parse_unit_id",
+    "parse_unit_key",
     "remap_legacy_path",
     "resolve_unit_id",
 ]
@@ -50,12 +56,30 @@ UNIT_PLATFORMS: dict[str, str] = {"tiktok": "tt", "kuaishou": "ks"}
 PREFIX_PLATFORMS: dict[str, str] = {v: k for k, v in UNIT_PLATFORMS.items()}
 
 
-def make_unit_id(platform: str, source_id: str) -> str:
-    """组装 ``unit_id = <前缀>_<source_id>``（如 ``tt_7719888801599179541``）。
+@dataclass(frozen=True, slots=True)
+class UnitKey:
+    """``unit_id`` 的拆解结果（ADR-058 决策 2：快手两段、TikTok 单段）。
+
+    :param platform: ``tiktok`` / ``kuaishou``；无合法前缀（如测试用 ``s1``）为空串
+    :param item_id: 快手第一段 = 商品 ID（``itemId``）；TikTok / 无前缀为空串
+    :param source_id: 平台原始 ID（TikTok = replayId；快手 = videoId）
+    """
+
+    platform: str
+    item_id: str
+    source_id: str
+
+
+def make_unit_id(platform: str, source_id: str, *, item_id: str = "") -> str:
+    """组装 ``unit_id``（ADR-058 决策 2）：
+
+    - TikTok：``tt_<source_id>``（单段：场次即主键）；
+    - 快手：``ks_<item_id>_<source_id>``（两段：商品主键 + 回放子项，**要求 item_id**）。
 
     已带合法前缀的值原样返回（幂等）。
     """
     source_id = source_id.strip()
+    item_id = item_id.strip()
     prefix, sep, rest = source_id.partition("_")
     if sep and prefix in PREFIX_PLATFORMS and rest:
         return source_id
@@ -63,19 +87,59 @@ def make_unit_id(platform: str, source_id: str) -> str:
         code = UNIT_PLATFORMS[platform]
     except KeyError as exc:
         raise ValueError(f"未知平台 {platform!r}（已实现：{sorted(UNIT_PLATFORMS)}）") from exc
+    if platform == "kuaishou":
+        if not item_id or item_id == "0":
+            raise ValueError(
+                f"快手的 unit_id 需要 item_id（ks_<itemId>_<videoId>）—— item_id={item_id!r} 不合法"
+            )
+        return f"{code}_{item_id}_{source_id}"
     return f"{code}_{source_id}"
 
 
-def parse_unit_id(unit_id: str) -> tuple[str, str]:
-    """拆 ``unit_id`` → ``(platform, source_id)``。
+def parse_unit_key(unit_id: str) -> UnitKey:
+    """拆 ``unit_id`` → :class:`UnitKey`（平台 / 商品 ID / 原始 ID）。
 
-    合法前缀（``tt_`` / ``ks_``）→ 对应平台 + 去掉前缀的平台原 ID；
-    无合法前缀（如测试用 ``s1``）→ ``("", unit_id)``。
+    - ``tt_<replayId>`` → ``(tiktok, "", replayId)``；
+    - ``ks_<itemId>_<videoId>`` → ``(kuaishou, itemId, videoId)``；
+    - 旧形态 ``ks_<videoId>``（迁移前单段，无商品段）→ ``(kuaishou, "", videoId)``
+      （只用于兼容读取历史数据，新写入一律两段）；
+    - 无合法前缀（如测试用 ``s1``）→ ``("", "", unit_id)``。
     """
     prefix, sep, rest = unit_id.partition("_")
     if sep and prefix in PREFIX_PLATFORMS and rest:
-        return PREFIX_PLATFORMS[prefix], rest
-    return "", unit_id
+        platform = PREFIX_PLATFORMS[prefix]
+        if platform == "kuaishou":
+            item_id, sep2, video_id = rest.partition("_")
+            if sep2 and video_id:
+                return UnitKey(platform=platform, item_id=item_id, source_id=video_id)
+            return UnitKey(platform=platform, item_id="", source_id=rest)
+        return UnitKey(platform=platform, item_id="", source_id=rest)
+    return UnitKey(platform="", item_id="", source_id=unit_id)
+
+
+def parse_unit_id(unit_id: str) -> tuple[str, str]:
+    """拆 ``unit_id`` → ``(platform, source_id)``（兼容旧调用）。
+
+    - 合法前缀（``tt_`` / ``ks_``）→ 对应平台 + 平台原始 ID
+      （快手两段 ``ks_<itemId>_<videoId>`` 的 ``source_id`` = ``videoId``；
+      要拿 ``itemId`` 用 :func:`parse_unit_key`）；
+    - 无合法前缀（如测试用 ``s1``）→ ``("", unit_id)``。
+    """
+    key = parse_unit_key(unit_id)
+    return key.platform, key.source_id
+
+
+def unit_dir_relpath(unit_id: str) -> Path:
+    """``unit_id`` → 生命周期目录下的相对路径（ADR-058 决策 2 + ADR-060）。
+
+    - 快手两段 ``ks_<itemId>_<videoId>`` → ``ks_<itemId>/<videoId>``（**两层**）；
+    - TikTok 单段 ``tt_<replayId>`` / 无前缀 id → 单层 ``<unit_id>``。
+    """
+    key = parse_unit_key(unit_id)
+    if key.platform == "kuaishou" and key.item_id and key.source_id:
+        code = UNIT_PLATFORMS["kuaishou"]
+        return Path(f"{code}_{key.item_id}") / key.source_id
+    return Path(unit_id)
 
 
 def resolve_unit_id(
@@ -108,6 +172,10 @@ def resolve_unit_id(
             platform = load_account_config(Path(config_path), active).platform
         except Exception:
             platform = "tiktok"
+    if platform == "kuaishou":
+        raise ValueError(
+            "快手 unit_id 是两段（ks_<itemId>_<videoId>），不能从纯数字推断 —— 请直接传完整 unit_id"
+        )
     return make_unit_id(platform, value)
 
 
@@ -117,8 +185,8 @@ class Workspace:
 
     :param root: 数据根目录，如 ``data/``
     :param session_id: **落盘单位 ID（unit_id）**，如 ``tt_7719888801599179541``
-        （或快手的 ``ks_<video_id>``）。**必填** —— 路径派生全依赖它。
-        ⚠️ 与开拍 LLM 会话 ID 无关。
+        （TikTok 单段）或 ``ks_<itemId>_<videoId>``（快手两段）。**必填** ——
+        路径派生全依赖它。⚠️ 与开拍 LLM 会话 ID 无关。
     :param tenant_id: 租户标识。V1 只有一个使用者，恒为 ``default``；
         字段存在的意义是**将来加租户前缀时不必逐处改路径**（ADR-003 决策 3）。
     """
@@ -136,23 +204,33 @@ class Workspace:
     @property
     def platform(self) -> str:
         """平台（``tiktok`` / ``kuaishou``）；无前缀的 id 返回空串。"""
-        return parse_unit_id(self.session_id)[0]
+        return parse_unit_key(self.session_id).platform
+
+    @property
+    def item_id(self) -> str:
+        """商品 ID（快手第一段 ``itemId``）；TikTok / 无前缀为空串。"""
+        return parse_unit_key(self.session_id).item_id
 
     @property
     def source_id(self) -> str:
-        """平台原始 ID（去掉前缀；TikTok 即回放 ID）。"""
-        return parse_unit_id(self.session_id)[1]
+        """平台原始 ID（TikTok = 回放 ID；快手 = videoId）。"""
+        return parse_unit_key(self.session_id).source_id
+
+    @property
+    def unit_relpath(self) -> Path:
+        """生命周期目录下的相对路径：快手两层 ``ks_<itemId>/<videoId>``，其余单层。"""
+        return unit_dir_relpath(self.session_id)
 
     # ── 生命周期分层（ADR-060）────────────────────────────────────────────
     @property
     def raw(self) -> Path:
-        """① 原始素材目录：``data/raw/<unit_id>/``（不可变，只增不删）。"""
-        return self.root / "raw" / self.session_id
+        """① 原始素材目录：``data/raw/<unit_dir>/``（不可变，只增不删）。"""
+        return self.root / "raw" / self.unit_relpath
 
     @property
     def work_dir(self) -> Path:
-        """② 过程数据根：``data/work/<unit_id>/``（可重算，可安全清理）。"""
-        return self.root / "work" / self.session_id
+        """② 过程数据根：``data/work/<unit_dir>/``（可重算，可安全清理）。"""
+        return self.root / "work" / self.unit_relpath
 
     @property
     def session_dir(self) -> Path:
@@ -165,11 +243,11 @@ class Workspace:
 
     @property
     def output(self) -> Path:
-        """③ 成片出口：``data/output/<unit_id>/``（交付物，要备份）。
+        """③ 成片出口：``data/output/<unit_dir>/``（交付物，要备份）。
 
         原 ``clips/_packaged/`` 的位置；package / cover / upload_prepare / publish 共用。
         """
-        return self.root / "output" / self.session_id
+        return self.root / "output" / self.unit_relpath
 
     @property
     def segments(self) -> Path:

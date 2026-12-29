@@ -20,15 +20,20 @@
 
 from __future__ import annotations
 
+import json
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "OPENING_CUT_FILENAME",
     "BannedHit",
+    "OpeningCutError",
     "OpeningCutResult",
     "build_dense_ranges",
+    "ensure_opening_cut_applied",
     "mask_hit_text",
     "normalize_for_match",
     "scan_banned_words",
@@ -238,3 +243,33 @@ def short_clip_gate(duration_seconds: float, *, min_video_seconds: float) -> dic
         "min_video_seconds": threshold,
         "reason": "ok",
     }
+
+
+#: 剪开价留痕文件名（``work/<unit_dir>/segments/opening_cut.json``）
+OPENING_CUT_FILENAME = "opening_cut.json"
+
+
+class OpeningCutError(RuntimeError):
+    """快手链路缺少/未通过剪开价留痕 —— 出片前硬校验失败（快手必走剪开价）。"""
+
+
+def ensure_opening_cut_applied(work_dir: Path) -> dict[str, Any]:
+    """快手链路出片前校验：``segments/opening_cut.json`` 必须存在且 ``usable``。
+
+    ADR-061 决策 1：开价是平台违规内容 ⇒ 快手链路**必走剪开价**（规则引擎）。
+    没有留痕 / 留痕判不可用 ⇒ 拒绝出片（硬失败，不静默跳过）。
+    """
+    path = work_dir / "segments" / OPENING_CUT_FILENAME
+    if not path.exists():
+        raise OpeningCutError(f"快手链路必走剪开价：缺少留痕 {path}（请先跑 opening_cut 步骤）")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise OpeningCutError(f"剪开价留痕读取失败 {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise OpeningCutError(f"剪开价留痕根节点不是对象：{path}")
+    if not payload.get("usable"):
+        raise OpeningCutError(
+            f"剪开价留痕判不可用（usable=false：{payload.get('skip_reason', '')}）—— 不出片"
+        )
+    return payload

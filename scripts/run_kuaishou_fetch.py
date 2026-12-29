@@ -68,6 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--cdp-port", type=int, default=9222, help="已登录 Chrome 的调试端口（默认 9222）"
     )
     parser.add_argument(
+        "--config",
+        default=Path("config.toml"),
+        type=Path,
+        help="配置路径（读 platform=kuaishou 的账号段作商品反查数据源，默认 config.toml）",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="只抓列表 + 写 manifest，不下载（不产生 mp4）",
@@ -104,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
             max_downloads=args.max_downloads,
             download=not args.dry_run,
             progress=_progress,
+            config_path=args.config,
         )
     except KuaishouError as exc:
         print(f"硬失败：{exc}", file=sys.stderr)
@@ -113,8 +120,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"时间窗：{payload['time_start_iso']} → {payload['time_end_iso']}")
     print(
         f"抓到 {summary.fetched} 条（total={payload['list_total']}）｜"
-        f"quality==1（合格）{summary.quality_ok} 条｜"
-        f"非合格跳过 {summary.skipped_quality} 条"
+        f"gate 通过 {summary.gate_passed} 条｜"
+        f"淘汰 {summary.skipped_quality + summary.skipped_missing_item + summary.skipped_product} 条"
+        f"（非合格 {summary.skipped_quality}｜缺商品ID {summary.skipped_missing_item}｜"
+        f"款号查不到 {summary.skipped_product}）"
+        + (f"｜反查报错未判定 {summary.gate_errors} 条" if summary.gate_errors else "")
     )
     if args.dry_run:
         print("dry-run：只写 manifest，未下载")

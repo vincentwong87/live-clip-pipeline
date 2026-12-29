@@ -265,16 +265,16 @@ def main() -> int:
     # ⚠️ **源视频** = ``data/raw/<unit_id>/<unit_id>.mp4``（run_batch
     # 的 download 步产物）⇒ 编排层不需要再传 ``--source``。
     if args.session:
-        from liveclip.core.workspace import resolve_unit_id
+        from liveclip.core.workspace import Workspace, resolve_unit_id
 
         unit_id = resolve_unit_id(args.session, config_path=args.config)
-        unit_work = args.root / "work" / unit_id
+        unit_ws = Workspace(root=args.root, session_id=unit_id)
         if args.segments_dir is None:
-            args.segments_dir = unit_work / "segments"
+            args.segments_dir = unit_ws.segments
         if args.source is None:
-            args.source = args.root / "raw" / unit_id / f"{unit_id}.mp4"
+            args.source = unit_ws.raw / f"{unit_id}.mp4"
         if args.out is None:
-            args.out = unit_work / "recut"
+            args.out = unit_ws.recut
     else:
         # ⚠️ **探针期兜底** —— 无 --session 时保留硬编码默认（探针复现用）
         args.segments_dir = args.segments_dir or DEFAULT_SEGMENTS

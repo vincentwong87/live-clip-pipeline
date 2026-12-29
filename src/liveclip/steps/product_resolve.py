@@ -5,16 +5,17 @@
 
 ::
 
-    data/raw/<unit_id>/meta.json                    ← item_id / item_title（入口写入）
+    data/raw/<unit_dir>/meta.json                    ← item_id / item_title（入口写入）
       │ resolve_product(item_id, title) → 多源轮询（config 里 platform=kuaishou 的账号段）
       ▼
-    data/work/<unit_id>/recut/product/product_resolve.json   ← 本步骤产出
-        status=found   → style_code / sku_codes / colors / sizes / source / matched_by
-        status=unknown → reason / tried_sources / tried_keys（**不是错误**，不阻断链路）
+    data/work/<unit_dir>/recut/product/product_resolve.json   ← 本步骤产出
+        status=found → style_code / sku_codes / colors / sizes / source / matched_by
 
-- **结果三态**：销量通道本轮未取证 ⇒ ``sales.state = "unknown"``（**绝不写 0**）、
-  销量信号不参与；出片/报告显式标记「销量未知」。
-- **款号缺失**（Unknown 或 SKU 解析失败）⇒ 「待映射」占位，不硬猜、不阻断。
+- **入口 gate 已保证款号可反查**（ADR-061 决策 5）：款号查不到的回放在入口就被淘汰
+  （``kuaishou.gate_record``），不会进链路；本步骤保留供需要时单独重跑反查 ——
+  若单独跑时仍 ``Unknown``（或款号为空）⇒ **硬失败**（不是「待映射」占位）。
+- **销量三态**：销量通道本轮未取证 ⇒ ``sales.state = "unknown"``（**绝不写 0**）、
+  销量信号不参与；出片/报告显式标记「销量未知」（款号查到 + 销量未知照常剪）。
 - 缓存 ``data/cache/product_resolve_cache.json`` 含「已知查不到」。
 """
 
@@ -70,12 +71,12 @@ def run(ws: Workspace, cfg: ProductResolveConfig, report: ReportWriter) -> StepO
     )
     save_resolve_cache(ws.root, cache)
 
-    if isinstance(result, ProductInfo):
+    if isinstance(result, ProductInfo) and result.style_code:
         payload: dict[str, Any] = {
             "unit_id": ws.session_id,
+            "item_id": item_id,
             **result.to_dict(),
             "style_code": result.style_code,
-            "style_code_resolved": result.style_code or "待映射",
             "sales": sales_unknown_block([result.source]),
             "resolved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
@@ -86,7 +87,7 @@ def run(ws: Workspace, cfg: ProductResolveConfig, report: ReportWriter) -> StepO
         report.success(
             "product_resolve",
             ws.session_id,
-            f"商品反查命中：款号 {result.style_code or '待映射'}（SKU {len(result.sku_codes)} 个，"
+            f"商品反查命中：款号 {result.style_code}（SKU {len(result.sku_codes)} 个，"
             f"来源 {result.source}，键 {result.matched_by}）｜销量未知（{sales_unknown_block([])['note']}）",
             style_code=result.style_code,
             source=result.source,
@@ -100,35 +101,20 @@ def run(ws: Workspace, cfg: ProductResolveConfig, report: ReportWriter) -> StepO
             exit_code=0,
             artifacts=(out_path,),
             message=(
-                f"商品反查命中：款号 {result.style_code or '待映射'}（{len(result.sku_codes)} SKU，"
+                f"商品反查命中：款号 {result.style_code}（{len(result.sku_codes)} SKU，"
                 f"来源 {result.source}）"
             ),
         )
 
-    payload = {
-        "unit_id": ws.session_id,
-        **result.to_dict(),
-        "style_code": "",
-        "style_code_resolved": "待映射",
-        "sales": sales_unknown_block(result.tried_sources),
-        "resolved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-    }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    report.warning(
-        "product_resolve",
-        ws.session_id,
-        f"商品反查未知（**不是错误**，不阻断链路）：{result.reason}"
-        f"｜已试源 {list(result.tried_sources)}｜已试键 {list(result.tried_keys)}"
-        f"｜款号记「待映射」｜销量未知（{sales_unknown_block([])['note']}）",
-        tried_sources=list(result.tried_sources),
-        tried_keys=list(result.tried_keys),
-        source_errors=list(result.source_errors),
-        sales_state="unknown",
-    )
-    return StepOutcome(
-        status="ok",
-        exit_code=0,
-        artifacts=(out_path,),
-        message=f"商品反查未知（{result.reason}）—— 款号记「待映射」，销量未知，不阻断链路",
+    # ── 款号查不到 ⇒ 丢弃（入口 gate 应已拦截；单独跑到这里 = 不该进链路）──
+    if isinstance(result, Unknown):
+        detail = (
+            f"{result.reason}｜已试源 {list(result.tried_sources)}"
+            f"｜已试键 {list(result.tried_keys)}"
+        )
+    else:
+        detail = f"已命中商品但 SKU 解析不出款号（unparsed={list(result.unparsed_skus)}）"
+    raise HardFailure(
+        f"商品详情查不到（款号不可反查）—— 该回放应在入口 gate 被淘汰（ADR-061 决策 5），"
+        f"不硬剪、不占位：{detail}"
     )

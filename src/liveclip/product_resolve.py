@@ -8,13 +8,17 @@
 - 查询顺序：先按 ``product_id`` **精确**轮询全部源 → 全落空再按 ``title`` **精确**轮询
   → 仍落空 = ``Unknown``（**不是错误**，不阻断链路）。
 - **标题只认精确匹配**（去首尾空白后全等）—— 模糊/近似一律不认（取证：近似名会错配到别的款）。
-- **结果三态（有 / 零 / 未知）**：销量通道**尚未取证** ⇒ 恒为「未知」——
+- **款号两级后果（ADR-061 决策 5）**：**款号查不到 → 入口 gate 淘汰该回放**
+  （理由「商品详情查不到」，不下载、不组 unit_id、不硬剪 —— 由 ``kuaishou.gate_record``
+  消费本模块的 ``Unknown``）；**仅销量查不到 → 照常剪**，销量信号降「未知」不参与排序。
+- **销量三态（有 / 零 / 未知）**：销量通道**尚未取证** ⇒ 恒为「未知」——
   ⚠️「未知」绝不写成 ``0``；销量信号不参与，只用内容质量，并记录已试过哪些源。
 - **缓存**（含「已知查不到」的 product_id）：``data/cache/product_resolve_cache.json``
   —— N 源 × 561 商品最坏要 N×561 次调用，别每次重试白跑。
 - **SKU 编码解析**（实测口径，勿猜）：``<款号>-<颜色>-<尺码>``，款号本身可含 ``-``
   （``991-88K2196`` / ``708-X1580-1``）⇒ **从右切两段**（最后 = 码、倒数第二 = 色、
-  其余 = 款号），**不能取第一段**。异常格式（单规格/套装/无码）解析失败 ⇒ 标「待映射」，不硬猜。
+  其余 = 款号），**不能取第一段**。异常格式（单规格/套装/无码）解析失败 ⇒ 款号为空，
+  入口 gate 按「款号不可反查」淘汰（不硬猜）。
 """
 
 from __future__ import annotations
@@ -45,8 +49,6 @@ __all__ = [
     "suggest_style_code",
 ]
 
-#: 待映射占位（SKU 解析失败 / 查不到款号时写进卖点侧字段，不阻断链路）
-PENDING_STYLE_CODE = "待映射"
 #: 销量通道状态（本轮未取证 ⇒ 恒未知，绝不写 0）
 SALES_UNKNOWN_NOTE = "销量通道待取证"
 
@@ -125,7 +127,11 @@ class ProductInfo:
 
 @dataclass(frozen=True, slots=True)
 class Unknown:
-    """反查全落空（**不是错误**，不阻断链路）。"""
+    """反查全落空（纯查询结果，不是异常）。
+
+    入口 gate 把它判「商品详情查不到」→ **淘汰该回放**（ADR-061 决策 5）；
+    单独跑 ``product_resolve`` 步骤时按硬失败报（款号是出片硬前提）。
+    """
 
     product_id: str
     title: str
@@ -494,7 +500,9 @@ def resolve_product(
             tried_keys=tuple(tried_keys),
             source_errors=tuple(source_errors),
         )
-        if entries is not None:
+        # ⚠️ **只有「确定查不到」才进负缓存**（数据源报错/频控 400002 属瞬时错误，
+        # 缓存成 unknown 会把本来查得到的商品永久判死 —— 实测踩到过）
+        if entries is not None and not source_errors:
             entries[key] = {
                 "status": "unknown",
                 "product_id": pid,
@@ -502,7 +510,7 @@ def resolve_product(
                 "reason": reason,
                 "tried_sources": list(tried_sources),
                 "tried_keys": list(tried_keys),
-                "source_errors": list(source_errors),
+                "source_errors": [],
                 "resolved_at": _now(),
             }
         return unknown
@@ -599,12 +607,13 @@ def product_style_code(work_dir: Path) -> str:
 
 
 def suggest_style_code(work_dir: Path) -> str:
-    """package 用款号：**有**商品反查产物才回绑（快手链路）。
+    """package / cover 用款号：**有**商品反查产物才回绑（快手链路）。
 
     - 反查产物存在且款号非空 → 款号；
-    - 产物存在但未知/解析失败 →「待映射」（不阻断链路）；
+    - 产物存在但款号为空/未知 → ``""``（款号查不到的回放已在入口 gate 淘汰，
+      正常不会进链路；这里不造「待映射」占位）；
     - **产物不存在**（TikTok 链路 / 未跑本步骤）→ ``""``（保持原口径，不改 tt 行为）。
     """
     if not (work_dir / PRODUCT_RESOLVE_REL).exists():
         return ""
-    return product_style_code(work_dir) or PENDING_STYLE_CODE
+    return product_style_code(work_dir)

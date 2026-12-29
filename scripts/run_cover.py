@@ -194,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.recut_session
         else None
     )
-    recut_work = args.root / "work" / recut_unit / "recut" if recut_unit else None
+    recut_work = Workspace(root=args.root, session_id=recut_unit).recut if recut_unit else None
 
     cfg: CoverConfig | None = None
     try:
@@ -749,9 +749,11 @@ def _load_visual_descriptions(
 
     :return: ``(画面描述表, 组区间表)``；都没有 ⇒ ``({}, {})``
     """
-    candidates = [root / "work" / resolve_unit_id(session) / "recut"]
+    from liveclip.core.workspace import Workspace as _Ws
+
+    candidates = [_Ws(root=root, session_id=resolve_unit_id(session)).recut]
     if recut_session:
-        candidates.insert(0, root / "work" / resolve_unit_id(recut_session) / "recut")
+        candidates.insert(0, _Ws(root=root, session_id=resolve_unit_id(recut_session)).recut)
     for recut_dir in candidates:
         descriptions = load_visual_descriptions(recut_dir / MATCH_RESULT_REL)
         if descriptions:

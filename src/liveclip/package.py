@@ -899,7 +899,7 @@ def _finalize_package(
     # ⚠️ **文案取自环节 2.6**（ADR-016 决策 2）：``segments/<id>/copy.json``
     # 按款号 / 款式序号索引。**取不到 ⇒ 留空 + 警告，不编造**
     # （spec §3.3 环节 4：文案为空是警告不是硬失败）。
-    meta_platform, meta_source_id = _unit_from_key(ledger_key)
+    meta_platform, meta_item_id, meta_source_id = _unit_from_key(ledger_key)
     meta_path = write_meta_sidecar(
         final,
         clip,
@@ -907,6 +907,8 @@ def _finalize_package(
         replay_id=meta_source_id or _replay_id_from_key(ledger_key),
         platform=meta_platform,
         source_id=meta_source_id,
+        # 快手链路：挂车商品 ID = itemId（ADR-058 决策 2 / ADR-061）；TikTok 仍恒空
+        product_id=meta_item_id,
         title=platform_title,
         description=description,
         hashtags=hashtags,
@@ -1002,22 +1004,23 @@ def _session_of(clip: Path) -> str:
     return ""
 
 
-def _unit_from_key(ledger_key: str) -> tuple[str, str]:
-    """从台账 key 前缀拆出 ``(platform, source_id)``（ADR-060）。
+def _unit_from_key(ledger_key: str) -> tuple[str, str, str]:
+    """从台账 key 前缀拆出 ``(platform, item_id, source_id)``（ADR-058 / ADR-060）。
 
-    3.0 前缀 = ``unit_id``（``tt_<replay_id>`` / ``ks_<video_id>``）；
-    旧数据 key 前缀是裸数字（无平台前缀）⇒ platform 空串、source_id 原样。
+    3.0 前缀 = ``unit_id``（``tt_<replay_id>`` 单段 / ``ks_<itemId>_<videoId>`` 两段）；
+    旧数据 key 前缀是裸数字（无平台前缀）或旧快手单段 ``ks_<videoId>`` ⇒ item_id 空串。
     """
-    from liveclip.core.workspace import parse_unit_id
+    from liveclip.core.workspace import parse_unit_key
 
     prefix = ledger_key.split("@", 1)[0].strip()
-    return parse_unit_id(prefix)
+    key = parse_unit_key(prefix)
+    return key.platform, key.item_id, key.source_id
 
 
 def _replay_id_from_key(ledger_key: str) -> str:
     """从台账 key 推断回放 / 素材 ID（兼容旧格式：key 前缀是 ID）。"""
     prefix = ledger_key.split("@", 1)[0].strip()
-    _platform, source_id = _unit_from_key(ledger_key)
+    _platform, _item_id, source_id = _unit_from_key(ledger_key)
     if source_id and source_id != prefix:
         return source_id
     return prefix if prefix.isdigit() else ""
@@ -1106,7 +1109,7 @@ def write_meta_sidecar(
     | ``template_version`` | 配置版本哈希（能区分版本即可） |
     | ``title`` / ``description`` / ``hashtags`` | 环节 2.6 的文案 |
     | ``specific_tag`` | 环节 2.6 的**视频特有词**（ADR-017）—— 没有就留空 |
-    | ``product_id`` | **V1 不挂车 → 恒空** |
+    | ``product_id`` | 快手链路 = ``itemId``（挂车商品 ID，从 unit_id 第一段拆）；TikTok V1 不挂车 → 恒空 |
 
     :param replay_id: 显式给场次 ID；不给则从切片路径推断
     :return: 元数据文件路径

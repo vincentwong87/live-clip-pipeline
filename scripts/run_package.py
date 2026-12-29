@@ -182,6 +182,16 @@ def main(argv: list[str] | None = None) -> int:
         session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
     )
 
+    # ── 快手链路必走剪开价（ADR-061 决策 1）：出片前硬校验留痕 ─────────
+    if ws.platform == "kuaishou":
+        from liveclip.opening_cut import OpeningCutError, ensure_opening_cut_applied
+
+        try:
+            ensure_opening_cut_applied(ws.work_dir)
+        except OpeningCutError as exc:
+            print(f"硬失败：{exc}", file=sys.stderr)
+            return EXIT_FAILED
+
     # ── 人工补 sku（ADR-013 V1 退化方案的落点）────────────────────────
     if args.set_sku:
         return _set_sku(ws.ledger / "edited.json", args.set_sku)
@@ -210,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.recut_session:
         recut_unit = resolve_unit_id(args.recut_session, config_path=args.config)
-        items_path = args.root / "work" / recut_unit / "recut"
+        items_path = Workspace(root=args.root, session_id=recut_unit).recut
         hashtag_base, title_max_chars = load_fallback_copy_context(args.config)
         items = _load_items_from_recut(
             items_path,
@@ -254,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     # —— 谁有 match 结果用谁。
     recut_dirs = [ws.recut]
     if args.recut_session:
-        recut_dirs.insert(0, args.root / "work" / recut_unit / "recut")
+        recut_dirs.insert(0, Workspace(root=args.root, session_id=recut_unit).recut)
     items = _attach_visual_descriptions(items, recut_dirs)
     _apply_visual_description_as_subtitle(items)
     _print_visual_description_preview(items)

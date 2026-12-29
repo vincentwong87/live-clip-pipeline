@@ -77,10 +77,15 @@ def candidates_path(root: Path, session_id: str) -> Path:
 
 def scoring_unmatched_path(root: Path, session_id: str) -> Path:
     """首期输入源：``<root>/work/<unit_id>/recut/scoring/unmatched_words.json``。"""
-    from liveclip.core.workspace import resolve_unit_id
+    from liveclip.core.workspace import Workspace, resolve_unit_id
 
     unit = resolve_unit_id(session_id)
-    return root / "work" / unit / "recut" / "scoring" / "unmatched_words.json"
+    return (
+        Workspace(root=root, session_id=unit).work_dir
+        / "recut"
+        / "scoring"
+        / "unmatched_words.json"
+    )
 
 
 def collect_candidates(root: Path, session_id: str) -> CollectorResult:
