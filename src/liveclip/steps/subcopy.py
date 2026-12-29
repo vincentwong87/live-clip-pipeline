@@ -88,6 +88,7 @@ from liveclip.core.errors import HardFailure
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
+from liveclip.dense_merge import dense_source_path
 from liveclip.glossary import load_cover_forbidden, load_glossary
 
 __all__ = ["COPY_NAME", "ORPHAN_NAME", "USAGE_NAME", "run"]
@@ -136,14 +137,15 @@ def run(
         本地拼进最终 ``hashtags``，**不经 LLM**
     """
     seg_dir = ws.segments
-    analysis_path = seg_dir / "analysis_llm.json"
+    # dense 权威源：有 dense_final.json（快手：analyze 减违禁句）就读它；否则 analysis_llm.json
+    analysis_path = dense_source_path(seg_dir)
     transcript_path = seg_dir / "transcript.json"
     plan_path = seg_dir / "plan.json"
 
     if not analysis_path.exists():
         raise HardFailure(
-            f"缺少 A-2b 分析结果 {analysis_path}。"
-            "请先跑 analyze 步骤（ADR-035 决策 8.1：切组读 dense 话题单元）"
+            f"缺少 dense 分析结果 {analysis_path}。"
+            "请先跑 analyze 步骤（快手链路再跑 dense_merge 步骤；ADR-035 决策 8.1：切组读 dense 话题单元）"
         )
     if not transcript_path.exists():
         raise HardFailure(f"缺少转写结果 {transcript_path}。请先跑 asr 步骤")

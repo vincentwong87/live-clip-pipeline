@@ -41,9 +41,11 @@ from liveclip.core.config import (
     AsrConfig,
     CleanupConfig,
     CutConfig,
+    DenseMergeConfig,
     DownloadConfig,
     EntrypointConfig,
     GalleryConfig,
+    KuaishouSegmentConfig,
     LedgerConfig,
     MatchConfig,
     OpeningCutConfig,
@@ -167,6 +169,18 @@ def _product_resolve_run(ws: Workspace, cfg: object, report: ReportWriter) -> St
     return product_resolve.run(ws, cfg, report)  # type: ignore[arg-type]
 
 
+def _kuaishou_segment_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import kuaishou_segment
+
+    return kuaishou_segment.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
+def _dense_merge_run(ws: Workspace, cfg: object, report: ReportWriter) -> StepOutcome:
+    from liveclip.steps import dense_merge
+
+    return dense_merge.run(ws, cfg, report)  # type: ignore[arg-type]
+
+
 #: 步骤注册表 —— 唯一注册点
 STEPS: dict[str, StepFn] = {
     "download": _download_run,
@@ -186,6 +200,8 @@ STEPS: dict[str, StepFn] = {
     "scoring": _scoring_run,
     "opening_cut": _opening_cut_run,
     "product_resolve": _product_resolve_run,
+    "kuaishou_segment": _kuaishou_segment_run,
+    "dense_merge": _dense_merge_run,
 }
 
 
@@ -212,6 +228,8 @@ def step_config_class(step_name: str) -> type[object]:
         "scoring": ScoreConfig,
         "opening_cut": OpeningCutConfig,
         "product_resolve": ProductResolveConfig,
+        "kuaishou_segment": KuaishouSegmentConfig,
+        "dense_merge": DenseMergeConfig,
     }
     if step_name not in mapping:
         raise KeyError(f"未知步骤：{step_name}（已注册：{', '.join(sorted(STEPS))}）")

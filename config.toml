@@ -49,14 +49,27 @@ hashtag_base = ["香云纱", "丝绸"]
 glossary = "docs/standards/005-fabric-glossary.md"
 
 [steps.opening_cut]
-# 快手「剪开价」规则引擎 + 短片段口径（ADR-061 决策 1 / ADR-058 决策 5）
-# 命中敏感词 ⇒ 命中句起点之后整段剪掉（开价是平台违规内容，规则命中即可，不做 LLM 判断）。
+# 快手「违禁句硬剪」规则引擎 + 短片段口径（ADR-062 决策 3 / ADR-058 决策 5）
+# 命中敏感词 ⇒ **该句整句硬剪**（产出违禁句区间，合规不漏）。不再「最早命中后全剪」
+# —— 开价后回讲面料/做工的内容由 analyze 找 dense 保住（LLM 划边界）。
 # 初始词表（prompt 指定 4 个 + 12-28 真实 ASR 发现的明显开价词）；完整清单 02 后续补。
 banned_words = ["上车", "开价", "倒计时", "321", "三二一", "改价", "小黄车", "一号链接", "秒杀"]
 # 短片段口径：讲解回放 < 本值 ⇒ 低价值信号，降级/淘汰并如实记录（不设直接成片档）
 min_video_seconds = 60.0
-# 剪开价剪后剩余可用区间下限（秒）：低于本值 ⇒ 无可用内容，不出片
+# 违禁句硬剪后剩余可用内容下限（秒）：低于本值 ⇒ 无可用内容，不出片
 min_keep_seconds = 5.0
+
+[steps.kuaishou_segment]
+# 快手切段（ADR-062 决策 2）：按静音 gap 切段 → prescreen.json 同契约（decision 全 kept）
+# 静音 gap = ASR 相邻句之间的静音间隔 [前句.end, 后句.start]；≥ 本值 ⇒ 断段（初值，真跑后调）
+gap_seconds = 1.5
+# 相邻两段都短于本值 ⇒ 合并（复用 gap.segments_from_gaps 的假阳性缓解，防碎片）
+min_segment_seconds = 30.0
+
+[steps.dense_merge]
+# 快手 dense 合并（ADR-062 决策 3）：analyze 的 dense_ranges 减 违禁句区间（规则优先）
+# 减后碎片短于本值 ⇒ 丢弃（记进 trace 的 cut_away，不静默丢）
+min_piece_seconds = 0.5
 
 [steps.download]
 # 分片大小（字节）。ADR-004 决策 5：单片重试代价小，812MB ≈ 102 片

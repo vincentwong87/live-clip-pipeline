@@ -56,6 +56,7 @@ from liveclip.dense_anchor import (
     dense_estimated_seconds,
     load_dense_sentences,
 )
+from liveclip.dense_merge import dense_source_path
 from liveclip.glossary import (
     correct_text,
     load_carrier_words,
@@ -343,7 +344,8 @@ def _read_json(path: Path) -> Any:
 def _load_units(evidence_dir: Path) -> tuple[Sequence[Any], dict[int, float]]:
     """从 evidence 目录读 **dense 话题单元**（权威源）+ 段起点偏移。"""
     plan = _read_json(evidence_dir / "plan.json")
-    analysis = _read_json(evidence_dir / "analysis_llm.json")
+    # dense 权威源：有 dense_final.json（快手）读它，否则 analysis_llm.json（TikTok）
+    analysis = _read_json(dense_source_path(evidence_dir))
     starts = {
         index + 1: float(seg["start"]) for index, seg in enumerate(plan["ledger"]["segments"])
     }

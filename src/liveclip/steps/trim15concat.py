@@ -57,6 +57,7 @@ from liveclip.dense_anchor import (
     dense_pick_sentences,
     load_dense_sentences,
 )
+from liveclip.dense_merge import dense_source_path, subtract_intervals
 from liveclip.trim15 import (
     plan_trim_windows,
     split_trim_ranges,
@@ -108,6 +109,60 @@ def _load_segment_starts(plan: dict[str, Any]) -> dict[int, float]:
     return out
 
 
+def _load_banned_intervals(seg_dir: Path) -> tuple[tuple[float, float], ...]:
+    """读合并产物 ``dense_final.json`` 的违禁句区间（快手链路）；无该文件 ⇒ ``()``。
+
+    ⚠️ 合规不漏（ADR-062 决策 3）：精剪窗口吸附到句边界 / clamp 到组区间时，
+    可能把**夹在组跨度内**的违禁句（如开价话术）又包进来（实测：组 4 跨度
+    216–293s 跨过违禁句 231.63–275.73s，吸附窗口把整句 44s 带进精剪片段）
+    ⇒ 精剪最终片段必须再减一次违禁句区间。TikTok 链路无该文件 ⇒ 行为不变。
+    """
+    path = seg_dir / "dense_final.json"
+    if not path.exists():
+        return ()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ()
+    out: list[tuple[float, float]] = []
+    for iv in payload.get("banned_intervals") or []:
+        if not isinstance(iv, dict):
+            continue
+        try:
+            out.append((float(iv.get("start", 0.0) or 0.0), float(iv.get("end", 0.0) or 0.0)))
+        except (TypeError, ValueError):
+            continue
+    return tuple(out)
+
+
+def _subtract_banned_parts(
+    parts: tuple[tuple[float, float], ...],
+    banned: tuple[tuple[float, float], ...],
+    *,
+    min_piece_seconds: float = 0.5,
+) -> tuple[tuple[tuple[float, float], ...], list[dict[str, Any]]]:
+    """精剪片段 减 违禁句区间（规则优先）→ ``(保留片段, 被剪留痕)``。"""
+    if not banned:
+        return parts, []
+    kept_all: list[tuple[float, float]] = []
+    cuts: list[dict[str, Any]] = []
+    for s, e in parts:
+        pieces = subtract_intervals(s, e, banned)
+        kept = [(ps, pe) for ps, pe in pieces if pe - ps >= min_piece_seconds]
+        unchanged = len(kept) == 1 and abs(kept[0][0] - s) < 1e-6 and abs(kept[0][1] - e) < 1e-6
+        if unchanged:
+            kept_all.append((s, e))
+            continue
+        cuts.append(
+            {
+                "part": [round(s, 3), round(e, 3)],
+                "kept": [[round(ps, 3), round(pe, 3)] for ps, pe in kept],
+            }
+        )
+        kept_all.extend(kept)
+    return tuple(kept_all), cuts
+
+
 def _sentences_as_tuples(
     sentences: tuple[Any, ...],
 ) -> tuple[tuple[float, float, str], ...]:
@@ -139,7 +194,8 @@ def run(
         raise HardFailure(f"未知剪辑风格 {cfg.style!r}（仅支持 original/dense）")
 
     seg_dir = ws.segments
-    analysis_path = seg_dir / "analysis_llm.json"
+    # dense 权威源：有 dense_final.json（快手：analyze 减违禁句）读它，否则 analysis_llm.json
+    analysis_path = dense_source_path(seg_dir)
     plan_path = seg_dir / "plan.json"
     transcript_path = seg_dir / "transcript.json"
     recut_dir = ws.recut
@@ -238,6 +294,8 @@ def run(
         raise HardFailure(f"缺少源视频 {source}。请先跑 download 步骤")
 
     sentence_tuples = _sentences_as_tuples(sentences)
+    # 快手链路：dense_final.json 带违禁句区间 ⇒ 精剪片段最后再减一次（合规不漏）
+    banned_intervals = _load_banned_intervals(seg_dir)
     rows: list[dict[str, Any]] = []
     succeeded = 0
     failed = 0
@@ -349,6 +407,25 @@ def run(
                 continue
             parts = tuple(clamped)
 
+        banned_cuts: list[dict[str, Any]] = []
+        if banned_intervals:
+            parts, banned_cuts = _subtract_banned_parts(parts, banned_intervals)
+            if banned_cuts:
+                report.warning(
+                    "trim15concat",
+                    f"group{style_index:02d}",
+                    f"精剪片段扣除违禁句区间（ADR-062 合规不漏）：{banned_cuts}",
+                    banned_cuts=banned_cuts,
+                )
+            if not parts:
+                report.warning(
+                    "trim15concat",
+                    f"group{style_index:02d}",
+                    "精剪片段扣除违禁句区间后为空 —— 跳过（不猜）",
+                )
+                skipped += 1
+                continue
+
         row = _cut_and_concat(
             material=material,
             dest=dest,
@@ -357,6 +434,8 @@ def run(
             out_dir=out_dir,
             style_index=style_index,
         )
+        if banned_cuts:
+            row["banned_cuts"] = banned_cuts
         if dense_pick is not None:
             row["style"] = "dense"
             row["picked_sentences"] = len(dense_pick.parts)

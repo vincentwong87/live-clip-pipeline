@@ -1,16 +1,23 @@
-"""步骤：快手「剪开价」规则引擎（ADR-061 决策 1 + ADR-058 决策 4/5/6，3.0 包 B）。
+"""步骤：快手「违禁句硬剪」规则引擎（**ADR-062 决策 3**，瘦身后只做「合规不漏」）。
 
-**位置**（快手链路，替代 TikTok 的「A-2b 分析 → dense 找商品段」）::
+**位置**（快手链路，asr 之后第一站）::
 
     data/work/<unit_id>/segments/transcript.json     ← A-2a 转写（上游）
       │ ① 短片段口径门（ADR-058 决策 5）：< min_video_seconds ⇒ 降级/淘汰，留痕
-      │ ② 规则扫敏感词（「上车」「开价」「321」…）⇒ 命中句起点之后整段剪掉
-      │ ③ 留痕：命中词 / 剪掉区间 落 opening_cut.json（不静默丢）
-      │ ④ 剪后区间按句派生话题单元（卖点词 = STD-005 词表命中，零 LLM）
+      │ ② 规则扫敏感词（「上车」「开价」「321」…）⇒ **违禁句区间**（硬剪、不漏）
+      │ ③ 留痕：命中词 / 违禁句区间 落 opening_cut.json（不静默丢）
       ▼
-    data/work/<unit_id>/segments/opening_cut.json    ← 本步骤留痕（命中 + 剪点 + 门）
-    data/work/<unit_id>/segments/analysis_llm.json   ← 话题单元（同 A-2b 契约，供 subcopy/scoring/trim15）
-    data/work/<unit_id>/segments/plan.json           ← 单段计划（start=0，段号 1）
+    data/work/<unit_id>/segments/opening_cut.json    ← 本步骤留痕（hits + banned_intervals + 门）
+    data/work/<unit_id>/segments/plan.json           ← 单段计划（start=0，end=总时长）
+
+**不再做的事**（ADR-062 决策 3 取代）：
+- ❌ **不再「最早命中后全剪」** —— 开价后回讲面料 / 做工的内容由 analyze 找 dense 保住；
+- ❌ **不再按词表派生 dense 话题单元** —— 卖点单元由 analyze（词表粗筛 + LLM 精判）
+  产出，``opening_cut`` 不写 ``analysis_llm.json``；合并口径见 ``steps/dense_merge.py``。
+
+**``usable`` 判据（改动）**：只反映「违禁句硬剪已执行且留痕」——
+短片段门不过 / 违禁句硬剪后剩余可用内容 < ``min_keep_seconds`` ⇒ ``usable=false``。
+**不再**因为「dense 为空」判不可用（dense 由 analyze 产出）。
 """
 
 from __future__ import annotations
@@ -25,25 +32,17 @@ from liveclip.core.meta import read_unit_meta
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
 from liveclip.core.workspace import Workspace
-from liveclip.glossary import (
-    load_carrier_words,
-    load_strong_selling_points,
-    load_weak_selling_points,
-)
 from liveclip.opening_cut import (
-    build_dense_ranges,
     mask_hit_text,
     scan_banned_words,
     short_clip_gate,
 )
 
-__all__ = ["OPENING_CUT_NAME", "run"]
+__all__ = ["OPENING_CUT_NAME", "PLAN_NAME", "run"]
 
-#: 剪开价留痕文件名（``segments/`` 下）
+#: 违禁句硬剪留痕文件名（``segments/`` 下）
 OPENING_CUT_NAME = "opening_cut.json"
-#: 分析结果文件名（与 A-2b 同契约；subcopy/scoring/trim15 只认这个文件名）
-ANALYSIS_NAME = "analysis_llm.json"
-#: 分段计划文件名（与 segment 步骤同契约；单段起点 0）
+#: 分段计划文件名（与 segment 步骤同契约；快手单段起点 0）
 PLAN_NAME = "plan.json"
 
 
@@ -80,8 +79,39 @@ def _duration_seconds(ws: Workspace, transcript: dict[str, Any]) -> float:
     return max(ends, default=0.0)
 
 
+def _sentences_on_container_axis(ws: Workspace, sentences: list[Any]) -> list[Any]:
+    """时间轴换算（ADR-050 决策 3）：``<raw>.timeline.json`` 存在 ⇒ 句时间戳换到容器轴。
+
+    与 analyze 的 ``convert_sentences`` 同口径（timeline 缺失 ⇒ 降级恒等，不阻断）。
+    """
+    from liveclip.timeline import load_timeline
+
+    timeline = load_timeline(ws.raw / f"{ws.session_id}.mp4")
+    if timeline is None:
+        return sentences
+    out: list[Any] = []
+    for row in sentences:
+        if not isinstance(row, dict):
+            out.append(row)
+            continue
+        try:
+            start = float(row.get("start", 0.0) or 0.0)
+            end = float(row.get("end", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            out.append(row)
+            continue
+        out.append(
+            {
+                **row,
+                "start": timeline.to_container_pts(start),
+                "end": timeline.to_container_pts(end),
+            }
+        )
+    return out
+
+
 def run(ws: Workspace, cfg: OpeningCutConfig, report: ReportWriter) -> StepOutcome:
-    """跑剪开价规则引擎 + 派生话题单元。"""
+    """跑「违禁句硬剪」规则扫描（只留痕违禁句区间，不再派生 dense）。"""
     if not cfg.enabled:
         report.warning("opening_cut", ws.session_id, "剪开价步骤已关闭（enabled=false）—— 跳过")
         return StepOutcome(status="ok", exit_code=0, message="剪开价步骤已关闭")
@@ -106,15 +136,14 @@ def run(ws: Workspace, cfg: OpeningCutConfig, report: ReportWriter) -> StepOutco
         "usable": True,
         "gate": {"short_clip": gate},
         "hits": [],
-        "cut": {
-            "triggered": False,
-            "first_hit_sentence": None,
-            "cut_from": round(duration, 3),
-            "cut_to": round(duration, 3),
-            "removed_seconds": 0.0,
+        "banned_intervals": [],
+        "banned_seconds": 0.0,
+        "kept_seconds": round(duration, 3),
+        "scan": {
+            "mode": "hard_cut_banned_sentences",
+            "sentence_count": len(sentences),
+            "banned_sentence_count": 0,
         },
-        "kept_range": [0.0, round(duration, 3)],
-        "units": {"count": 0, "selling_point_lexicon": []},
     }
     if gate["decision"] != "pass":
         record["usable"] = False
@@ -134,47 +163,68 @@ def run(ws: Workspace, cfg: OpeningCutConfig, report: ReportWriter) -> StepOutco
             message=f"短片段淘汰（{duration:.0f}s < {cfg.min_video_seconds:g}s）—— 已留痕，不出片",
         )
 
-    # ── ② 规则扫敏感词 ──────────────────────────────────────────────
-    cut = scan_banned_words(sentences, cfg.banned_words)
-    if cut.triggered:
-        record["hits"] = [
-            {
-                "sentence_index": hit.sentence_index,
-                "start": round(hit.start, 3),
-                "end": round(hit.end, 3),
-                "word": hit.word,
-                "text": mask_hit_text(hit.text),
-            }
-            for hit in cut.hits
-        ]
-        record["cut"] = {
-            "triggered": True,
-            "first_hit_sentence": cut.first_hit_sentence,
-            "cut_from": round(cut.cut_from, 3),
-            "cut_to": round(cut.duration, 3),
-            "removed_seconds": round(cut.removed_seconds, 3),
+    # ── ② 规则扫敏感词 → 违禁句区间（不再「最早命中后全剪」）──────────
+    axis_sentences = _sentences_on_container_axis(ws, list(sentences))
+    cut = scan_banned_words(axis_sentences, cfg.banned_words)
+    banned_seconds = round(cut.banned_seconds, 3)
+    kept_seconds = round(max(0.0, duration - banned_seconds), 3)
+    record["hits"] = [
+        {
+            "sentence_index": hit.sentence_index,
+            "start": round(hit.start, 3),
+            "end": round(hit.end, 3),
+            "word": hit.word,
+            "text": mask_hit_text(hit.text),
         }
-        record["kept_range"] = [0.0, round(cut.cut_from, 3)]
+        for hit in cut.hits
+    ]
+    record["banned_intervals"] = [
+        {
+            "sentence_index": iv.sentence_index,
+            "start": round(iv.start, 3),
+            "end": round(iv.end, 3),
+            "words": list(iv.words),
+            "text": mask_hit_text(iv.text),
+        }
+        for iv in cut.intervals
+    ]
+    record["banned_seconds"] = banned_seconds
+    record["kept_seconds"] = kept_seconds
+    record["scan"] = {
+        "mode": "hard_cut_banned_sentences",
+        "sentence_count": len(sentences),
+        "banned_sentence_count": len(cut.intervals),
+    }
+
+    if cut.triggered:
         for position, hit in enumerate(cut.hits, start=1):
             report.warning(
                 "opening_cut",
                 f"hit_{position}",
                 f"命中开价敏感词「{hit.word}」@ {hit.start:.1f}s（句 {hit.sentence_index}）"
-                f"→ 其后片段剪掉 [{cut.cut_from:.1f}, {cut.duration:.1f}]s",
+                f" → 该句整句硬剪 [{hit.start:.1f}, {hit.end:.1f}]s（**不牵连其后内容**）",
                 word=hit.word,
                 sentence_index=hit.sentence_index,
                 hit_start=round(hit.start, 3),
-                cut_from=round(cut.cut_from, 3),
-                cut_to=round(cut.duration, 3),
+                hit_end=round(hit.end, 3),
             )
+        report.warning(
+            "opening_cut",
+            "banned_intervals",
+            f"违禁句 {len(cut.intervals)} 句 / {banned_seconds:.1f}s 硬剪"
+            f"（留痕 {OPENING_CUT_NAME}）；开价后内容归 analyze 划边界",
+            banned_sentences=len(cut.intervals),
+            banned_seconds=banned_seconds,
+        )
     else:
-        report.success("opening_cut", ws.session_id, "未命中开价敏感词 —— 整条保留")
+        report.success("opening_cut", ws.session_id, "未命中开价敏感词 —— 无违禁句区间")
 
-    # ── ③ 剪后剩余不足 ⇒ 不出片（留痕，不猜）─────────────────────────
-    if cut.cut_from < cfg.min_keep_seconds:
+    # ── ③ 违禁句硬剪后剩余可用内容不足 ⇒ 不出片（留痕，不猜）─────────
+    if kept_seconds < cfg.min_keep_seconds:
         record["usable"] = False
         record["skip_reason"] = (
-            f"开价命中过早：剪点 {cut.cut_from:.1f}s < 剩余下限 {cfg.min_keep_seconds:g}s，无可用内容"
+            f"违禁句硬剪后剩余可用内容不足：{kept_seconds:.1f}s < 下限 "
+            f"{cfg.min_keep_seconds:g}s，无可用内容"
         )
         _write_json(seg_dir / OPENING_CUT_NAME, record)
         report.warning("opening_cut", ws.session_id, record["skip_reason"])
@@ -182,41 +232,11 @@ def run(ws: Workspace, cfg: OpeningCutConfig, report: ReportWriter) -> StepOutco
             status="ok",
             exit_code=0,
             artifacts=(seg_dir / OPENING_CUT_NAME,),
-            message=f"剪后无可用内容（剪点 {cut.cut_from:.1f}s）—— 已留痕，不出片",
+            message=f"硬剪后无可用内容（剩 {kept_seconds:.1f}s）—— 已留痕，不出片",
         )
 
-    # ── ④ 派生话题单元（卖点词 = STD-005 词表命中）────────────────────
-    lexicon = (
-        list(load_strong_selling_points())
-        + list(load_weak_selling_points())
-        + list(load_carrier_words())
-    )
-    dense_ranges = build_dense_ranges(sentences, kept_end=cut.cut_from, lexicon=lexicon)
-    record["units"] = {
-        "count": len(dense_ranges),
-        "selling_point_lexicon": "STD-005 strong+weak+carrier",
-        "selling_point_lexicon_size": len(lexicon),
-    }
-
-    if not dense_ranges:
-        record["usable"] = False
-        record["skip_reason"] = "剪后区间内无任何卖点词命中 —— 派生不出话题单元（不出片，不猜）"
-        _write_json(seg_dir / OPENING_CUT_NAME, record)
-        report.warning("opening_cut", ws.session_id, record["skip_reason"])
-        return StepOutcome(
-            status="ok",
-            exit_code=0,
-            artifacts=(seg_dir / OPENING_CUT_NAME,),
-            message="剪后区间无卖点词命中 —— 已留痕，不出片",
-        )
-
+    # ── ④ 落盘留痕 + 单段 plan.json（start=0；end=总时长）─────────────
     _write_json(seg_dir / OPENING_CUT_NAME, record)
-    analysis = {
-        "source": "kuaishou-opening-cut",
-        "model": "rule:STD-005-lexicon",
-        "segments": [{"segment_id": 1, "dense_ranges": dense_ranges}],
-    }
-    _write_json(seg_dir / ANALYSIS_NAME, analysis)
     plan = {
         "ledger": {
             "replay_id": ws.source_id,
@@ -226,8 +246,8 @@ def run(ws: Workspace, cfg: OpeningCutConfig, report: ReportWriter) -> StepOutco
                 {
                     "style_code": "",
                     "start": 0.0,
-                    "end": round(cut.cut_from, 3),
-                    "duration": round(cut.cut_from, 3),
+                    "end": round(duration, 3),
+                    "duration": round(duration, 3),
                     "title": "",
                 }
             ],
@@ -241,23 +261,19 @@ def run(ws: Workspace, cfg: OpeningCutConfig, report: ReportWriter) -> StepOutco
     report.success(
         "opening_cut",
         ws.session_id,
-        f"剪开价：命中 {len(cut.hits)} 条（首个 @ {cut.cut_from:.1f}s，剪掉 "
-        f"{cut.removed_seconds:.1f}s）｜派生 {len(dense_ranges)} 个话题单元",
+        f"违禁句硬剪：命中 {len(cut.hits)} 条 / {len(cut.intervals)} 句"
+        f"（硬剪 {banned_seconds:.1f}s，剩 {kept_seconds:.1f}s）｜usable=true 已留痕",
         hits=len(cut.hits),
-        cut_from=round(cut.cut_from, 3),
-        removed_seconds=round(cut.removed_seconds, 3),
-        unit_count=len(dense_ranges),
+        banned_sentences=len(cut.intervals),
+        banned_seconds=banned_seconds,
+        kept_seconds=kept_seconds,
     )
     return StepOutcome(
         status="ok",
         exit_code=0,
-        artifacts=(
-            seg_dir / OPENING_CUT_NAME,
-            seg_dir / ANALYSIS_NAME,
-            seg_dir / PLAN_NAME,
-        ),
+        artifacts=(seg_dir / OPENING_CUT_NAME, seg_dir / PLAN_NAME),
         message=(
-            f"剪开价命中 {len(cut.hits)} 条 → 剪掉 [{cut.cut_from:.1f}, {cut.duration:.1f}]s；"
-            f"派生 {len(dense_ranges)} 个话题单元"
+            f"违禁句硬剪 {len(cut.intervals)} 句 / {banned_seconds:.1f}s（命中 {len(cut.hits)} 条）"
+            f"｜剩 {kept_seconds:.1f}s"
         ),
     )

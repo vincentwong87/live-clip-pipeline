@@ -63,6 +63,7 @@ from liveclip.copy import (  # noqa: E402
     split_orphan_groups,
 )
 from liveclip.core.config import GroupingConfig, TrimConfig, load_step_config  # noqa: E402
+from liveclip.dense_merge import dense_source_path  # noqa: E402
 from liveclip.glossary import load_cover_forbidden, load_style_switch_words  # noqa: E402
 from liveclip.subclip import SentenceSpan  # noqa: E402
 from liveclip.trim_silence import (  # noqa: E402
@@ -299,7 +300,8 @@ def main() -> int:
     )
     cover_forbidden = load_cover_forbidden(REPO / "docs/standards/005-fabric-glossary.md")
 
-    analysis = _read_json(seg_dir / "analysis_llm.json")
+    # dense 权威源：有 dense_final.json（快手：analyze 减违禁句）读它，否则 analysis_llm.json
+    analysis = _read_json(dense_source_path(seg_dir))
     plan = _read_json(seg_dir / "plan.json")
     transcript = _read_json(seg_dir / "transcript.json")
     seg_starts = _segment_starts(plan)

@@ -29,11 +29,13 @@ __all__ = [
     "ConfigError",
     "CopyConfig",
     "CutConfig",
+    "DenseMergeConfig",
     "DownloadConfig",
     "EntrypointConfig",
     "GalleryConfig",
     "GapCompositeConfig",
     "GateConfig",
+    "KuaishouSegmentConfig",
     "LedgerConfig",
     "MatchConfig",
     "PackageConfig",
@@ -746,16 +748,17 @@ class SubCopyConfig:
 
 @dataclass(frozen=True, slots=True)
 class OpeningCutConfig:
-    """快手「剪开价」规则引擎 + 短片段口径（ADR-061 决策 1/4，3.0 包 B）。
+    """快手「违禁句硬剪」规则引擎 + 短片段口径（**ADR-062 决策 3**，瘦身后）。
 
     :param enabled: 特性开关（关掉时步骤跳过，不写任何产物）
-    :param banned_words: **开价 / 营销敏感词表**（规则命中 ⇒ 命中句起点之后整段剪掉）。
+    :param banned_words: **开价 / 营销敏感词表**（规则命中 ⇒ **该句整句硬剪**，
+        产出违禁句区间；不再「最早命中后全剪」——ADR-062 决策 3 取代）。
         默认值只在本 dataclass 定义处 —— 这份是**初始词表**（prompt 指定的 4 个 +
         12-28 真实 ASR 里发现的明显开价词），完整清单由 02 后续补。
     :param min_video_seconds: **短片段口径阈值**（秒，ADR-058 决策 5）：
         讲解回放时长 < 本值 ⇒ 低价值信号，降级/淘汰并如实记录（**不设直接成片档**）
-    :param min_keep_seconds: 剪开价剪后剩余可用区间下限（秒）：低于本值 ⇒
-        记「开价命中过早 / 剪后无可用内容」，不出片（不猜）
+    :param min_keep_seconds: **违禁句硬剪后**剩余可用内容下限（秒）：低于本值 ⇒
+        记「硬剪后无可用内容」，不出片（不猜）
     """
 
     enabled: bool = True
@@ -787,6 +790,35 @@ class ProductResolveConfig:
 
     enabled: bool = True
     accounts_config: str = "config.toml"
+
+
+@dataclass(frozen=True, slots=True)
+class KuaishouSegmentConfig:
+    """快手切段（按静音 gap，产 prescreen 同契约；**ADR-062 决策 2**）。
+
+    :param enabled: 特性开关（关掉时步骤跳过，不写 prescreen.json）
+    :param gap_seconds: **静音 gap 阈值**（秒）：ASR 相邻句之间静音 ≥ 本值 ⇒ 断段。
+        默认 1.5s（初值，真跑后按粒度调参由 02 定）
+    :param min_segment_seconds: 相邻两段都短于本值 ⇒ 合并（复用
+        ``gap.segments_from_gaps`` 的假阳性缓解，防切出一堆碎片）
+    """
+
+    enabled: bool = True
+    gap_seconds: float = 1.5
+    min_segment_seconds: float = 30.0
+
+
+@dataclass(frozen=True, slots=True)
+class DenseMergeConfig:
+    """快手 dense 合并：``dense_ranges`` 减违禁句区间（**ADR-062 决策 3**，规则优先）。
+
+    :param enabled: 特性开关（关掉时步骤跳过，不写 dense_final.json）
+    :param min_piece_seconds: 减违禁句后**保留碎片的下限**（秒）—— 短于此的碎片丢弃
+        （避免毫秒残渣；被丢的碎片记进 trace 的 ``cut_away``，不静默丢）
+    """
+
+    enabled: bool = True
+    min_piece_seconds: float = 0.5
 
 
 @dataclass(frozen=True, slots=True)

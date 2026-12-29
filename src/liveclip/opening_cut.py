@@ -1,21 +1,21 @@
-"""快手「剪开价」规则引擎（ADR-061 决策 1 / ADR-058 决策 4/5/6，3.0 包 B）。
+"""快手「违禁句硬剪」规则引擎（**ADR-062 决策 3**，瘦身后只做「合规不漏」）。
 
-快手讲解回放里夹带营销手段（憋单、开价）——其中**开价是平台违规内容，必须剪掉**。
-本模块是**纯函数**（无 IO、无 LLM）：
+**职责收敛**（ADR-062：剪开价退化为「规则硬剪违禁句 + LLM 划内容边界」）：
 
-1. **规则扫敏感词**：ASR 文本（词表层校正后的 ``text_corrected``）命中敏感词
-   → **命中句起点之后的片段全部剪掉**（开价后内容不需要）。规则命中即可，
-   不做 LLM 语义判断（违禁判定要「不漏」，规则比模型稳）。
-2. **留痕**：命中记录逐条落盘（哪条、命中词、剪掉的时间区间）—— **不静默丢**。
-3. **派生话题单元**（写 ``analysis_llm.json`` 同契约）：快手跳过 dense「找商品段」，
-   但 subcopy / scoring / trim15 仍以「话题单元（span + 卖点词）」为最小单位 ⇒
-   剪后区间内按**句**派生单元，卖点词取 STD-005 词表命中（强 / 弱 / 载体），
-   全确定性、零 LLM。
-4. **短片段口径**（ADR-058 决策 5）：短讲解（< 60s 级）= 低价值信号 ⇒ 降级/淘汰
+1. **规则扫敏感词**（:func:`scan_banned_words`）：ASR 文本（词表层校正后的
+   ``text_corrected``）命中敏感词 ⇒ 产出**违禁句区间**（每句 ``[start, end]``，
+   一句多词只记一个区间、词都列出）——硬剪、不漏（开价是平台违规内容）。
+   ⚠️ **不再「最早命中后全剪」**（旧 ADR-061 决策 1 / ADR-058 决策 6 的
+   「开价后内容不需要」已被 ADR-062 决策 3 取代）——开价后回讲面料 / 做工
+   的内容归 LLM 划边界（analyze 找 dense），不归规则剪。
+2. **留痕**：命中逐条落盘（哪句、命中词、区间）—— **不静默丢**。
+3. **短片段口径**（ADR-058 决策 5）：短讲解（< 60s 级）= 低价值信号 ⇒ 降级/淘汰
    并如实记录，**不设「< Ns 直接成片」档**。
+4. **不再派生 dense 话题单元**（旧 ``build_dense_ranges`` 已删除）——
+   卖点单元由 analyze（词表粗筛 + LLM 精判）产出，见 ``dense_merge``。
 
-⚠️ 与 TikTok 链路的关系：``dense_anchor`` / ``subclip`` 续切在快手链路**不调用**
-（默认整条 = 主商品）；本模块替代的是「A-2b 分析 → dense 单元」这一环。
+⚠️ 本模块是**纯函数**（无 IO、无 LLM）。``dense_ranges 减违禁句区间`` 的纯函数
+在 :mod:`liveclip.dense_merge`（编排层在 analyze 之后调用）。
 """
 
 from __future__ import annotations
@@ -30,9 +30,9 @@ from typing import Any
 __all__ = [
     "OPENING_CUT_FILENAME",
     "BannedHit",
+    "BannedInterval",
     "OpeningCutError",
     "OpeningCutResult",
-    "build_dense_ranges",
     "ensure_opening_cut_applied",
     "mask_hit_text",
     "normalize_for_match",
@@ -40,13 +40,10 @@ __all__ = [
     "short_clip_gate",
 ]
 
-#: 卖点词表（强 / 弱 / 载体）—— STD-005（词库唯一真源）
-#: 单元派生时用；强词命中不给分、只作为「这段在讲卖点」的词证。
-
 
 @dataclass(frozen=True, slots=True)
 class BannedHit:
-    """一条敏感词命中记录。"""
+    """一条敏感词命中记录（句 × 词）。"""
 
     sentence_index: int
     start: float
@@ -65,18 +62,39 @@ class BannedHit:
 
 
 @dataclass(frozen=True, slots=True)
+class BannedInterval:
+    """**违禁句区间**（一句一个区间：整句硬剪；同句多词合并在一处、词全列出）。"""
+
+    sentence_index: int
+    start: float
+    end: float
+    words: tuple[str, ...]
+    text: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "sentence_index": self.sentence_index,
+            "start": round(self.start, 3),
+            "end": round(self.end, 3),
+            "words": list(self.words),
+            "text": self.text,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class OpeningCutResult:
-    """一次「剪开价」扫描的结果（剪点 + 全部命中 + 剪后区间）。"""
+    """一次「违禁句硬剪」扫描的结果（命中记录 + 违禁句区间；**没有剪点**）。"""
 
     triggered: bool
-    cut_from: float
     duration: float
     hits: tuple[BannedHit, ...]
-    first_hit_sentence: int | None
+    intervals: tuple[BannedInterval, ...]
+    first_hit_sentence: int | None = None
 
     @property
-    def removed_seconds(self) -> float:
-        return max(0.0, self.duration - self.cut_from) if self.triggered else 0.0
+    def banned_seconds(self) -> float:
+        """违禁句区间总时长（秒，区间互不重叠）。"""
+        return sum(max(0.0, iv.end - iv.start) for iv in self.intervals)
 
 
 def normalize_for_match(text: str) -> str:
@@ -114,11 +132,11 @@ def scan_banned_words(
     sentences: Sequence[Any],
     banned_words: Sequence[str],
 ) -> OpeningCutResult:
-    """扫全部句子的敏感词命中，并定剪点（**最早命中句的起点**）。
+    """扫全部句子的敏感词命中 → **违禁句区间列表**（不再定「剪点」）。
 
-    - 剪点 = 最早命中句的 ``start``（整句剪掉：不留半句残留）；
-    - 同句多个命中词都记录（去重保序）；
-    - 无命中 ⇒ ``triggered=False``，``cut_from = duration``（整条保留）。
+    - 逐句扫；命中句整句成区间 ``[start, end]``（不留半句残留）；
+    - 同句多个命中词都记录（去重保序），区间只出一个（:class:`BannedInterval`）；
+    - 无命中 ⇒ ``triggered=False``，``intervals=()``。
 
     :param sentences: ``transcript.json`` 的 ``sentences[]``
     :param banned_words: 敏感词表（来自 config，默认值在 config dataclass）
@@ -128,6 +146,8 @@ def scan_banned_words(
     rows = list(_iter_sentences(sentences))
     duration = max((r["end"] for r in rows), default=0.0)
     hits: list[BannedHit] = []
+    grouped: dict[int, BannedInterval] = {}
+    order: list[int] = []
     for row in rows:
         haystack = normalize_for_match(row["text"])
         for word in words:
@@ -142,21 +162,40 @@ def scan_banned_words(
                         text=row["text"],
                     )
                 )
+                idx = int(row["index"])
+                if idx not in grouped:
+                    grouped[idx] = BannedInterval(
+                        sentence_index=idx,
+                        start=float(row["start"]),
+                        end=float(row["end"]),
+                        words=(word,),
+                        text=row["text"],
+                    )
+                    order.append(idx)
+                elif word not in grouped[idx].words:
+                    prev = grouped[idx]
+                    grouped[idx] = BannedInterval(
+                        sentence_index=prev.sentence_index,
+                        start=prev.start,
+                        end=prev.end,
+                        words=(*prev.words, word),
+                        text=prev.text,
+                    )
     if not hits:
         return OpeningCutResult(
             triggered=False,
-            cut_from=duration,
             duration=duration,
             hits=(),
+            intervals=(),
             first_hit_sentence=None,
         )
-    first = hits[0]
+    intervals = tuple(grouped[idx] for idx in order)
     return OpeningCutResult(
         triggered=True,
-        cut_from=float(first.start),
         duration=duration,
         hits=tuple(hits),
-        first_hit_sentence=int(first.sentence_index),
+        intervals=intervals,
+        first_hit_sentence=int(intervals[0].sentence_index),
     )
 
 
@@ -164,59 +203,6 @@ def mask_hit_text(text: str) -> str:
     """留痕用：转写摘要（截断 + 去换行），不放大。"""
     flat = " ".join((text or "").split())
     return flat[:80]
-
-
-def _matched_selling_points(text: str, lexicon: Sequence[str]) -> tuple[str, ...]:
-    """句内命中的卖点词（去重，按首次出现位置排序）。"""
-    norm = normalize_for_match(text)
-    hits: list[tuple[int, int, str]] = []
-    for word in lexicon:
-        needle = normalize_for_match(word)
-        if not needle:
-            continue
-        pos = norm.find(needle)
-        if pos >= 0:
-            hits.append((pos, -len(needle), word))
-    hits.sort()
-    out: list[str] = []
-    for _, _, word in hits:
-        if word not in out:
-            out.append(word)
-    return tuple(out)
-
-
-def build_dense_ranges(
-    sentences: Sequence[Mapping[str, Any]],
-    *,
-    kept_end: float,
-    lexicon: Sequence[str],
-) -> list[dict[str, object]]:
-    """剪后区间 ``[0, kept_end)`` 内按句派生话题单元（``analysis_llm.json`` 的 dense_ranges）。
-
-    - 只取**句起点 < kept_end** 的句子（剪点之后整段丢弃）；
-    - 一句一个候选单元；**句中无任何卖点词命中 ⇒ 不成单元**（不进任何组）；
-    - 单元起止 = 句起止（终点 clamp 到 ``kept_end``）；
-    - 卖点词 = 该句命中的 STD-005 词（强 / 弱 / 载体；强词优先、首现序）。
-    """
-    ranges: list[dict[str, object]] = []
-    for row in _iter_sentences(sentences):
-        if row["start"] >= kept_end:
-            continue
-        points = _matched_selling_points(row["text"], lexicon)
-        if not points:
-            continue
-        start = float(row["start"])
-        end = min(float(row["end"]), kept_end)
-        if end <= start:
-            continue
-        ranges.append(
-            {
-                "start": round(start, 3),
-                "end": round(end, 3),
-                "selling_points": list(points),
-            }
-        )
-    return ranges
 
 
 def short_clip_gate(duration_seconds: float, *, min_video_seconds: float) -> dict[str, object]:
@@ -256,7 +242,9 @@ class OpeningCutError(RuntimeError):
 def ensure_opening_cut_applied(work_dir: Path) -> dict[str, Any]:
     """快手链路出片前校验：``segments/opening_cut.json`` 必须存在且 ``usable``。
 
-    ADR-061 决策 1：开价是平台违规内容 ⇒ 快手链路**必走剪开价**（规则引擎）。
+    ADR-061 决策 1（合规职责保留）+ ADR-062：开价是平台违规内容 ⇒ 快手链路
+    **必走违禁句硬剪**（规则引擎）。``usable`` 的判据（ADR-062 决策 3）=
+    「违禁句硬剪已执行且留痕」（不再是「dense 非空」—— dense 由 analyze 产出）。
     没有留痕 / 留痕判不可用 ⇒ 拒绝出片（硬失败，不静默跳过）。
     """
     path = work_dir / "segments" / OPENING_CUT_FILENAME
