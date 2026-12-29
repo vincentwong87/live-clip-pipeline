@@ -39,7 +39,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 from liveclip.cut import CutError, cut_clip
 
 
@@ -52,7 +52,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="只列计划，不切")
     args = parser.parse_args(argv)
 
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
     seg_dir = ws.segments
     analysis_path = seg_dir / "analysis.json"
     if not analysis_path.exists():
@@ -65,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         print("硬失败：analysis.json 里没有 styles", file=sys.stderr)
         return 1
 
-    source = ws.raw / f"{args.session}.mp4"
+    source = ws.raw / f"{ws.session_id}.mp4"
     if not source.exists():
         print(f"硬失败：缺少源回放 {source}", file=sys.stderr)
         return 1
@@ -153,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path.write_text(
             json.dumps(
                 {
-                    "session": args.session,
+                    "session": ws.session_id,
                     "source": str(source),
                     "timeline": "全场绝对秒",
                     "note": (

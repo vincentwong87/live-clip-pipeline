@@ -899,11 +899,14 @@ def _finalize_package(
     # ⚠️ **文案取自环节 2.6**（ADR-016 决策 2）：``segments/<id>/copy.json``
     # 按款号 / 款式序号索引。**取不到 ⇒ 留空 + 警告，不编造**
     # （spec §3.3 环节 4：文案为空是警告不是硬失败）。
+    meta_platform, meta_source_id = _unit_from_key(ledger_key)
     meta_path = write_meta_sidecar(
         final,
         clip,
         sku=sku,
-        replay_id=_replay_id_from_key(ledger_key),
+        replay_id=meta_source_id or _replay_id_from_key(ledger_key),
+        platform=meta_platform,
+        source_id=meta_source_id,
         title=platform_title,
         description=description,
         hashtags=hashtags,
@@ -999,17 +1002,24 @@ def _session_of(clip: Path) -> str:
     return ""
 
 
-def _replay_id_from_key(ledger_key: str) -> str:
-    """从台账 key 推断场次 ID。
+def _unit_from_key(ledger_key: str) -> tuple[str, str]:
+    """从台账 key 前缀拆出 ``(platform, source_id)``（ADR-060）。
 
-    台账 key 恒为 ``<场次ID>@<款起始时间戳>``（ADR-013 决策 6 Step 2），
-    ⇒ **场次 ID 是 key 的前缀**，比路径推断更可靠。
-
-    ⚠️ **前缀全数字即认**（不限定 8 位）—— 1.0 的场次 ID 是 8 位日期
-    （``20261207``），2.0 的回放 ID 是 19 位数字（``7716544547778398996``），
-    写死 8 位会把 2.0 的场次 ID 整个丢掉（meta 的 ``replay_id`` 变空）。
+    3.0 前缀 = ``unit_id``（``tt_<replay_id>`` / ``ks_<video_id>``）；
+    旧数据 key 前缀是裸数字（无平台前缀）⇒ platform 空串、source_id 原样。
     """
+    from liveclip.core.workspace import parse_unit_id
+
     prefix = ledger_key.split("@", 1)[0].strip()
+    return parse_unit_id(prefix)
+
+
+def _replay_id_from_key(ledger_key: str) -> str:
+    """从台账 key 推断回放 / 素材 ID（兼容旧格式：key 前缀是 ID）。"""
+    prefix = ledger_key.split("@", 1)[0].strip()
+    _platform, source_id = _unit_from_key(ledger_key)
+    if source_id and source_id != prefix:
+        return source_id
     return prefix if prefix.isdigit() else ""
 
 
@@ -1081,6 +1091,8 @@ def write_meta_sidecar(
     template_version: str = "",
     product_id: str = "",
     replay_id: str = "",
+    platform: str = "",
+    source_id: str = "",
 ) -> Path:
     """为成片写同名元数据 ``<同名>.json``。
 
@@ -1109,6 +1121,8 @@ def write_meta_sidecar(
         duration_seconds=_probe_duration(clip_path),
         template_version=template_version,
         product_id=product_id,
+        platform=platform,
+        source_id=source_id,
     )
     return write_media_meta(clip_path, meta)
 

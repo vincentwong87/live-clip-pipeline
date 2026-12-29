@@ -33,8 +33,8 @@ trim15 精剪后「组 ≠ 成片」⇒ 超时只作**展示字段** ``duration_
 用法：
 
 ```bash
-# ⚠️ **session 化（编排层用）** —— 输入读 data/sessions/<session>/segments/，
-#    输出落 data/recut/<session>/（源视频自动指向该场次的 raw/<session>.mp4）
+# ⚠️ **session 化（编排层用）** —— 输入读 data/work/<unit_id>/segments/，
+#    输出落 data/work/<unit_id>/recut/（源视频自动指向 data/raw/<unit_id>/<unit_id>.mp4）
 .venv/bin/python scripts/run_recut_candidates.py --session 7716544547778398996
 
 # 探针期复现（硬编码 s25 路径）
@@ -72,7 +72,7 @@ from liveclip.trim_silence import (  # noqa: E402
 )
 
 #: 默认数据源（a2b_g 落盘备份）—— ⚠️ **仅探针期的兜底**；session 化后由
-#: ``--session`` 推导（``data/sessions/<session>/segments/``）。
+#: ``--session`` 推导（``data/work/<unit_id>/segments/``）。
 DEFAULT_SEGMENTS = REPO / "docs/research/evidence/028-s25-full-recut"
 #: 默认源视频
 DEFAULT_SOURCE = REPO / "data/archive/7716544547778398996/raw/7716544547778398996.mp4"
@@ -80,9 +80,9 @@ DEFAULT_SOURCE = REPO / "data/archive/7716544547778398996/raw/771654454777839899
 #:
 #: ⚠️ **落仓库 `data/` 下（不是 `/tmp`）** —— `/tmp` 会被系统清理
 #: （§25 开工第一件事就是抢救 `/tmp` 里的权威数据）⇒ 候选素材与质检清单
-#: 放 `data/recut/<session>/`（`data/*` 已被 `.gitignore` 排除 ⇒ 不入 git、
+#: 放 `data/work/<unit_id>/recut/`（`data/*` 已被 `.gitignore` 排除 ⇒ 不入 git、
 #: 但**本地留存**）。
-DEFAULT_OUT = REPO / "data/recut/s25"
+DEFAULT_OUT = REPO / "data/work/_spike/recut_s25"
 
 #: **换款词** —— 已**收编进全局词库** `liveclip.glossary`（ADR-036 决策 5）。
 #:
@@ -230,8 +230,8 @@ def main() -> int:
         default=None,
         help=(
             "场次 ID（如 ``7716544547778398996``）—— **session 化的主入口**："
-            "输入读 ``data/sessions/<session>/segments/``、输出落 "
-            "``data/recut/<session>/``。⚠️ **不给则走探针期的硬编码默认路径**"
+            "输入读 ``data/work/<unit_id>/segments/``、输出落 "
+            "``data/work/<unit_id>/recut/``。⚠️ **不给则走探针期的硬编码默认路径**"
         ),
     )
     ap.add_argument(
@@ -262,16 +262,19 @@ def main() -> int:
     min_selling_points = gcfg.min_selling_points
 
     # ── session 化：路径按场次推导（ADR-044 决策 1）───────────────────
-    # ⚠️ **源视频** = ``data/sessions/<session>/raw/<session>.mp4``（run_batch
+    # ⚠️ **源视频** = ``data/raw/<unit_id>/<unit_id>.mp4``（run_batch
     # 的 download 步产物）⇒ 编排层不需要再传 ``--source``。
     if args.session:
-        session_dir = args.root / "sessions" / args.session
+        from liveclip.core.workspace import resolve_unit_id
+
+        unit_id = resolve_unit_id(args.session, config_path=args.config)
+        unit_work = args.root / "work" / unit_id
         if args.segments_dir is None:
-            args.segments_dir = session_dir / "segments"
+            args.segments_dir = unit_work / "segments"
         if args.source is None:
-            args.source = session_dir / "raw" / f"{args.session}.mp4"
+            args.source = args.root / "raw" / unit_id / f"{unit_id}.mp4"
         if args.out is None:
-            args.out = args.root / "recut" / args.session
+            args.out = unit_work / "recut"
     else:
         # ⚠️ **探针期兜底** —— 无 --session 时保留硬编码默认（探针复现用）
         args.segments_dir = args.segments_dir or DEFAULT_SEGMENTS

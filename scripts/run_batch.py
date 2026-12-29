@@ -66,6 +66,7 @@ from liveclip.core.memguard import (
     MemTier,
     check_asr_memory,
 )
+from liveclip.core.workspace import resolve_unit_id
 
 #: 人工关口名
 GATE_PRESELECT = "预选确认"
@@ -206,7 +207,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
-    sessions: list[str] = [s.strip() for s in args.session if s.strip()]
+    sessions: list[str] = [
+        resolve_unit_id(s, config_path=getattr(args, "config", None))
+        for s in (x.strip() for x in args.session)
+        if s
+    ]
     if not sessions:
         print("参数错误：--session 不能为空", file=sys.stderr)
         return EXIT_USAGE
@@ -374,11 +379,12 @@ def _build_steps(
     """
     root = str(args.root)
     config = str(args.config)
-    # 场次内聚（ADR-018 决策 9 方案 B）：全部落在 data/sessions/<session>/ 下
-    session_dir = args.root / "sessions" / session
-    segments = session_dir / "segments"
-    clips = session_dir / "clips"
-    packaged = clips / "_packaged"
+    # 3.0 生命周期分层（ADR-060）：raw 在 data/raw/<unit>，过程在 data/work/<unit>，成片在 data/output/<unit>
+    raw_dir = args.root / "raw" / session
+    work_dir = args.root / "work" / session
+    segments = work_dir / "segments"
+    clips = work_dir / "clips"
+    packaged = args.root / "output" / session
 
     download_argv = [
         "scripts/run_step.py",
@@ -439,7 +445,7 @@ def _build_steps(
                 session,
             ],
             "",
-            [session_dir / "raw"],
+            [raw_dir],
         ),
         (
             STEP_CUT,
@@ -484,7 +490,7 @@ def _build_steps(
                 session,
             ],
             "",
-            [session_dir / "raw"],
+            [raw_dir],
         ),
         (
             STEP_ANALYZE,
@@ -584,7 +590,7 @@ def _check_resume_match_mode(args: argparse.Namespace, session: str) -> str:
         return ""
     if resume_from == STEP_MATCH and not getattr(args, "apply_labels", None):
         return ""
-    match_result = args.root / "recut" / session / "match" / "match_result.json"
+    match_result = args.root / "work" / session / "recut" / "match" / "match_result.json"
     if not match_result.exists():
         return ""
     try:
@@ -681,7 +687,7 @@ def _recut_tail(
     """
     root = str(args.root)
     config = str(args.config)
-    recut = args.root / "recut" / session
+    recut = args.root / "work" / session / "recut"
 
     package_argv = [
         "scripts/run_package.py",
@@ -869,7 +875,7 @@ def _preselect_tail(
     """
     root = str(args.root)
     config = str(args.config)
-    clips = args.root / "sessions" / session / "clips"
+    clips = args.root / "work" / session / "clips"
     package_argv = [
         "scripts/run_package.py",
         "--root",

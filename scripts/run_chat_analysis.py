@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 
 from liveclip.core.retry import RetryPolicy, run_with_retry
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 
 
 class _CallFailed(Exception):
@@ -216,7 +216,10 @@ def main(argv: list[str] | None = None) -> int:
         print("参数错误：--concurrency 必须 ≥ 1", file=sys.stderr)
         return 2
 
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
     seg_dir = ws.segments
     plan_path = seg_dir / "plan.json"
     if not plan_path.exists():

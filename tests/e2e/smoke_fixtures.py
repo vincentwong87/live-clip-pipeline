@@ -3,8 +3,8 @@
 ## 设计原则
 
 **照真实产物的 schema 造，不照想象造** —— schema 取自真实 session
-``7716544547778398996``（``data/sessions/.../segments/copy.json``、
-``data/recut/.../match/match_result.json`` 等），字段名/层级完全对齐。
+``7716544547778398996``（``data/work/.../segments/copy.json``、
+``data/work/.../recut/match/match_result.json`` 等），字段名/层级完全对齐。
 
 **最小可跑**：只造 1 个组 / 1 条成片，够驱动整条链路即可。造太多会让
 smoke 变慢，且一旦失败难定位。
@@ -17,9 +17,9 @@ segments/analysis_llm.json     ← dense 区间（**相对段起点秒**）+ 卖
 segments/plan.json             ← ledger.segments（段起点 = segment_starts 来源）
 segments/transcript.json       ← sentences（卖点词要在句子里出现才命中）
 segments/copy.json             ← 文案条目（package / cover 都读它）
-recut/<session>/quality_checklist.json ← 质检清单 verdict（放行判据）
-recut/<session>/scoring/quality_score.json ← 评分（match 的上游）
-recut/<session>/match/match_result.json ← 匹配结果（params.mode 必填！）
+data/work/<unit>/recut/quality_checklist.json ← 质检清单 verdict（放行判据）
+data/work/<unit>/recut/scoring/quality_score.json ← 评分（match 的上游）
+data/work/<unit>/recut/match/match_result.json ← 匹配结果（params.mode 必填！）
 ```
 
 ⚠️ ``match_result.json`` 的 ``params.mode`` 必填 —— ``_check_resume_match_mode``
@@ -102,7 +102,8 @@ class SmokeFixture:
 
     @property
     def session_dir(self) -> Path:
-        return self.root / "sessions" / self.session
+        """过程数据根：``data/work/<unit_id>/``（ADR-060）。"""
+        return self.root / "work" / self.session
 
     @property
     def segments_dir(self) -> Path:
@@ -110,15 +111,15 @@ class SmokeFixture:
 
     @property
     def raw_dir(self) -> Path:
-        return self.session_dir / "raw"
+        return self.root / "raw" / self.session
 
     @property
     def recut_dir(self) -> Path:
-        return self.root / "recut" / self.session
+        return self.session_dir / "recut"
 
     @property
     def packaged_dir(self) -> Path:
-        return self.session_dir / "clips" / "_packaged"
+        return self.root / "output" / self.session
 
     @property
     def source_video(self) -> Path:

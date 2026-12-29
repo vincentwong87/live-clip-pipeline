@@ -35,7 +35,7 @@ from pathlib import Path
 
 from liveclip.core.config import ConfigError, PrescreenConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -89,7 +89,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
 
     try:
         cfg: PrescreenConfig = load_step_config(args.config, "prescreen", PrescreenConfig)

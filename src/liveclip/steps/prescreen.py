@@ -5,7 +5,7 @@
 流程：
 
 ```
-data/sessions/<id>/segments/plan.json          ← 粗切段（上游）
+data/work/<unit_id>/segments/plan.json          ← 粗切段（上游）
   │ ① 测运动量（gap.measure_motion —— 复用 1.0 原语）
   │ ② 测低信息（lowinfo.measure_low_info —— 新增）
   ▼
@@ -13,8 +13,8 @@ data/sessions/<id>/segments/plan.json          ← 粗切段（上游）
   ▼
   │ ④ 硬淘汰段 → 软删除（移 clips/_rejected/）
   ▼
-data/sessions/<id>/segments/prescreen.json      ← 淘汰清单（本步骤产出）
-data/sessions/<id>/segments/frame_signals.json  ← 帧级信号（同一趟扫帧顺手落盘）
+data/work/<unit_id>/segments/prescreen.json      ← 淘汰清单（本步骤产出）
+data/work/<unit_id>/segments/frame_signals.json  ← 帧级信号（同一趟扫帧顺手落盘）
 ```
 
 **为什么在 chat 之前**：A-2（ASR + LLM）只对**存活段**跑（ADR-019 决策 2），

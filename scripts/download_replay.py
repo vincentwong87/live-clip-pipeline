@@ -103,9 +103,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     # ⚠️ **与 run_batch 的 download 步骤同路径**（2026-12-17 真跑统一）——
-    # 旧路径 ``<root>/raw/<id>.mp4`` 与步骤产物 ``<root>/sessions/<id>/raw/<id>.mp4``
+    # 旧路径 ``<root>/raw/<id>.mp4`` 与步骤产物 ``<root>/raw/<unit_id>/<id>.mp4``
     # 不一致：用本脚本下完的文件 run_batch 找不到（run_batch 会重下一遍）。
-    dest = Path(args.root) / "sessions" / args.replay_id / "raw" / f"{args.replay_id}.mp4"
+    from liveclip.core.workspace import make_unit_id
+
+    unit = make_unit_id("tiktok", args.replay_id)
+    dest = Path(args.root) / "raw" / unit / f"{unit}.mp4"
 
     def on_progress(done_bytes: int, total_bytes: int) -> None:
         pct = done_bytes * 100 / total_bytes if total_bytes else 0.0

@@ -10,7 +10,7 @@ CLI 薄壳：只做参数解析 + 退出码，不含业务逻辑（plan §3.1）
 
     # 指定分析文件与配额
     uv run python scripts/run_preselect.py --root data --session 20261207 \\
-      --analysis data/sessions/20261207/segments/analysis.json --quota 5
+      --analysis data/work/tt_20261207/segments/analysis.json --quota 5
 
     # 只看会选哪些（不落盘）
     uv run python scripts/run_preselect.py --root data --session 20261207 --dry-run
@@ -31,7 +31,7 @@ from pathlib import Path
 
 from liveclip.core.config import ConfigError, PreselectConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 from liveclip.gap import GapDetectionError, MotionSample, measure_motion
 from liveclip.preselect import (
     MotionSamples,
@@ -53,13 +53,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--analysis",
         default=None,
         type=Path,
-        help="chat 分析 JSON（默认 data/sessions/<session>/segments/analysis.json）",
+        help="chat 分析 JSON（默认 data/work/<unit_id>/segments/analysis.json）",
     )
     parser.add_argument(
         "--styles",
         default=None,
         type=Path,
-        help="款级片段清单（默认 data/sessions/<session>/segments/dense.json）",
+        help="款级片段清单（默认 data/work/<unit_id>/segments/dense.json）",
     )
     parser.add_argument("--quota", default=None, type=int, help="配额（覆盖 config）")
     parser.add_argument(
@@ -83,7 +83,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
 
     try:
         cfg: PreselectConfig = load_step_config(args.config, "preselect", PreselectConfig)
@@ -99,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     styles_path = args.styles or (ws.segments / "dense.json")
     analysis_path = args.analysis or (ws.segments / "analysis.json")
     ledger_path = ws.ledger / "edited.json"
-    raw_path = ws.raw / f"{args.session}.mp4"
+    raw_path = ws.raw / f"{ws.session_id}.mp4"
 
     if not styles_path.exists():
         print(
@@ -170,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     # ── 记录本场选中的款（供下次降权）──────────────────────────────────
     from liveclip.preselect import record_selections
 
-    record_selections(report.selected, ledger_path, session_id=args.session)
+    record_selections(report.selected, ledger_path, session_id=ws.session_id)
     print(f"已记录本场选中 {report.selected_count} 条到 {ledger_path}（下次降权用）")
 
     print("⚠️ 确认之后才能提交 smartedit —— 提交即扣 8 豆，不可退。")

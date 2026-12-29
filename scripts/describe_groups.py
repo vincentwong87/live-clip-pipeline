@@ -28,7 +28,7 @@ from liveclip.core.probe import probe
 from liveclip.match import call_llm_with_usage
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data" / "recut"
+WORK = ROOT / "data" / "work"
 
 MODEL = "MiniMax-M4"
 FRAMES = 6
@@ -95,7 +95,7 @@ def _describe(mp4: Path) -> tuple[str, dict[str, Any]]:
 
 
 def _all_groups(sid: str) -> list[int]:
-    q = _read_json(DATA / sid / "scoring" / "quality_score.json")
+    q = _read_json(WORK / sid / "recut" / "scoring" / "quality_score.json")
     if not isinstance(q, dict):
         return []
     out = [g["group_id"] for g in (q.get("scores") or []) if isinstance(g.get("group_id"), int)]
@@ -104,7 +104,7 @@ def _all_groups(sid: str) -> list[int]:
 
 def _existing(sid: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    m = _read_json(DATA / sid / "match" / "match_result.json")
+    m = _read_json(WORK / sid / "recut" / "match" / "match_result.json")
     if isinstance(m, dict):
         for g in m.get("groups") or []:
             if (
@@ -116,7 +116,7 @@ def _existing(sid: str) -> dict[str, dict[str, Any]]:
                     "video_description": g["video_description"],
                     "source": "match",
                 }
-    gd = _read_json(DATA / sid / "scoring" / "group_descriptions.json")
+    gd = _read_json(WORK / sid / "recut" / "scoring" / "group_descriptions.json")
     if isinstance(gd, dict):
         for k, v in (gd.get("groups") or {}).items():
             if isinstance(v, dict) and v.get("source") == "describe" and v.get("video_description"):
@@ -125,7 +125,7 @@ def _existing(sid: str) -> dict[str, dict[str, Any]]:
 
 
 def _write(sid: str, groups: dict[str, dict[str, Any]]) -> None:
-    out_path = DATA / sid / "scoring" / "group_descriptions.json"
+    out_path = WORK / sid / "recut" / "scoring" / "group_descriptions.json"
     payload = {
         "generated_at": datetime.now(UTC).isoformat(),
         "model": MODEL,
@@ -140,17 +140,20 @@ def _write(sid: str, groups: dict[str, dict[str, Any]]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--session", action="append", default=[], help="场次 ID，可多次")
-    ap.add_argument("--all", action="store_true", help="处理 data/recut 下全部场次")
+    ap.add_argument("--session", action="append", default=[], help="unit_id / 场次 ID，可多次")
+    ap.add_argument("--all", action="store_true", help="处理 data/work 下全部场次（recut）")
     ap.add_argument("--dry-run", action="store_true", help="只列缺描述组，不调 LLM")
     args = ap.parse_args(argv)
 
-    sids = args.session
+    from liveclip.core.workspace import resolve_unit_id
+
+    sids = [resolve_unit_id(x) for x in args.session]
     if args.all:
         sids = [
             p.name
-            for p in sorted(DATA.iterdir())
-            if (p / "scoring" / "quality_score.json").is_file()
+            for p in sorted(WORK.iterdir())
+            if p.is_dir() and not p.name.startswith("_")
+            if (p / "recut" / "scoring" / "quality_score.json").is_file()
         ]
     if not sids:
         print("未指定场次，用 --session 或 --all")
@@ -166,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             print("  待补:", missing)
             continue
         for gid in missing:
-            mp4 = DATA / sid / f"group{gid:02d}_素材.mp4"
+            mp4 = WORK / sid / "recut" / f"group{gid:02d}_素材.mp4"
             if not mp4.is_file():
                 print(f"  [skip] group{gid} 缺素材 mp4")
                 continue

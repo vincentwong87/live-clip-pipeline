@@ -1,9 +1,11 @@
 """候选收集器 —— 聚合收集产物 + 指纹去重 + 补 candidate_id/短序号（ADR-047 决策 7）。
 
-**零 LLM、纯本地**。首期输入源只聚合一处：``<root>/recut/<session>/scoring/unmatched_words.json``
-（``[{"word": "...", "count": N}]``，scoring 已按 count 降序）。
+**零 LLM、纯本地**。首期输入源只聚合一处：
+``<root>/work/<unit_id>/recut/scoring/unmatched_words.json``
+（ADR-060 生命周期分层；``[{"word": "...", "count": N}]``，scoring 已按 count 降序）。
 
-产出：``<root>/assets/candidates/<session>/candidates.json``（人机可读清单）。
+产出：``<root>/assets/candidates/<key>/candidates.json``（人机可读清单）。
+``key`` 取平台原始 ID（``tt_<sid>`` 去前缀 → ``<sid>``，与迁移前既有资产目录同名）。
 
 去重规则：
 - 本场 candidates 内去重（同一归一化词只一条，count 累加）；
@@ -61,14 +63,24 @@ class CollectorResult:
     candidates: tuple[dict[str, Any], ...]
 
 
+def _asset_key(session_id: str) -> str:
+    """资产目录 key：带平台前缀的 unit_id 去前缀，保持与既有 assets/candidates 同名。"""
+    from liveclip.core.workspace import parse_unit_id
+
+    return parse_unit_id(session_id)[1]
+
+
 def candidates_path(root: Path, session_id: str) -> Path:
-    """候选清单落点：``<root>/assets/candidates/<session>/candidates.json``。"""
-    return root / "assets" / "candidates" / session_id / "candidates.json"
+    """候选清单落点：``<root>/assets/candidates/<key>/candidates.json``。"""
+    return root / "assets" / "candidates" / _asset_key(session_id) / "candidates.json"
 
 
 def scoring_unmatched_path(root: Path, session_id: str) -> Path:
-    """首期输入源：``<root>/recut/<session>/scoring/unmatched_words.json``。"""
-    return root / "recut" / session_id / "scoring" / "unmatched_words.json"
+    """首期输入源：``<root>/work/<unit_id>/recut/scoring/unmatched_words.json``。"""
+    from liveclip.core.workspace import resolve_unit_id
+
+    unit = resolve_unit_id(session_id)
+    return root / "work" / unit / "recut" / "scoring" / "unmatched_words.json"
 
 
 def collect_candidates(root: Path, session_id: str) -> CollectorResult:

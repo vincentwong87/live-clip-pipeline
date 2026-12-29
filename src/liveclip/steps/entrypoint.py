@@ -5,15 +5,15 @@
 流程：
 
 ```
-data/sessions/<id>/segments/analysis_llm.json   ← A-2b（dense_ranges，相对段起点秒）
-data/sessions/<id>/segments/transcript.json     ← A-2a（句边界，全场绝对秒）
-data/sessions/<id>/segments/prescreen.json      ← A-1（段级帧信号 + 段起点）
-data/sessions/<id>/segments/frame_signals.json  ← A-1（帧级信号，逐帧原值）
+data/work/<unit_id>/segments/analysis_llm.json   ← A-2b（dense_ranges，相对段起点秒）
+data/work/<unit_id>/segments/transcript.json     ← A-2a（句边界，全场绝对秒）
+data/work/<unit_id>/segments/prescreen.json      ← A-1（段级帧信号 + 段起点）
+data/work/<unit_id>/segments/frame_signals.json  ← A-1（帧级信号，逐帧原值）
   │ ① 把 dense 区间从「相对段起点秒」换算成「全场绝对秒」
   │ ② 读帧级信号判「起始帧是否废帧」（可关；关掉则该硬约束跳过）
   │ ③ 按 dense 区间头几秒选点（句边界选点原语）
   ▼
-data/sessions/<id>/segments/entrypoints.json    ← 本步骤产出
+data/work/<unit_id>/segments/entrypoints.json    ← 本步骤产出
 ```
 
 **为什么不消费 ``verdict``**（RES-014 已实证）：A-2b 的段级 ``verdict``

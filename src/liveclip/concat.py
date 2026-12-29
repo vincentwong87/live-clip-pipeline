@@ -12,7 +12,7 @@
 2. 调 ffmpeg ``-f concat -safe 0 -i concat.txt`` 合并。
 
 ⚠️ **路径必须绝对** —— concat demuxer 把相对路径当成「相对 concat.txt 所在目录」
-  来解析，写相对路径会被拼成 ``sessions/<id>/raw/xxx.parts/sessions/<id>/raw/...``
+  来解析，写相对路径会被拼成 ``raw/<unit_id>/xxx.parts/raw/<unit_id>/...``
   （实测报错，见 ``download.py`` 的同款注释）。
 
 ⚠️ **默认重编码（``-c:v libx264``）而不是 ``-c copy``** —— 精剪片段是分别切的，

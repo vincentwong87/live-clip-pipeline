@@ -8,14 +8,14 @@
 流程：
 
 ```
-data/sessions/<id>/raw/<id>.mp4
+data/raw/<unit_id>/<unit_id>.mp4
   │ ① 测帧间运动量（gap.py，信号检测器层）
   ▼
   │ ② 检空档段（组合策略层）
   ▼
   │ ③ 空档两端即款边界（切分逻辑层，共用）
   ▼
-data/sessions/<id>/segments/plan.json   ← 本步骤产出
+data/work/<unit_id>/segments/plan.json   ← 本步骤产出
 ```
 
 **款号字段为空是正常的**（spec §3.3 环节 2）—— 匹配是后处理（ADR-007），
@@ -44,8 +44,8 @@ def run(ws: Workspace, cfg: SegmentConfig, report: ReportWriter) -> StepOutcome:
     :param cfg: 本步骤配置（阈值全在 config.toml）
     :param report: 报告写入器
     """
-    replay_id = ws.session_id
-    source = ws.raw / f"{replay_id}.mp4"
+    replay_id = ws.source_id
+    source = ws.raw / f"{ws.session_id}.mp4"
     if not source.exists():
         raise HardFailure(f"缺少回放文件 {source}，请先跑 download 步骤")
 

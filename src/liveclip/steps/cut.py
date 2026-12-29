@@ -4,9 +4,9 @@
 
 | 情况 | 落点 |
 |---|---|
-| 已确认款 | ``sessions/<id>/clips/<sku>/`` |
-| 待确认（只有候选、无确定款） | ``sessions/<id>/clips/_pending/<起>-<止>/`` |
-| 缺口（空档期） | ``sessions/<id>/unmatched/<起>-<止>/`` |
+| 已确认款 | ``work/<unit_id>/clips/<sku>/`` |
+| 待确认（只有候选、无确定款） | ``work/<unit_id>/clips/_pending/<起>-<止>/`` |
+| 缺口（空档期） | ``work/<unit_id>/unmatched/<起>-<止>/`` |
 
 **这是主流程终点 —— 到这一步就该能出可用切片，款号字段为空**（plan §6.3）。
 
@@ -37,8 +37,7 @@ def run(ws: Workspace, cfg: CutConfig, report: ReportWriter) -> StepOutcome:
     :param cfg: 本步骤配置
     :param report: 报告写入器
     """
-    replay_id = ws.session_id
-    source = ws.raw / f"{replay_id}.mp4"
+    source = ws.raw / f"{ws.session_id}.mp4"
     if not source.exists():
         raise HardFailure(f"缺少回放文件 {source}，请先跑 download 步骤")
 

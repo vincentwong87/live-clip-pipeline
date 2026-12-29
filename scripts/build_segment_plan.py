@@ -11,7 +11,7 @@
 
     uv run python scripts/build_segment_plan.py \
         --ledger <款清单 JSON，见 liveclip.segment.load_ledger 文档> \
-        --out data/sessions/<id>/segments/plan.json
+        --out data/work/<unit_id>/segments/plan.json
 
 款清单 JSON 结构见 `liveclip.segment.load_ledger` 的文档字符串。
 

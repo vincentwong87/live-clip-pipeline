@@ -7,15 +7,15 @@
 
 **输入**（场次内聚路径，由 :class:`Workspace` 推导）::
 
-    data/recut/<session>/quality_checklist.json   ← recut_candidates 产出
-    data/sessions/<session>/segments/              ← plan.json / analysis_llm.json / transcript.json
+    data/work/<unit_id>/recut/quality_checklist.json   ← recut_candidates 产出
+    data/work/<unit_id>/segments/              ← plan.json / analysis_llm.json / transcript.json
     data/ledger/upload.jsonl                       ← 同款发布历史（调权层，可缺）
 
 **输出**::
 
-    data/recut/<session>/scoring/quality_score.json   ← match 的选组输入
-    data/recut/<session>/scoring/scoring_report.md    ← 分布报告
-    data/recut/<session>/scoring/unmatched_words.json ← 未命中词清单（迭代闭环输入）
+    data/work/<unit_id>/recut/scoring/quality_score.json   ← match 的选组输入
+    data/work/<unit_id>/recut/scoring/scoring_report.md    ← 分布报告
+    data/work/<unit_id>/recut/scoring/unmatched_words.json ← 未命中词清单（迭代闭环输入）
 
 **三层结构**（ADR-036 决策 2）：
 
@@ -647,7 +647,7 @@ def run(ws: Workspace, cfg: ScoreConfig, report: ReportWriter) -> StepOutcome:
         # ── 气口占比：优先读随候选落盘的 meta.json，其次用 checklist 字段 ──
         saved_seconds = float(entry.get("saved_seconds") or 0.0)
         input_duration = float(entry.get("input_duration") or 0.0)
-        # ⚠️ **meta.json 在选片根目录**（``data/recut/<session>/group<NN>_meta.json``
+        # ⚠️ **meta.json 在选片根目录**（``data/work/<unit_id>/recut/group<NN>_meta.json``
         # —— recut_candidates 的产出），**不在 scoring/ 子目录** ⇒ 两处都找。
         # ⚠️ 找不到**不阻断** —— checklist 里已带 ``input_duration`` /
         # ``saved_seconds``（recut_candidates §25.4 落的），够算气口占比。

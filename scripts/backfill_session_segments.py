@@ -3,7 +3,7 @@
 
 **为什么需要这个脚本**（一次真实踩坑）：
 
-- `subcopy.run()` 读 ``ws.segments`` = ``data/sessions/<id>/segments/``
+- `subcopy.run()` 读 ``ws.segments`` = ``data/work/<unit_id>/segments/``
   （ADR-018 决策 9 方案 B，**2.0 已改成场次内聚**）；
 - 但本场 **102 dense 的权威源**在 ``docs/research/evidence/028-s25-full-recut/``
   （取证副本），**不在** ``data/segments/<id>/``（那是 1.0 旧布局、21-style 旧数据）。
@@ -122,8 +122,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    from liveclip.core.workspace import resolve_unit_id
+
     source = args.source
-    target = args.root / "sessions" / args.session / "segments"
+    target = args.root / "work" / resolve_unit_id(args.session) / "segments"
 
     if not source.exists():
         print(f"权威源不存在：{source}", file=sys.stderr)

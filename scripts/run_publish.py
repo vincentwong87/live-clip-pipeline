@@ -52,7 +52,7 @@ from liveclip.core.config import (
 )
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.hashing import file_sha256
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 from liveclip.publish import PUBLISH_MODES, PublishError, PublishResult, TikTokPublisher
 from liveclip.upload import UploadLedger, UploadRecord, UploadStatus
 
@@ -138,7 +138,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
 
     try:
         cfg: UploadConfig = load_step_config(args.config, "upload", UploadConfig)
@@ -160,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     location = args.location if args.location is not None else account_cfg.location
     location_expect = account_cfg.location_expect
 
-    packaged_dir = ws.clips / "_packaged"
+    packaged_dir = ws.output
     items = _collect_items(packaged_dir, args.only, ws.ledger / "edited.json")
     if not items:
         print(f"硬失败：{packaged_dir} 里没有可发布的成片元数据", file=sys.stderr)
@@ -534,10 +537,15 @@ def _hash_of(raw_dir: Path, key: str, ledger: dict[str, Any] | None = None) -> s
     """
     recorded = str((ledger or {}).get(key, {}).get("raw_clip_path", "") or "")
     if recorded:
+        from liveclip.core.workspace import remap_legacy_path
+
         path = Path(recorded)
         if path.exists():
             return file_sha256(path)
-        # 兼容历史格式：相对 data/sessions 的旧格式，回退拼一层。
+        # 旧台账路径（data/sessions/<sid>/clips/_packaged/...）按 ADR-060 映射到 output/
+        remapped = remap_legacy_path(recorded)
+        if remapped is not None and remapped.exists():
+            return file_sha256(remapped)
         legacy = raw_dir.parent.parent.parent / recorded
         if legacy.exists():
             return file_sha256(legacy)

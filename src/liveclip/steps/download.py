@@ -24,6 +24,13 @@ from liveclip.core.workspace import Workspace
 
 __all__ = ["URL_ENV", "run"]
 
+
+def _unit_identity(ws: Workspace, replay_id: str) -> tuple[str, str]:
+    """平台 + 原始 ID：ws 有前缀时取 ws.platform / ws.source_id，否则用 replay_id。"""
+    platform = ws.platform or "tiktok"
+    return platform, ws.source_id if ws.platform else replay_id
+
+
 #: 回放 URL 的环境变量名
 URL_ENV = "LIVECLIP_REPLAY_URL"
 
@@ -36,7 +43,7 @@ def run(
     replay_id: str | None = None,
     url: str | None = None,
 ) -> StepOutcome:
-    """下载回放到 ``data/sessions/<session_id>/raw/<replay_id>.mp4``。
+    """下载回放到 ``data/raw/<unit_id>/<unit_id>.mp4``（ADR-060 生命周期分层）。
 
     :param replay_id: 平台回放 ID。省略则取环境变量 ``LIVECLIP_REPLAY_ID``
     :param url: 回放直链。省略则取环境变量 ``LIVECLIP_REPLAY_URL``
@@ -49,9 +56,11 @@ def run(
         raise HardFailure(f"未提供回放 URL：请用 --url 或设置环境变量 {URL_ENV}")
 
     from liveclip.core.ffmpeg import FfmpegError, run_ffmpeg
+    from liveclip.core.meta import UnitMeta, write_unit_meta
     from liveclip.download import DownloadError, fetch_hls, fetch_replay
 
-    dest = ws.raw / f"{replay_id}.mp4"
+    # 文件名随 unit_id 走（``tt_<replay_id>.mp4``）；平台原始 ID 记进 meta.json
+    dest = ws.raw / f"{ws.session_id}.mp4"
 
     def verify(path: Path) -> None:
         """完整解码校验（spec §3.3 环节 1：文件可完整解码）。"""
@@ -87,6 +96,12 @@ def run(
         raise HardFailure(f"回放下载失败: {exc}") from exc
     except FfmpegError as exc:
         raise HardFailure(f"回放解码校验失败: {exc}") from exc
+
+    platform, source_id = _unit_identity(ws, replay_id)
+    write_unit_meta(
+        ws.raw,
+        UnitMeta(unit_id=ws.session_id, platform=platform, source_id=source_id),
+    )
 
     if result.skipped:
         report.success("download", replay_id, "幂等命中，已存在且校验通过，跳过")

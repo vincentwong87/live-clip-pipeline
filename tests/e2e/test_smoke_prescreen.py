@@ -108,7 +108,7 @@ def _ingest(
 
 
 def _prescreen_json(root: Path, session: str) -> dict[str, object]:
-    path = root / "sessions" / session / "segments" / "prescreen.json"
+    path = root / "work" / session / "segments" / "prescreen.json"
     assert path.exists(), f"prescreen.json 没产出：{path}"
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert isinstance(payload, dict), f"prescreen.json 根节点不是对象：{path}"
@@ -186,7 +186,7 @@ def test_ps5_all_dead_segment_rejected(
     assert summary.get("kept") == 1, f"保留数不对：{summary}"
 
     # 软删除：clip 文件移到 _rejected/（**不物理删** —— ADR-024 决策 4）
-    rejected_dir = root / "sessions" / "ps5" / "clips" / "_rejected"
+    rejected_dir = root / "work" / "ps5" / "clips" / "_rejected"
     assert rejected_dir.exists(), f"软删除目录没建：{rejected_dir}"
     moved = list(rejected_dir.rglob("*.mp4"))
     assert moved, f"_rejected/ 里没有 clip 文件：{rejected_dir}"

@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -29,7 +29,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session", required=True)
     args = parser.parse_args(argv)
 
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
     seg_dir = ws.segments
     plan_path = seg_dir / "plan.json"
     if not plan_path.exists():
@@ -115,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
         "styles": merged_styles,
         "empty_frames": merged_empty,
         "_meta": {
-            "session": args.session,
+            "session": ws.session_id,
             "timeline": "**全场绝对秒**（ADR-013 决策 7.2）",
             "merged_from": [f"analysis_seg{i:02d}.json" for i in covered],
             "covered_segments": covered,

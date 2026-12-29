@@ -46,7 +46,7 @@ def run(ws: Workspace, cfg: LedgerConfig, report: ReportWriter) -> StepOutcome:
         upload_records,
     )
 
-    replay_id = ws.session_id
+    replay_id = ws.source_id
     plan_path = ws.segments / "plan.json"
     if not plan_path.exists():
         raise HardFailure(f"缺少切分计划 {plan_path}，请先跑 segment 步骤")

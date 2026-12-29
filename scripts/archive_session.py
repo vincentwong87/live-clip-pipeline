@@ -1,37 +1,35 @@
 #!/usr/bin/env python
-"""归档一场直播的中间态（ADR-020 决策 2 + ADR-018 决策 9 方案 B）。
+"""归档一个 unit 的中间态（ADR-020 决策 2 + ADR-060 生命周期分层）。
 
-把一场直播不再需要在线查询的中间产物删掉（默认），或 ``--archive`` 挪进
-``data/archive/<id>/``。
+把不再需要在线查询的中间产物删掉（默认），或 ``--archive`` 挪进
+``data/archive/<unit_id>/``。
 
-**场次内聚后（2.0）**，一场 = ``data/sessions/<id>/`` 一个子树：
+**分层后（3.0）**，一个单位跨 ``raw/`` 与 ``work/`` 两处（``output/`` 是交付物不碰）：
 
 ::
 
-    data/sessions/<id>/raw/<id>.mp4
-    data/sessions/<id>/segments/
-    data/sessions/<id>/audio/
-    data/sessions/<id>/clips/_pending/ _dense/
-    data/sessions/<id>/unmatched/
+    data/raw/<unit_id>/<unit_id>.mp4
+    data/work/<unit_id>/segments/
+    data/work/<unit_id>/audio/
+    data/work/<unit_id>/unmatched/
+    data/work/<unit_id>/clips/_pending/ _dense/
 
 **保留**（不归档、不删）：
 
-- ``data/sessions/<id>/clips/_packaged/`` —— **交付物**（成片 + 封面内联）
-- ``data/ledger/`` —— 账本（**全局**，跨场共享，不内聚）
-- ``data/reports/`` —— 报告（全局）
+- ``data/output/<unit_id>/`` —— **交付物**（成片 + 封面 + 文案）
+- ``data/ledger/`` / ``data/reports/`` —— 全局账本 / 报告
 
-⚠️ **归档/删除 = 只动中间态子目录，不是挪整棵 session 子树** —— 因为
-``_packaged`` 必须留在原地（交付物要能直接找到）。
+⚠️ **归档/删除 = 只动白名单里的中间态**（不扫目录）—— 避免「顺手归档了交付物」。
 
-默认直删（不可逆）；``--archive`` 才归档（move）。
+默认直删（不可逆）；``--archive`` 才归档（move 到 ``data/archive/<unit_id>/{raw,work}/``）。
 
 用法::
 
     # 直接删（不可逆，默认）
-    uv run python scripts/archive_session.py --session <场次ID> --root data
+    uv run python scripts/archive_session.py --session <unit_id> --root data
 
-    # 归档（挪进 data/archive/<id>/）
-    uv run python scripts/archive_session.py --session <场次ID> --root data --archive
+    # 归档（挪进 data/archive/<unit_id>/）
+    uv run python scripts/archive_session.py --session <unit_id> --root data --archive
 
 退出码（STD-002 §2，**全局统一**）：
 - 0 = 成功（含「无中间态可删/归档」）
@@ -47,7 +45,7 @@ import sys
 from pathlib import Path
 
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 
 __all__ = ["main"]
 
@@ -61,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="配置文件路径（默认 config.toml；归档暂不读配置，保留与其它 CLI 一致）",
     )
-    parser.add_argument("--session", required=True, help="场次 ID（如 <场次ID>）")
+    parser.add_argument("--session", required=True, help="unit_id（如 tt_<replay_id>）")
     parser.add_argument(
         "--archive",
         action="store_true",
@@ -87,6 +85,15 @@ def _intermediate(root: Path, session: str) -> list[Path]:
     ]
 
 
+def _archive_rel(ws: Workspace, p: Path) -> Path:
+    """中间态路径 → 归档内相对路径：raw 下保留 ``raw/...``，work 下保留 ``work/...``。"""
+    if p == ws.raw or p.is_relative_to(ws.raw):
+        return Path("raw") / p.relative_to(ws.raw)
+    if p == ws.work_dir or p.is_relative_to(ws.work_dir):
+        return Path("work") / p.relative_to(ws.work_dir)
+    return Path(p.name)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
@@ -94,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         print("参数错误：--session 不能为空", file=sys.stderr)
         return EXIT_USAGE
 
-    session = args.session.strip()
+    session = resolve_unit_id(args.session, config_path=getattr(args, "config", None))
     ws = Workspace(root=args.root, session_id=session)
     targets = [p for p in _intermediate(args.root, session) if p.exists()]
 
@@ -107,8 +114,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.archive:
             archive_root = ws.archive / session
             for p in targets:
-                # 相对 session 目录，保持归档后的结构可回查
-                rel = p.relative_to(ws.session_dir)
+                # 相对 raw/work 根，保持归档后的结构可回查（raw/... + work/...）
+                rel = _archive_rel(ws, p)
                 dest = archive_root / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(p), str(dest))

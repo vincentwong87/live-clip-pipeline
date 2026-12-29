@@ -9,15 +9,15 @@ verdict 让渡 dense_ranges；复用 cut_range 落 ``_dense/``）。
 流程：
 
 ```
-data/sessions/<id>/segments/analysis_llm.json   ← A-2b（dense_ranges，相对段起点秒）
-data/sessions/<id>/segments/transcript.json     ← A-2a（句边界，全场绝对秒）
-data/sessions/<id>/segments/plan.json           ← A-1（粗切段，绝对秒）
+data/work/<unit_id>/segments/analysis_llm.json   ← A-2b（dense_ranges，相对段起点秒）
+data/work/<unit_id>/segments/transcript.json     ← A-2a（句边界，全场绝对秒）
+data/work/<unit_id>/segments/plan.json           ← A-1（粗切段，绝对秒）
   │ ① 把 dense 区间换算成全场绝对秒
   │ ② 切点吸附句边界（N-12）
   │ ③ 重叠合并 + 最短阈值（subclip.plan_subclips —— 原语层纯计算）
   ▼
-data/sessions/<id>/segments/subclips.json       ← 子片段清单（本步骤产出）
-data/sessions/<id>/clips/_dense/<起>-<止>/clip_NN.mp4  ← 子片段视频
+data/work/<unit_id>/segments/subclips.json       ← 子片段清单（本步骤产出）
+data/work/<unit_id>/clips/_dense/<起>-<止>/clip_NN.mp4  ← 子片段视频
 ```
 
 **为什么不消费 ``verdict``**（ADR-035 决策 3）：``verdict`` 段级零区分度

@@ -32,7 +32,7 @@ from liveclip.copy import CopyError, run_copy
 from liveclip.core.config import ConfigError, CopyConfig, load_step_config
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.report import ReportWriter
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -66,7 +66,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
 
     try:
         cfg: CopyConfig = load_step_config(args.config, "copy", CopyConfig)
@@ -85,15 +88,15 @@ def main(argv: list[str] | None = None) -> int:
             reasoning_effort=cfg.reasoning_effort,
         )
 
-    report_path = args.report or (ws.reports / f"copy-{args.session}.json")
-    report = ReportWriter(run_id=f"copy-{args.session}", stage="copy")
+    report_path = args.report or (ws.reports / f"copy-{ws.session_id}.json")
+    report = ReportWriter(run_id=f"copy-{ws.session_id}", stage="copy")
 
     try:
         outcome = run_copy(
             ws,
             cfg,
             report,
-            session_id=args.session,
+            session_id=ws.session_id,
             smartedit_lang=args.smartedit_lang,
             dry_run=args.dry_run,
             # ⚠️ **账号级 hashtag 固定格**（ADR-017/048）—— 由 load_step_config

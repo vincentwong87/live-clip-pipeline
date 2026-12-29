@@ -2,8 +2,8 @@
 """771654 口播转写重建：从切片素材本地重跑 ASR（SenseVoice，CPU，零豆）。
 
 背景：771654 源视频已失效、``segments/transcript.json`` 丢失，但切片素材还在
-``recut/<sid>/_work/gNN/``。本脚本对其本地重跑 ASR，落成与 771988 同结构的
-``recut/<sid>/scoring/group_transcripts.json``（读取侧 ``_group_transcripts`` 零改动复用）。
+``data/work/<unit_id>/recut/_work/gNN/``。本脚本对其本地重跑 ASR，落成与 771988 同结构的
+``data/work/<unit_id>/recut/scoring/group_transcripts.json``（读取侧 ``_group_transcripts`` 零改动复用）。
 
 素材选择（每组）：
 1. 优先 unit 级拼接 mp4：``gNN/groupNN_素材_uMM.mp4``（自然排序）
@@ -37,7 +37,7 @@ DEFAULT_ROOT = Path("data")
 DEFAULT_SESSION = "7716544547778398996"
 DEFAULT_GLOSSARY = Path("docs/standards/005-fabric-glossary.md")
 DEFAULT_MODEL_ID = "iic/SenseVoiceSmall"
-SOURCE_TEMPLATE = "data/recut/{sid}/_work/*（本地重跑 ASR，源视频失效）"
+SOURCE_TEMPLATE = "data/work/{sid}/recut/_work/*（本地重跑 ASR，源视频失效）"
 
 
 def _natural_key(name: str) -> tuple[Any, ...]:
@@ -87,12 +87,14 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         type=Path,
         default=None,
-        help="输出路径（默认 <root>/recut/<sid>/scoring/group_transcripts.json）",
+        help="输出路径（默认 <root>/work/<unit>/recut/scoring/group_transcripts.json）",
     )
     args = parser.parse_args(argv)
 
-    sid = args.session
-    recut_dir = args.root / "recut" / sid
+    from liveclip.core.workspace import resolve_unit_id
+
+    sid = resolve_unit_id(args.session)
+    recut_dir = args.root / "work" / sid / "recut"
     work_dir = recut_dir / "_work"
     scoring_dir = recut_dir / "scoring"
     if not work_dir.is_dir():

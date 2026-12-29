@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from liveclip.benchmark.eval import DEFAULT_TOP_K, selection_metrics
+from liveclip_benchmark.eval import DEFAULT_TOP_K, selection_metrics
 
 SESSIONS = ("7719888801599179541", "7716544547778398996")
 BENCH = Path("data/benchmark/v1")
@@ -719,7 +719,7 @@ def _build_report(
     )
     md.append(f"- 对照基线：`{BASELINE_REPORT.as_posix()}`（spec 006 §10 权威数字，生成于 {reproduce['baseline_generated_at']}）")
     md.append(
-        "- 脚本：`archive/spikes/spike_selection_attribution.py`（纯标准库 + `liveclip.benchmark.eval.selection_metrics` 复算，零 LLM / 零开拍 / 零写入生产）"
+        "- 脚本：`archive/spikes/spike_selection_attribution.py`（纯标准库 + `liveclip_benchmark.eval.selection_metrics` 复算，零 LLM / 零开拍 / 零写入生产）"
     )
     md.append("- 场次：`" + "`、`".join(SESSIONS) + "`")
     md.append("")
@@ -754,7 +754,7 @@ def _build_report(
     md.append("")
     md.append("## 0. 基线复现校验（spec 006 §10 权威数字）")
     md.append("")
-    md.append("用 `liveclip.benchmark.eval.selection_metrics` 直接对冻结快照复算（不落盘）：")
+    md.append("用 `liveclip_benchmark.eval.selection_metrics` 直接对冻结快照复算（不落盘）：")
     md.append("")
     md.append(_md_table(["指标", "基线（v1_20261228-181238）", "复算", "一致"], rep_rows))
     md.append("")

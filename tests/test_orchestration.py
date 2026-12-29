@@ -478,7 +478,7 @@ def _write_match_result(
     *,
     include_params: bool = True,
 ) -> Path:
-    path = root / "recut" / session / "match" / "match_result.json"
+    path = root / "work" / session / "recut" / "match" / "match_result.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {"groups": []}
     if include_params:
@@ -544,7 +544,7 @@ def test_resume_mode_check_missing_file_returns_empty(tmp_path: Path) -> None:
 
 
 def test_resume_mode_check_corrupt_file_returns_error(tmp_path: Path) -> None:
-    path = tmp_path / "recut" / "s1" / "match" / "match_result.json"
+    path = tmp_path / "work" / "s1" / "recut" / "match" / "match_result.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{broken", encoding="utf-8")
     cfg = _write_config(tmp_path / "config.toml", "manual")
@@ -671,7 +671,7 @@ def test_load_items_from_recut_skips_dropped_and_requires_trimmed(
 
 
 def _cover_target_fixture(root: Path, *, session: str = "s1") -> Path:
-    segs = root / "sessions" / session / "segments"
+    segs = root / "work" / session / "segments"
     segs.mkdir(parents=True, exist_ok=True)
     (segs / "copy.json").write_text(
         json.dumps(
@@ -697,12 +697,12 @@ def _cover_target_fixture(root: Path, *, session: str = "s1") -> Path:
         ),
         encoding="utf-8",
     )
-    recut = root / "recut" / session
+    recut = root / "work" / session / "recut"
     trimmed = recut / "trimmed"
     trimmed.mkdir(parents=True, exist_ok=True)
     for gid in (1, 2):
         (trimmed / f"group{gid:02d}_精剪.mp4").write_bytes(b"fake")
-    packaged = root / "sessions" / session / "clips" / "_packaged"
+    packaged = root / "output" / session
     packaged.mkdir(parents=True, exist_ok=True)
     return packaged
 

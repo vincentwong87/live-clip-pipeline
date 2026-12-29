@@ -49,7 +49,7 @@ from liveclip.core.config import (
 from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.hashing import file_sha256
 from liveclip.core.meta import MediaMeta, read_media_meta
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 from liveclip.ledger import read_jsonl
 from liveclip.upload import UploadLedger, assign_schedule_slots, plan_upload_batch
 
@@ -172,7 +172,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
 
     try:
         cfg: UploadConfig = load_step_config(args.config, "upload", UploadConfig)
@@ -185,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"参数错误：配置读取失败 —— {exc}", file=sys.stderr)
         return EXIT_USAGE
 
-    packaged_dir = ws.clips / "_packaged"
+    packaged_dir = ws.output
     if not packaged_dir.exists():
         print(f"硬失败：待审目录不存在 {packaged_dir}", file=sys.stderr)
         return EXIT_FAILED
@@ -326,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     report_path = ws.reports / f"upload-prepare-{stamp}.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "session": args.session,
+        "session": ws.session_id,
         "account": account,
         "generated_at": stamp,
         "dry_run": args.dry_run,
@@ -596,12 +599,17 @@ def _raw_for(packaged_dir: Path, key: str, ledger: dict[str, Any]) -> Path | Non
     """
     recorded = str(ledger.get(key, {}).get("raw_clip_path", "") or "")
     if recorded:
-        # package.py 记的是「相对 cwd」的路径（如 data/sessions/...），
-        # 不是相对 data/sessions 的路径 —— 直接用 Path(recorded) 命中。
+        # package.py 记的是「相对 cwd」的路径（如 data/output/...）；
+        # 旧台账记的是迁移前路径（data/sessions/<sid>/clips/_packaged/...）——
+        # 账本 append-only 不改写，读取侧按 ADR-060 映射解析。
+        from liveclip.core.workspace import remap_legacy_path
+
         path = Path(recorded)
         if path.exists():
             return path
-        # 兼容历史格式：万一记的是相对 data/sessions 的旧格式，回退拼一层。
+        remapped = remap_legacy_path(recorded)
+        if remapped is not None and remapped.exists():
+            return remapped
         legacy = packaged_dir.parent.parent.parent / recorded
         if legacy.exists():
             return legacy

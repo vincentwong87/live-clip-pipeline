@@ -4,7 +4,7 @@
 
 - 组号 = 打分产物 ``quality_score.json`` 的 ``group_id``（口径同 subcopy 的
   ``only_styles``，见 :mod:`liveclip.steps.subcopy`）
-- 视频 = ``data/recut/<session>/group<NN>_素材.mp4``（精剪后的组素材，**不是全场 raw**）
+- 视频 = ``data/work/<unit_id>/recut/group<NN>_素材.mp4``（精剪后的组素材，**不是全场 raw**）
 - 候选图库 = 本地缓存的款图（``cache/feishu_img/index.json``，**本地优先**，不调飞书）
 
 **帧选择改 LLM 自选**（ADR-038 决策 1+2）：

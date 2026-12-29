@@ -48,7 +48,7 @@ from liveclip.core.memguard import (
 )
 from liveclip.core.outcome import StepOutcome
 from liveclip.core.report import ReportWriter
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 from liveclip.steps import STEPS, step_config_class
 
 
@@ -73,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--session",
         required=True,
-        help="场次 ID（如 20261207）—— 场次内落点全在 data/sessions/<session>/ 下",
+        help="场次 ID（如 20261207）—— 场次内落点全在 data/work/<unit_id>/ 下",
     )
     parser.add_argument("--replay", default=None, help="回放 ID（download 步骤用）")
     parser.add_argument("--url", default=None, help="回放直链（download 步骤用）")
@@ -154,7 +154,10 @@ def main(argv: list[str] | None = None) -> int:
         print("参数错误：未指定步骤名（用 --list 查看）", file=sys.stderr)
         return EXIT_USAGE
 
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
 
     # ── 内存预检（2026-12-15 T56）────────────────────────────────────
     # ASR 是唯一真会被 OOM 杀的步骤 ⇒ **跑前**就拒绝，别跑到一半被杀。

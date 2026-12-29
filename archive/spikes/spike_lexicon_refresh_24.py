@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from liveclip.benchmark.eval import load_manifest
+from liveclip_benchmark.eval import load_manifest
 from liveclip.glossary import correct_text, match_selling_points
 
 DATA_ROOT = Path("data")

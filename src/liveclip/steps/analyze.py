@@ -5,13 +5,13 @@
 流程：
 
 ```
-data/sessions/<id>/segments/transcript.json     ← A-2a 转写（上游）
-data/sessions/<id>/segments/prescreen.json       ← A-1 预筛（上游）
+data/work/<unit_id>/segments/transcript.json     ← A-2a 转写（上游）
+data/work/<unit_id>/segments/prescreen.json       ← A-1 预筛（上游）
   │ ① 装配逐段输入（转写句 + 粗层卖点词命中）
   │ ② 逐段调 LLM（MiniMax-M4，文本输入）
   │ ③ 解析瘦契约（JSON 容错 + 重试）—— **只产出 dense_ranges**
   ▼
-data/sessions/<id>/segments/analysis_llm.json    ← 本步骤产出
+data/work/<unit_id>/segments/analysis_llm.json    ← 本步骤产出
 ```
 
 **逐段调不整场调**（ADR-034 决策 1）—— 成本可控 + 失败隔离（单段失败不影响其他段）。

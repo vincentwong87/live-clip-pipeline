@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """从 transcript.json 按 group_range 提取每组 ASR 口播原句（本地，零 LLM）。
 
-生成 ``recut/<sid>/scoring/group_transcripts.json``，供 L1 选片标注回显
+生成 ``data/work/<unit_id>/recut/scoring/group_transcripts.json``，供 L1 选片标注回显
 ASR 原句 —— 比 ``strong_hits``（词库命中）更完整，不受词库匹配准确率限制。
 
 用法：
@@ -31,14 +31,14 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def _group_transcripts(sid: str) -> dict[str, dict[str, Any]] | None:
-    t = _read_json(DATA / "sessions" / sid / "segments" / "transcript.json")
+def _group_transcripts(unit: str) -> dict[str, dict[str, Any]] | None:
+    t = _read_json(DATA / "work" / unit / "segments" / "transcript.json")
     if not isinstance(t, dict):
         return None
     sentences = t.get("sentences")
     if not isinstance(sentences, list):
         return None
-    q = _read_json(DATA / "recut" / sid / "scoring" / "quality_score.json")
+    q = _read_json(DATA / "work" / unit / "recut" / "scoring" / "quality_score.json")
     if not isinstance(q, dict):
         return None
 
@@ -70,25 +70,30 @@ def _group_transcripts(sid: str) -> dict[str, dict[str, Any]] | None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", action="append", default=[], help="场次 ID，可多次")
-    ap.add_argument("--all", action="store_true", help="处理 data/sessions 下全部场次")
+    ap.add_argument("--all", action="store_true", help="处理 data/work 下全部场次")
     args = ap.parse_args(argv)
 
-    sids = args.session
+    from liveclip.core.workspace import resolve_unit_id
+
+    units = [resolve_unit_id(x) for x in args.session]
     if args.all:
-        sids = [p.name for p in sorted((DATA / "sessions").iterdir()) if p.is_dir()]
-    if not sids:
+        work = DATA / "work"
+        units = [
+            p.name for p in sorted(work.iterdir()) if p.is_dir() and not p.name.startswith("_")
+        ]
+    if not units:
         print("未指定场次，用 --session 或 --all")
         return 1
 
-    for sid in sids:
+    for sid in units:
         groups = _group_transcripts(sid)
         if groups is None:
             print(f"[{sid}] 无 transcript.json（源转写缺失），跳过")
             continue
-        out_path = DATA / "recut" / sid / "scoring" / "group_transcripts.json"
+        out_path = DATA / "work" / sid / "recut" / "scoring" / "group_transcripts.json"
         payload = {
             "generated_at": datetime.now(UTC).isoformat(),
-            "source": f"data/sessions/{sid}/segments/transcript.json",
+            "source": f"data/work/{sid}/segments/transcript.json",
             "groups": groups,
         }
         out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -20,9 +20,13 @@ from typing import Any
 
 __all__ = [
     "MediaMeta",
+    "UnitMeta",
     "media_meta_path",
     "read_media_meta",
+    "read_unit_meta",
+    "unit_meta_path",
     "write_media_meta",
+    "write_unit_meta",
 ]
 
 
@@ -41,6 +45,8 @@ class MediaMeta:
     :param duration_seconds: **成片**时长（实测，不是切前时长）
     :param template_version: 模板/配置版本（幂等键的一部分）
     :param product_id: 挂车商品 ID。**V1 不挂车 → 恒空**
+    :param platform: 平台（3.0 / ADR-060：``tiktok`` / ``kuaishou``；旧数据缺省空串）
+    :param source_id: 平台原始 ID（去掉 unit_id 前缀，如 TikTok 回放 ID）
     """
 
     style_code: str
@@ -52,6 +58,8 @@ class MediaMeta:
     duration_seconds: float = 0.0
     template_version: str = ""
     product_id: str = ""
+    platform: str = ""
+    source_id: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -64,6 +72,8 @@ class MediaMeta:
             "duration_seconds": round(self.duration_seconds, 3),
             "template_version": self.template_version,
             "product_id": self.product_id,
+            "platform": self.platform,
+            "source_id": self.source_id,
         }
 
     @classmethod
@@ -78,6 +88,8 @@ class MediaMeta:
             duration_seconds=float(payload.get("duration_seconds", 0.0) or 0.0),
             template_version=str(payload.get("template_version", "")),
             product_id=str(payload.get("product_id", "")),
+            platform=str(payload.get("platform", "")),
+            source_id=str(payload.get("source_id", "")),
         )
 
 
@@ -106,3 +118,64 @@ def read_media_meta(path: Path) -> MediaMeta | None:
     if not isinstance(payload, dict):
         return None
     return MediaMeta.from_dict(payload)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 单位级元数据（``data/raw/<unit_id>/meta.json``，ADR-058/060）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True, slots=True)
+class UnitMeta:
+    """一个落盘单位（``unit_id``）的来源元数据。
+
+    :param platform: 来源平台（``tiktok`` / ``kuaishou``）
+    :param source_id: 平台原始 ID（TikTok = replay_id，快手 = video_id）
+    :param unit_id: 落盘单位 ID（带前缀，如 ``tt_<replay_id>``）
+    """
+
+    platform: str
+    source_id: str
+    unit_id: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "unit_id": self.unit_id,
+            "platform": self.platform,
+            "source_id": self.source_id,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> UnitMeta:
+        return cls(
+            unit_id=str(payload.get("unit_id", "")),
+            platform=str(payload.get("platform", "")),
+            source_id=str(payload.get("source_id", "")),
+        )
+
+
+def unit_meta_path(unit_dir: Path) -> Path:
+    """单位元数据路径：``<unit_dir>/meta.json``。"""
+    return unit_dir / "meta.json"
+
+
+def write_unit_meta(unit_dir: Path, meta: UnitMeta) -> Path:
+    """写单位级 ``meta.json``（覆盖写：机器产物）。"""
+    path = unit_meta_path(unit_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(meta.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def read_unit_meta(unit_dir: Path) -> UnitMeta | None:
+    """读单位级 ``meta.json``；缺失/损坏返回 None。"""
+    try:
+        payload = json.loads(unit_meta_path(unit_dir).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return UnitMeta.from_dict(payload)

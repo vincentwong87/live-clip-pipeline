@@ -157,7 +157,7 @@ def load_group_ranges(recut_dir: Path) -> dict[int, tuple[float, float]]:
     ``quality_score.json`` 的 ``group_range`` 是 match 的选组输入，
     也就是**组号的定义处**。
 
-    :param recut_dir: 选片目录（``data/recut/<session>/``）
+    :param recut_dir: 选片目录（``data/work/<unit_id>/recut/``）
     :return: ``{group_id: (start, end)}``；读不到 ⇒ 空 dict
     """
     path = recut_dir / SCORING_REL

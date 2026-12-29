@@ -48,7 +48,7 @@ from liveclip.core.visual_description import (
     resolve_by_index,
     resolve_by_time,
 )
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 from liveclip.package import TitleOverlay, extract_frames, load_submitted, package_many
 
 
@@ -61,20 +61,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--preselect",
         default=None,
         type=Path,
-        help="预选择清单（默认 data/sessions/<session>/segments/preselect.json）",
+        help="预选择清单（默认 data/work/<unit_id>/segments/preselect.json）",
     )
     parser.add_argument(
         "--items",
         default=None,
         type=Path,
-        help="款级清单（默认 data/sessions/<session>/segments/dense.json）—— 逐条试跑时用",
+        help="款级清单（默认 data/work/<unit_id>/segments/dense.json）—— 逐条试跑时用",
     )
     parser.add_argument(
         "--recut-session",
         default=None,
         help=(
             "**2.0 组级出片**（选片目录名，如 ``s25``）—— 条目来源改成"
-            "``<root>/recut/<recut-session>/group<NN>_素材.mp4`` + "
+            "``<root>/work/<unit_id>/recut/group<NN>_素材.mp4`` + "
             "``segments/copy.json`` 的文案 + ``match/match_result.json`` 的款号。"
             "**给了这个开关，2.0 的组级链路才跑得通**（1.0 的 preselect/dense "
             "在 2.0 场次里根本不存在）"
@@ -163,7 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--copy",
         default=None,
         type=Path,
-        help="文案索引 JSON（默认 data/sessions/<session>/segments/copy.json）—— "
+        help="文案索引 JSON（默认 data/work/<unit_id>/segments/copy.json）—— "
         "接进成片元数据（ADR-016 决策 2）",
     )
     parser.add_argument(
@@ -176,7 +176,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
 
     # ── 人工补 sku（ADR-013 V1 退化方案的落点）────────────────────────
     if args.set_sku:
@@ -205,11 +208,12 @@ def main(argv: list[str] | None = None) -> int:
     dry_run = not args.submit
 
     if args.recut_session:
-        items_path = args.root / "recut" / args.recut_session
+        recut_unit = resolve_unit_id(args.recut_session, config_path=args.config)
+        items_path = args.root / "work" / recut_unit / "recut"
         hashtag_base, title_max_chars = load_fallback_copy_context(args.config)
         items = _load_items_from_recut(
             items_path,
-            args.session,
+            ws.session_id,
             ws.segments / "copy.json",
             hashtag_base=hashtag_base,
             title_max_chars=title_max_chars,
@@ -247,9 +251,9 @@ def main(argv: list[str] | None = None) -> int:
     # ── 画面描述 = match 的 video_description（ADR-043 决策 1）──────────
     # ⚠️ **候选目录**：选片目录名（--recut-session）+ 场次 ID（match 落盘处）
     # —— 谁有 match 结果用谁。
-    recut_dirs = [args.root / "recut" / args.session]
+    recut_dirs = [ws.recut]
     if args.recut_session:
-        recut_dirs.insert(0, args.root / "recut" / args.recut_session)
+        recut_dirs.insert(0, args.root / "work" / recut_unit / "recut")
     items = _attach_visual_descriptions(items, recut_dirs)
     _apply_visual_description_as_subtitle(items)
     _print_visual_description_preview(items)
@@ -275,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         for item in items:
             item["raw_clip"] = str(args.reuse_raw)
 
-    out_dir = ws.clips / "_packaged"
+    out_dir = ws.output
 
     # ── 环节 2.6 文案接线（ADR-016 决策 2）──────────────────────────
     # ⚠️ **文案必须在这里接进 package_many** —— 否则成片 meta 的
@@ -689,7 +693,7 @@ def _visual_descriptions(
     """读 match 的画面描述 + 打分产物的组区间。
 
     ⚠️ **多个候选目录** —— 2.0 的选片目录名（``--recut-session``）与场次 ID
-    可能不同，而 match 的结果落在 ``data/recut/<session>/match/`` ⇒
+    可能不同，而 match 的结果落在 ``data/work/<unit_id>/recut/match/`` ⇒
     **逐个找，谁有 match 结果用谁**。
 
     :return: ``(画面描述表, 组区间表)``；都没有 ⇒ ``({}, {})``

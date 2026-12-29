@@ -3,18 +3,18 @@
 **位置**（ADR-044 决策 1）：match 之后、package 之前。
 
 ```
-data/sessions/<id>/segments/analysis_llm.json   ← A-2b 理解（dense 话题单元）
-data/sessions/<id>/segments/plan.json           ← 分段计划（段起点）
-data/sessions/<id>/segments/transcript.json     ← A-2a 转写（逐句）
-data/recut/<id>/group<NN>_素材.mp4               ← recut_candidates 的组素材
+data/work/<unit_id>/segments/analysis_llm.json   ← A-2b 理解（dense 话题单元）
+data/work/<unit_id>/segments/plan.json           ← 分段计划（段起点）
+data/work/<unit_id>/segments/transcript.json     ← A-2a 转写（逐句）
+data/work/<unit_id>/recut/group<NN>_素材.mp4               ← recut_candidates 的组素材
   │ ① 切组（**与 subcopy / recut_candidates 同源同参** ⇒ 组号一致）
   │ ② 每组取 **Top3 卖点**（口径同 ``subcopy``）
   │ ③ 每卖点滑 15s 窗口（吸附句边界）→ **去重叠**（各自独占段）
   │ ④ 切段 + concat → 精剪成片
   ▼
-data/recut/<id>/trimmed/group<NN>_精剪.mp4        ← 精剪成片（package 的输入）
+data/work/<unit_id>/recut/trimmed/group<NN>_精剪.mp4        ← 精剪成片（package 的输入）
    ⚠️ **切片来源 = 源视频**（全局时间轴）—— 不是 group<NN>_素材.mp4（局部时间轴）
-data/recut/<id>/trimmed/trim_report.json         ← 每组的窗口/时长留痕
+data/work/<unit_id>/recut/trimmed/trim_report.json         ← 每组的窗口/时长留痕
 ```
 
 ⚠️ **为什么要去重叠**（RES-023 §2.2 实测）：Top3 三个卖点**全部命中同一个

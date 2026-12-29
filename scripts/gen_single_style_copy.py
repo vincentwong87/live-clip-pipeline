@@ -58,7 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
-    transcript_path = args.root / "sessions" / args.session / "segments" / "transcript.json"
+    from liveclip.core.workspace import resolve_unit_id
+
+    unit = resolve_unit_id(args.session, config_path=args.config)
+    transcript_path = args.root / "work" / unit / "segments" / "transcript.json"
     if not transcript_path.exists():
         print(f"硬失败：找不到 transcript {transcript_path}", file=sys.stderr)
         return 2
@@ -155,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         print("\n（未加 --apply：meta 未改动）")
         return 0
 
-    meta_path = args.root / "sessions" / args.session / "clips" / "_packaged" / f"{args.key}.json"
+    meta_path = args.root / "output" / unit / f"{args.key}.json"
     if not meta_path.exists():
         print(f"硬失败：找不到 meta {meta_path}", file=sys.stderr)
         return 2

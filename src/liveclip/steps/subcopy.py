@@ -5,9 +5,9 @@
 流程：
 
 ```
-data/sessions/<id>/segments/analysis_llm.json   ← A-2b 理解（上游，dense 话题单元）
-data/sessions/<id>/segments/transcript.json     ← A-2a 转写（上游，逐句）
-data/sessions/<id>/segments/plan.json           ← 分段计划（上游，粗切段起点）
+data/work/<unit_id>/segments/analysis_llm.json   ← A-2b 理解（上游，dense 话题单元）
+data/work/<unit_id>/segments/transcript.json     ← A-2a 转写（上游，逐句）
+data/work/<unit_id>/segments/plan.json           ← 分段计划（上游，粗切段起点）
   │ ① dense 话题单元 → **相邻卖点组聚类**（gap ≤ 50s **AND** 成片时长 ≤ 60s，**宁拆不并**）
   │ ② **孤组过滤**（卖点并集 < 3 ⇒ 不出文案/成片，**清单落盘不静默丢**）
   │ ③ 组装素材（**脱敏**：含价格/供应商的句子整句剔除；**L3 精简**：只留 dense 区间内）
@@ -16,9 +16,9 @@ data/sessions/<id>/segments/plan.json           ← 分段计划（上游，粗�
   │ ⑥ **机械校验**（basis 落在组区间 + 能在素材里找到对应句）
   │ ⑦ **usage 逐次落盘**（降耗对比的前提）
   ▼
-data/sessions/<id>/segments/copy.json           ← 组级文案
-data/sessions/<id>/segments/copy_usage.json     ← 逐次 token 用量
-data/sessions/<id>/segments/orphan_groups.json  ← 孤组清单（gate 人工复核可见）
+data/work/<unit_id>/segments/copy.json           ← 组级文案
+data/work/<unit_id>/segments/copy_usage.json     ← 逐次 token 用量
+data/work/<unit_id>/segments/orphan_groups.json  ← 孤组清单（gate 人工复核可见）
 ```
 
 **粒度 = 相邻卖点组级**（prompt §3.1 / §12.1）：

@@ -2,7 +2,7 @@
 
 **为什么需要**：回放 HLS 下载是几十分钟的长任务，且 CDN 限速、容易中途失败。
 用户手上可能已经有录屏/导出的 mp4 —— 那就没必要再下一遍。本脚本把本地文件
-**登记**进流程的源位（``data/sessions/<session>/raw/<session>.mp4``），后续环节照常跑，
+**登记**进流程的源位（``data/work/<unit_id>/raw/<session>.mp4``），后续环节照常跑，
 ``download`` 环节被跳过。
 
 **边界**：
@@ -30,7 +30,7 @@ __all__ = ["main"]
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="本地 mp4 登记为流程源 → data/sessions/<session>/raw/<session>.mp4",
+        description="本地 mp4 登记为流程源 → data/work/<unit_id>/raw/<session>.mp4",
     )
     parser.add_argument(
         "--local",
@@ -69,7 +69,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_USAGE
 
-    dest = args.root / "sessions" / args.session / "raw" / f"{args.session}.mp4"
+    from liveclip.core.workspace import resolve_unit_id
+
+    unit = resolve_unit_id(args.session)
+    dest = args.root / "raw" / unit / f"{unit}.mp4"
     if dest.exists() or dest.is_symlink():
         print(f"已存在，跳过：{dest}")
         print("如需更换素材，请自行处理该文件后重跑（脚本不覆盖已登记的源）。")
@@ -95,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         "\n后续从 segment 开始（跳过 download）：\n"
         f"  uv run python scripts/run_batch.py --root {args.root} "
-        f"--session {args.session} --resume-from segment"
+        f"--session {unit} --resume-from segment"
     )
     return EXIT_OK
 

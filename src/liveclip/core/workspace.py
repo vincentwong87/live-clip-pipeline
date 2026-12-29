@@ -2,18 +2,28 @@
 
 STD-004 §1 的三条硬规定：
 
-1. **只到目录层，不到文件名** —— 文件名规则（``<replay_id>.mp4`` / ``f_%04d.jpg`` /
+1. **只到目录层，不到文件名** —— 文件名规则（``<unit_id>.mp4`` / ``f_%04d.jpg`` /
    ``<起>-<止>``）属各步骤的业务语义，由步骤自己拼。
 2. **不派生当前用不到的目录** —— 需要时再加一行属性。
 3. **无行为、无校验、不建目录** —— 目录创建由写入方 ``mkdir(parents=True, exist_ok=True)``
    负责。若 ``Workspace`` 顺手建目录，会让只读步骤产生副作用。
 
-ADR-003 决策 3 挂载点 1：路径由 ``Workspace`` 对象派生，将来加租户前缀只改一处。
+ADR-003 决策 3 挂载点 1：路径由 ``Workspace`` 对象派生，改布局只改一处。
 
-**2.0 场次隔离**（ADR-018 决策 9 方案 B / plan §6.1）：``Workspace`` 显式携带
-``session_id``，场次内的中间态与交付态**全部内聚到** ``data/sessions/<id>/``。
-好处：多场并行互不覆盖、归档/删除 = 挪一个目录（原子）、身份显式（不再靠
-「目录里唯一的候选」推断 replay_id）。
+**3.0 生命周期分层**（ADR-060，2026-12-29）—— ``data/`` 顶层按生命周期分层，
+来源降级为 ``session_id``（= **unit_id**，带平台前缀，如 ``tt_<replay_id>``）的前缀：
+
+```
+data/raw/<unit_id>/             原始素材（不可变，只增不删）
+data/work/<unit_id>/            过程数据（可重算，可安全清理）
+  segments/ audio/ unmatched/ clips/ recut/
+data/output/<unit_id>/          成片（交付物，要备份；原 clips/_packaged/）
+data/ledger/ reports/ cache/ assets/ archive/   全局状态（不变）
+```
+
+⚠️ **``session_id`` 语义 = 落盘单位 ID（unit_id）**，不是开拍（kaipai）LLM
+会话 ID —— ``cover.py`` / ``package.py`` 里的 ``session_id`` 参数是开拍会话 ID，
+那是另一个概念，两者无关（改这两个模块时勿混）。
 
 **账本不内聚**（plan §6.1 修正了 spec §2.2.1 的原文）：``data/ledger/`` 保持全局 ——
 查重（N-9）/ 上传幂等 / 删除回填（D-3）三个下游全是**跨场**的，按场次内聚会查不全。
@@ -24,7 +34,81 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-__all__ = ["Workspace"]
+__all__ = [
+    "PREFIX_PLATFORMS",
+    "UNIT_PLATFORMS",
+    "Workspace",
+    "make_unit_id",
+    "parse_unit_id",
+    "remap_legacy_path",
+    "resolve_unit_id",
+]
+
+#: 平台 → unit_id 前缀（ADR-060 决策 2：来源降级为前缀）
+UNIT_PLATFORMS: dict[str, str] = {"tiktok": "tt", "kuaishou": "ks"}
+#: 前缀 → 平台（parse_unit_id 用）
+PREFIX_PLATFORMS: dict[str, str] = {v: k for k, v in UNIT_PLATFORMS.items()}
+
+
+def make_unit_id(platform: str, source_id: str) -> str:
+    """组装 ``unit_id = <前缀>_<source_id>``（如 ``tt_7719888801599179541``）。
+
+    已带合法前缀的值原样返回（幂等）。
+    """
+    source_id = source_id.strip()
+    prefix, sep, rest = source_id.partition("_")
+    if sep and prefix in PREFIX_PLATFORMS and rest:
+        return source_id
+    try:
+        code = UNIT_PLATFORMS[platform]
+    except KeyError as exc:
+        raise ValueError(f"未知平台 {platform!r}（已实现：{sorted(UNIT_PLATFORMS)}）") from exc
+    return f"{code}_{source_id}"
+
+
+def parse_unit_id(unit_id: str) -> tuple[str, str]:
+    """拆 ``unit_id`` → ``(platform, source_id)``。
+
+    合法前缀（``tt_`` / ``ks_``）→ 对应平台 + 去掉前缀的平台原 ID；
+    无合法前缀（如测试用 ``s1``）→ ``("", unit_id)``。
+    """
+    prefix, sep, rest = unit_id.partition("_")
+    if sep and prefix in PREFIX_PLATFORMS and rest:
+        return PREFIX_PLATFORMS[prefix], rest
+    return "", unit_id
+
+
+def resolve_unit_id(
+    raw: str,
+    *,
+    config_path: Path | None = None,
+    account: str | None = None,
+) -> str:
+    """入口层 `--session` → ``unit_id``。
+
+    - 已带合法前缀（``tt_`` / ``ks_``）→ 原样；
+    - **纯数字**（TikTok 存量回放 ID 形态，如 ``7719888801599179541``）→ 按平台前缀组装
+      （平台从 ``config.toml`` 的账号段读，缺省 ``tiktok``；集中在这里，不散落硬编码）；
+    - 其他（测试 / 探针 / 自定义 id 如 ``s1``）→ 原样（不强行加前缀）。
+    """
+    value = raw.strip()
+    if not value:
+        return value
+    prefix, sep, rest = value.partition("_")
+    if sep and prefix in PREFIX_PLATFORMS and rest:
+        return value
+    if not value.isdigit():
+        return value
+    platform = "tiktok"
+    if config_path is not None and Path(config_path).exists():
+        try:
+            from liveclip.core.config import load_account_config, load_default_account
+
+            active = account if account is not None else load_default_account(Path(config_path))
+            platform = load_account_config(Path(config_path), active).platform
+        except Exception:
+            platform = "tiktok"
+    return make_unit_id(platform, value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +116,9 @@ class Workspace:
     """一次运行的落盘根。
 
     :param root: 数据根目录，如 ``data/``
-    :param session_id: 场次 ID（如 ``20261207``）。**必填** —— 场次内的落点全部
-        内聚在 ``data/sessions/<session_id>/`` 下，不显式给出就没法定位路径。
+    :param session_id: **落盘单位 ID（unit_id）**，如 ``tt_7719888801599179541``
+        （或快手的 ``ks_<video_id>``）。**必填** —— 路径派生全依赖它。
+        ⚠️ 与开拍 LLM 会话 ID 无关。
     :param tenant_id: 租户标识。V1 只有一个使用者，恒为 ``default``；
         字段存在的意义是**将来加租户前缀时不必逐处改路径**（ADR-003 决策 3）。
     """
@@ -42,50 +127,82 @@ class Workspace:
     session_id: str
     tenant_id: str = "default"
 
-    # ── 场次内聚部分（ADR-018 决策 9 方案 B）────────────────────────────
+    # ── unit 身份 ────────────────────────────────────────────────────────
     @property
-    def session_dir(self) -> Path:
-        """本场次的根目录 —— 归档/删除就是挪这一个目录（原子）。"""
-        return self.root / "sessions" / self.session_id
+    def unit_id(self) -> str:
+        """落盘单位 ID 别名（= ``session_id``，值带平台前缀）。"""
+        return self.session_id
 
     @property
+    def platform(self) -> str:
+        """平台（``tiktok`` / ``kuaishou``）；无前缀的 id 返回空串。"""
+        return parse_unit_id(self.session_id)[0]
+
+    @property
+    def source_id(self) -> str:
+        """平台原始 ID（去掉前缀；TikTok 即回放 ID）。"""
+        return parse_unit_id(self.session_id)[1]
+
+    # ── 生命周期分层（ADR-060）────────────────────────────────────────────
+    @property
     def raw(self) -> Path:
-        """原始回放目录。"""
-        return self.session_dir / "raw"
+        """① 原始素材目录：``data/raw/<unit_id>/``（不可变，只增不删）。"""
+        return self.root / "raw" / self.session_id
+
+    @property
+    def work_dir(self) -> Path:
+        """② 过程数据根：``data/work/<unit_id>/``（可重算，可安全清理）。"""
+        return self.root / "work" / self.session_id
+
+    @property
+    def session_dir(self) -> Path:
+        """**兼容别名** = :attr:`work_dir`（旧平面结构中间态部分的别名）。
+
+        新代码用 ``work_dir``；保留是为了少量老调用方不硬断。⚠️ 不再包含 ``raw``
+        与 ``output``（那两处在分层后各自独立）。
+        """
+        return self.work_dir
+
+    @property
+    def output(self) -> Path:
+        """③ 成片出口：``data/output/<unit_id>/``（交付物，要备份）。
+
+        原 ``clips/_packaged/`` 的位置；package / cover / upload_prepare / publish 共用。
+        """
+        return self.root / "output" / self.session_id
 
     @property
     def segments(self) -> Path:
-        """切分计划目录（本场的 plan / analysis / dense / preselect）。"""
-        return self.session_dir / "segments"
+        """切分 / 分析产物目录（``work/<unit_id>/segments``）。"""
+        return self.work_dir / "segments"
 
     @property
     def recut(self) -> Path:
-        """**选片产物**目录（组素材 + 打分 + 匹配结果）。
-
-        选片（打分选组）产出的东西**不内聚到 ``sessions/<id>/``** ——
-        它是「重切候选池」，跨场次可复用（同一批组素材可以被不同场次引用）。
-        目录布局：``data/recut/<session_id>/``。
+        """**选片产物**目录（``work/<unit_id>/recut``）。
 
         - ``group<NN>_素材.mp4`` —— 精剪后的组素材（match 的视频输入）
         - ``scoring/quality_score.json`` —— 打分产物（match 的选组输入）
         - ``match/match_result.json`` —— 款号 + 封面帧匹配结果
         """
-        return self.root / "recut" / self.session_id
+        return self.work_dir / "recut"
 
     @property
     def clips(self) -> Path:
-        """切片落盘目录。"""
-        return self.session_dir / "clips"
+        """中间切片落盘目录（``work/<unit_id>/clips``：``_pending`` / ``_rejected`` / …）。
+
+        ⚠️ 成片已不在 ``clips/_packaged/`` —— 在 :attr:`output`。
+        """
+        return self.work_dir / "clips"
 
     @property
     def unmatched(self) -> Path:
-        """缺口目录 —— 空档期与匹配不上的片段。"""
-        return self.session_dir / "unmatched"
+        """缺口目录 —— 空档期与匹配不上的片段（``work/<unit_id>/unmatched``）。"""
+        return self.work_dir / "unmatched"
 
     @property
     def audio(self) -> Path:
-        """中间音频目录（A-2a 抽出的 16k 单声道 wav）。"""
-        return self.session_dir / "audio"
+        """中间音频目录（A-2a 抽出的 16k 单声道 wav；``work/<unit_id>/audio``）。"""
+        return self.work_dir / "audio"
 
     # ── 全局部分（不内聚 —— 跨场共享）────────────────────────────────────
     @property
@@ -105,12 +222,7 @@ class Workspace:
 
     @property
     def assets(self) -> Path:
-        """资产目录（全局）—— 资产台账 + 候选清单（ADR-049 资产清单与分层，2.1 新增）。
-
-        现状由 ``assets/ledger.py::ledger_path(root)`` 与
-        ``assets/collector.py::candidates_path(root, session)`` 直接 ``root / "assets"``
-        硬编码；此处补权威入口，将来加租户前缀只改 Workspace 一处（ADR-003 决策 3）。
-        """
+        """资产目录（全局）—— 资产台账 + 候选清单（ADR-049 资产清单与分层，2.1 新增）。"""
         return self.root / "assets"
 
     @property
@@ -128,3 +240,52 @@ class Workspace:
     def frames_cache(self) -> Path:
         """抽帧缓存目录。"""
         return self.cache / "frames"
+
+
+def remap_legacy_path(recorded: str) -> Path | None:
+    """把旧布局路径（台账里记的 ``raw_clip_path`` / ``clip_paths``）映射到新分层路径。
+
+    ADR-060 迁移后，旧台账（``data/ledger/edited.json``）仍保留 ``data/sessions/<sid>/...`` /
+    ``data/recut/<sid>/...`` 的相对路径 —— 账本 append-only 不重写，读取侧按映射解析：
+
+    - ``data/sessions/<sid>/clips/_packaged/<rest>`` → ``data/output/tt_<sid>/<rest>``
+    - ``data/sessions/<sid>/raw/<rest>`` → ``data/raw/tt_<sid>/<rest>``
+    - ``data/sessions/<sid>/<other rest>`` → ``data/work/tt_<sid>/<rest>``
+    - ``data/recut/<sid>/<rest>`` → ``data/work/tt_<sid>/recut/<rest>``
+
+    非旧布局路径返回 ``None``。
+    """
+    norm = recorded.replace("\\", "/")
+    idx = norm.find("data/")
+    if idx >= 0:
+        prefix = norm[:idx]
+        rel = norm[idx + len("data/") :]
+    else:
+        prefix = ""
+        rel = norm
+    if rel.startswith("sessions/"):
+        _tail = rel[len("sessions/") :]
+        sid, _, rest = _tail.partition("/")
+        if not sid:
+            return None
+        unit = sid if sid.startswith(("tt_", "ks_")) else f"tt_{sid}"
+        if rest.startswith("clips/_packaged/"):
+            mapped = f"output/{unit}/{rest[len('clips/_packaged/') :]}"
+        elif rest == "clips/_packaged":
+            mapped = f"output/{unit}"
+        elif rest.startswith("raw/"):
+            mapped = f"raw/{unit}/{rest[len('raw/') :]}"
+        elif rest:
+            mapped = f"work/{unit}/{rest}"
+        else:
+            mapped = f"work/{unit}"
+        return Path(f"{prefix}data/{mapped}")
+    if rel.startswith("recut/"):
+        _tail = rel[len("recut/") :]
+        sid, _, rest = _tail.partition("/")
+        if not sid:
+            return None
+        unit = sid if sid.startswith(("tt_", "ks_")) else f"tt_{sid}"
+        mapped = f"work/{unit}/recut" + (f"/{rest}" if rest else "")
+        return Path(f"{prefix}data/{mapped}")
+    return None

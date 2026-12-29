@@ -235,7 +235,7 @@ def test_hard_elimination_verdict_notes_only_two_tiers(tmp_path: Path) -> None:
 def test_unmatched_words_sorted_by_count_desc_then_word_asc(tmp_path: Path) -> None:
     """未命中词清单 = [{word, count}]，按 count 降序、word 升序。"""
     _run_scoring(tmp_path, _default_checklist())
-    path = tmp_path / "recut" / "s1" / "scoring" / "unmatched_words.json"
+    path = tmp_path / "work" / "s1" / "recut" / "scoring" / "unmatched_words.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data == [
         {"word": "火星词乙", "count": 2},

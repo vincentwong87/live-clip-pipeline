@@ -5,14 +5,14 @@
 流程：
 
 ```
-data/sessions/<id>/raw/<id>.mp4        ← 整场回放（上游）
+data/raw/<unit_id>/<unit_id>.mp4        ← 整场回放（上游）
   │ ① 抽音频（ffmpeg → 16k 单声道 wav）
   ▼
-data/sessions/<id>/audio/<id>.wav
+data/work/<unit_id>/audio/<unit_id>.wav
   │ ② 转写（SenseVoice，output_timestamp=True → 逐字时间戳）
   │ ③ 逐字时间戳合并成句级 + STD-005 词表层校正
   ▼
-data/sessions/<id>/segments/transcript.json   ← 本步骤产出（**落盘一次、四处只读**）
+data/work/<unit_id>/segments/transcript.json   ← 本步骤产出（**落盘一次、四处只读**）
 ```
 
 **为什么整场一次**：四处消费（口播理解 / 句边界 / 文案引原话 / hashtag）

@@ -1,6 +1,6 @@
 """候选收集器测试（``src/liveclip/assets/collector.py``，ADR-047 决策 7）。
 
-输入：``<root>/recut/<sid>/scoring/unmatched_words.json``
+输入：``<root>/work/<unit_id>/recut/scoring/unmatched_words.json``
 输出：``<root>/assets/candidates/<sid>/candidates.json``
 """
 

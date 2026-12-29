@@ -43,7 +43,7 @@ def _seg(
         start=start,
         end=end,
         clip_path=Path(
-            f"data/sessions/{session_id}/clips/_pending/{start:.0f}-{end:.0f}/clip_{index:02d}.mp4"
+            f"data/work/{session_id}/clips/_pending/{start:.0f}-{end:.0f}/clip_{index:02d}.mp4"
         ),
         style_code=style_code,
     )

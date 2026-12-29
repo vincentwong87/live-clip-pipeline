@@ -82,8 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         type=Path,
         help=(
-            "成片 meta 目录（默认 ``data/sessions/<session>/clips/_packaged``）—— "
-            "用来给**账本里缺 title 的老记录**补 title"
+            "成片 meta 目录（默认 ``data/output/*``）—— 用来给**账本里缺 title 的老记录**补 title"
         ),
     )
     parser.add_argument(
@@ -314,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.packaged_dir is not None:
         packaged_dirs = [args.packaged_dir]
     else:
-        packaged_dirs = sorted(Path("data/sessions").glob("*/clips/_packaged"))
+        packaged_dirs = sorted(p for p in Path("data/output").glob("*") if p.is_dir())
     edited_path = args.edited_ledger or Path("data/ledger/edited.json")
     titles = _titles_from_packaged(packaged_dirs, edited_path)
     if titles:

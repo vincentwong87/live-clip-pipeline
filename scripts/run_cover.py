@@ -47,7 +47,7 @@ from liveclip.core.visual_description import (
     resolve_by_index,
     resolve_by_time,
 )
-from liveclip.core.workspace import Workspace
+from liveclip.core.workspace import Workspace, resolve_unit_id
 from liveclip.cover import (
     CoverError,
     build_cover_prompt,
@@ -175,7 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "选片目录名（如 ``s25``）—— **切片路径来源**。"
             "``copy.json`` 里没有 path 字段，切片要按 group 号从选片目录找："
-            "``<root>/recut/<recut-session>/group<NN>_素材.mp4``。"
+            "``<root>/work/<unit_id>/recut/group<NN>_素材.mp4``。"
             "不给就用 ``copy.json`` 的 path 字段（1.0 时代才有）"
         ),
     )
@@ -184,7 +184,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ws = Workspace(root=args.root, session_id=args.session)
+    ws = Workspace(
+        root=args.root,
+        session_id=resolve_unit_id(args.session, config_path=getattr(args, "config", None)),
+    )
+    recut_unit = (
+        resolve_unit_id(args.recut_session, config_path=getattr(args, "config", None))
+        if args.recut_session
+        else None
+    )
+    recut_work = args.root / "work" / recut_unit / "recut" if recut_unit else None
 
     cfg: CoverConfig | None = None
     try:
@@ -214,34 +223,28 @@ def main(argv: list[str] | None = None) -> int:
     # ⚠️ **copy.json 里本来就没有 color_and_style 字段**（CopyItem/StyleCopy
     # 的 to_dict 都不含它）⇒ 旧代码 ``copy_item.get("color_and_style")``
     # **恒为空串** ⇒ 封面的画面描述其实一直是空的。现在补上真来源。
-    descriptions, group_ranges = _load_visual_descriptions(
-        args.root, args.session, args.recut_session
-    )
+    descriptions, group_ranges = _load_visual_descriptions(args.root, ws.session_id, recut_unit)
 
     # ⚠️ **款号从 match_result.json 回绑**（同 package 口径）——
     # copy.json 的 style_code 是空的（款号是**禁传字段**，模型不接触）。
     # 不回绑 ⇒ cover 的 sku 恒空 ⇒ `--vision` 全跳（2026-12-15 实测）。
-    matched_skus: dict[int, str] = (
-        _matched_skus(args.root / "recut" / args.recut_session) if args.recut_session else {}
-    )
+    matched_skus: dict[int, str] = _matched_skus(recut_work) if recut_work is not None else {}
     # ⚠️ **封面帧秒数从 match_result.json 回绑** —— 只有 **manual 档**才有
     # （人填的成片秒数）；llm 档 cover_sec 恒为 None（cover_frame 已退役，任务九C），
     # llm 档定位人台帧走 locate_torso_frame(mode=llm) 在**成片**上重新抽帧让 M4 挑。
     matched_cover_secs: dict[int, float] = (
-        _matched_cover_secs(args.root / "recut" / args.recut_session) if args.recut_session else {}
+        _matched_cover_secs(recut_work) if recut_work is not None else {}
     )
     # ⚠️ **同款去重丢弃的组 ⇒ 不出封面**（ADR-038 §4 决策 2「从候选剔除」）。
     # 2026-12-15 真跑实测：group19 与 group17 同款 101-25C10，dedup 已把 19 丢掉，
     # 但 downstream 没人读 dedup ⇒ 19 照样生成了封面。
     dropped_groups: set[int] = (
-        dedup_dropped_group_ids(args.root / "recut" / args.recut_session)
-        if args.recut_session
-        else set()
+        dedup_dropped_group_ids(recut_work) if recut_work is not None else set()
     )
 
     # ⚠️ **条目源解耦**（2026-12-21）：遍历主体 = trimmed/ 精剪成片 ∪ copy.json 的组。
     # 精剪成片是真实成片清单；copy.json 只提供文案（标题源），无文案的组走卖点词兜底。
-    recut_root = args.root / "recut" / args.recut_session if args.recut_session else None
+    recut_root = recut_work
     recut_trimmed_dir = (recut_root / "trimmed") if recut_root is not None else None
     trimmed_clips: dict[int, Path] = {}
     if recut_trimmed_dir is not None and recut_trimmed_dir.exists():
@@ -255,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
     hashtag_base, title_max_chars = load_fallback_copy_context(args.config)
     group_ids = sorted(set(trimmed_clips) | set(copies))
 
-    packaged_dir = ws.clips / "_packaged"
+    packaged_dir = ws.output
     targets: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for _style_index in group_ids:
         copy_item = copies.get(_style_index)
@@ -282,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
                 "basis": [],
                 "style_code": "",
             }
-        key = f"{args.session}@{float(copy_item.get('start', 0.0)):.3f}"
+        key = f"{ws.session_id}@{float(copy_item.get('start', 0.0)):.3f}"
         if args.only and key != args.only:
             continue
         if _style_index in dropped_groups:
@@ -308,7 +311,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.recut_session:
             # ⚠️ **优先用精剪成片**（ADR-044 步骤序：trim15+concat 在 cover 之前）
             # —— 封面应从**最终成片**抽帧，不是粗剪素材。缺失才回落素材。
-            recut_dir = args.root / "recut" / args.recut_session
+            recut_dir = recut_work
+            assert recut_dir is not None
             trimmed_dir = recut_dir / "trimmed"
             trimmed = trimmed_dir / f"group{int(_style_index):02d}_精剪.mp4"
             raw_clip = recut_dir / f"group{int(_style_index):02d}_素材.mp4"
@@ -538,7 +542,7 @@ def _handle_one(
         reference = pick_frame(clip, work_dir / "source.jpg", cover_sec=cover_sec)
     print(f"参考图落盘：{reference}")
 
-    dest = cover_override or (ws.clips / "_packaged" / f"{key}.cover.jpg")
+    dest = cover_override or (ws.output / f"{key}.cover.jpg")
     out = generate_cover(
         reference,
         prompt,
@@ -609,7 +613,7 @@ def _resolve_clip(raw_path: str, root: Path) -> Path:
     """把 ``dense.json`` 里的切片路径解析成可用的绝对路径。
 
     ⚠️ ``dense.json`` 里的 path 是**相对仓库根**的（如
-    ``data/sessions/20261207/clips/_dense/676-718/clip_06.mp4``），而 ``--root``
+    ``data/work/tt_20261207/clips/_dense/676-718/clip_06.mp4``），而 ``--root``
     本身可能就是 ``data`` ⇒ 直接拼 ``root / path`` 会得到 ``data/data/...``。
 
     ⇒ 候选顺序：绝对路径 → 仓库根相对 → root 相对 → root 的父目录相对。
@@ -733,9 +737,9 @@ def _load_visual_descriptions(
 
     :return: ``(画面描述表, 组区间表)``；都没有 ⇒ ``({}, {})``
     """
-    candidates = [root / "recut" / session]
+    candidates = [root / "work" / resolve_unit_id(session) / "recut"]
     if recut_session:
-        candidates.insert(0, root / "recut" / recut_session)
+        candidates.insert(0, root / "work" / resolve_unit_id(recut_session) / "recut")
     for recut_dir in candidates:
         descriptions = load_visual_descriptions(recut_dir / MATCH_RESULT_REL)
         if descriptions:

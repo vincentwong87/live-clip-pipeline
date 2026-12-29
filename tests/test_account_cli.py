@@ -148,7 +148,7 @@ _TWO_ACCOUNT_CONFIG = (
 
 def _make_packaged_root(root: Path, keys: list[str]) -> Path:
     """最小 `_packaged`：meta json + 同名 mp4 + 封面图 + `_raw/` + edited.json 映射。"""
-    packaged = root / "sessions" / SESSION / "clips" / "_packaged"
+    packaged = root / "output" / SESSION
     packaged.mkdir(parents=True)
     raw_dir = packaged / "_raw"
     raw_dir.mkdir()

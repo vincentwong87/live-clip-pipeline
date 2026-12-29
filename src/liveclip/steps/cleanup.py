@@ -58,18 +58,18 @@ def run(
         )
 
     # ── 只在真出片后清 ────────────────────────────────────────────────
-    packaged = ws.clips / PACKAGED_DIR_NAME
+    packaged = ws.output
     produced = packaged.exists() and any(packaged.iterdir())
     if not produced:
         report.warning(
             "cleanup",
             "packaged",
-            f"{PACKAGED_DIR_NAME}/ 里没有成片（package 是 dry-run？）—— 本次不清理",
+            f"{ws.output} 里没有成片（package 是 dry-run？）—— 本次不清理",
         )
         return StepOutcome(
             status="ok",
             exit_code=0,
-            message=f"{PACKAGED_DIR_NAME}/ 无成片，未清理中间产出",
+            message=f"{ws.output.name}/ 无成片，未清理中间产出",
         )
 
     removed: list[str] = []
@@ -103,8 +103,8 @@ def _resolve(ws: Workspace, relative: str) -> Path | None:
 
     ⚠️ **不许越出场次目录** —— 配错一个 ``../`` 就可能删掉别的东西。
     """
-    candidate = (ws.session_dir / relative).resolve()
-    session_dir = ws.session_dir.resolve()
-    if not candidate.is_relative_to(session_dir):
+    candidate = (ws.work_dir / relative).resolve()
+    work_dir = ws.work_dir.resolve()
+    if not candidate.is_relative_to(work_dir):
         return None
     return candidate
