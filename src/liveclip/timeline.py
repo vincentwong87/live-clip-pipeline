@@ -1,6 +1,6 @@
 """时间轴换算 —— ASR 解码音频轴 ↔ ``raw.mp4`` 容器 PTS 轴（B-3 / ADR-050）。
 
-**为什么需要**（ADR-050 决策 1 + 取证 `data/spike/two-bug-verify/linear.md`）：
+**为什么需要**（ADR-050 决策 1 + 取证 `archive/spikes/spike_two_bug_verify.py`）：
 
 ``raw.mp4`` 由 HLS 的 ts 分片 concat 合并而来，容器 PTS 轴比 ASR 解码音频轴长
 约 0.5%，且漂移**不是全场平滑线性** —— 每个 ts 分片边界叠加 ~+24ms 台阶

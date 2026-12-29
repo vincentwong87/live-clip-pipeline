@@ -36,13 +36,18 @@ from typing import Any
 
 __all__ = [
     "DENSE_GROUP_LONG",
+    "DENSE_GROUP_OUT",
     "DENSE_GROUP_SHORT",
     "DENSE_LONG_RANGE",
     "DENSE_SHORT_RANGE",
+    "DENSE_SUBSET_LONG_RANGE",
+    "DENSE_SUBSET_OUT_RANGE",
+    "DENSE_SUBSET_VIDEO_DURATION",
     "GROUP_STYLE_INDEX",
     "SESSION",
     "SmokeFixture",
     "build_dense_fixture",
+    "build_dense_fixture_kept_subset",
     "build_fixture",
 ]
 
@@ -62,6 +67,14 @@ DENSE_SHORT_RANGE = (1.0, 3.0)
 DENSE_LONG_RANGE = (5.0, 19.0)
 DENSE_GROUP_SHORT = 1
 DENSE_GROUP_LONG = 2
+
+#: T69 kept 对齐负路径布局（3 组）：组 3 在 ``dedup.kept`` 之外但时长 ≥ 地板。
+#: 组 1 short 1.2s（kept 内，被地板跳过）/ 组 2 long 11.4s（kept 内，出片）/
+#: 组 3 long 11.4s（kept 外，应被对齐剔除）。源视频延长到 30s 容纳两段长组。
+DENSE_SUBSET_LONG_RANGE = (4.0, 15.6)
+DENSE_SUBSET_OUT_RANGE = (18.0, 29.6)
+DENSE_GROUP_OUT = 3
+DENSE_SUBSET_VIDEO_DURATION = 30.0
 
 #: 卖点词（必须同时出现在 analysis 的 selling_points 和 transcript 句子里，
 #: 否则 plan_trim_windows 匹配不上 → 精剪窗口为空 → 组被跳过）
@@ -451,36 +464,52 @@ def build_fixture(
     return fixture
 
 
-def build_dense_fixture(
+def _span_sentences(
+    start: float, duration: float, count: int, gap: float
+) -> tuple[tuple[float, float], ...]:
+    """生成 ``count`` 条等长句子的 (start, end)（相邻句间隔 ``gap`` 秒）。"""
+    return tuple(
+        (
+            round(start + i * (duration + gap), 3),
+            round(start + i * (duration + gap) + duration, 3),
+        )
+        for i in range(count)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _DenseGroupLayout:
+    """dense fixture 里一组的上游布局（组号 + 组区间 + 组内句子时间）。"""
+
+    group_id: int
+    span: tuple[float, float]
+    sentences: tuple[tuple[float, float], ...]
+
+
+def _build_dense_layout(
     root: Path,
     config: Path,
     ffmpeg_path: str,
+    *,
+    groups: tuple[_DenseGroupLayout, ...],
+    kept_ids: tuple[int, ...],
+    video_duration: float,
 ) -> SmokeFixture:
-    """构造 **dense 风格** e2e 夹具（复用 :func:`build_fixture` 的合成媒体）。
+    """按给定 dense 组布局构造夹具（:func:`build_dense_fixture` 的通用实现）。
 
-    在标准 fixture 之上把上游产物改成「两组 dense」布局：
-
-    - 组 1（``DENSE_GROUP_SHORT``）：三句各 0.4s ⇒ 锚定总时长 1.2s
-      （< 默认 ``dense_min_out_seconds=10.0``）⇒ trim15 应跳过；
-    - 组 2（``DENSE_GROUP_LONG``）：三句各 3.8s ⇒ 锚定总时长 11.4s
-      （≥ 10.0）⇒ trim15 应产出精剪成片；
-    - 两区间相隔 2s，把 ``[steps.grouping].gap_seconds`` 调成 0.5 ⇒ 切成两组
-      （**不分段源视频**：仍复用 20s 合成视频）。
-
-    同时补齐 scoring dense 分支需要的 ``quality_checklist.json`` 字段
-    （``final_duration`` / ``selling_points`` / ``group_range`` 等）与
-    两组 ``copy.json`` / ``quality_score.json`` / ``match_result.json``。
+    ``kept_ids`` 写进 ``match_result.json`` 的 ``dedup.kept``；不在其中的组
+    （如 T69 负路径的组 3）**不写进 match groups**（排在 Top N 之外 → 没款号）。
     """
-    fixture = build_fixture(root, config, ffmpeg_path)
+    fixture = build_fixture(root, config, ffmpeg_path, video_duration=video_duration)
 
-    # ① 切组 gap 调小（两个 dense 区间 2s 间隔 < 50 ⇒ 默认会并成一组）
+    # ① 切组 gap 调小（dense 区间间隔 1~2.4s < 50 ⇒ 默认会并成一组）
     config_text = fixture.config.read_text(encoding="utf-8")
     replaced = config_text.replace("gap_seconds = 50.0", "gap_seconds = 0.5", 1)
     if replaced == config_text:
         raise RuntimeError("config.toml 里找不到 `gap_seconds = 50.0` —— dense fixture 无法缩 gap")
     fixture.config.write_text(replaced, encoding="utf-8")
 
-    # ② analysis_llm.json —— 两个 dense 区间（各 3 个卖点，均非孤组）
+    # ② analysis_llm.json —— 每组一个 dense 区间（各 3 个卖点，均非孤组）
     _write_json(
         fixture.segments_dir / "analysis_llm.json",
         {
@@ -491,22 +520,18 @@ def build_dense_fixture(
                     "segment_id": 1,
                     "dense_ranges": [
                         {
-                            "start": DENSE_SHORT_RANGE[0],
-                            "end": DENSE_SHORT_RANGE[1],
+                            "start": group.span[0],
+                            "end": group.span[1],
                             "selling_points": list(_SELLING_POINTS),
-                        },
-                        {
-                            "start": DENSE_LONG_RANGE[0],
-                            "end": DENSE_LONG_RANGE[1],
-                            "selling_points": list(_SELLING_POINTS),
-                        },
+                        }
+                        for group in groups
                     ],
                 }
             ],
         },
     )
 
-    # ③ transcript.json —— 短组 3×0.4s（总 1.2s）/ 长组 3×3.8s（总 11.4s）
+    # ③ transcript.json —— 每组句子（句子里含卖点词，长组锚定总时长 ≥ 地板）
     def _sentence(start: float, end: float, point: str) -> dict[str, object]:
         text = f"这件{point}的设计很有讲究"
         return {
@@ -516,20 +541,16 @@ def build_dense_fixture(
             "text_corrected": text,
         }
 
-    sentences: list[dict[str, object]] = [
-        _sentence(1.0, 1.4, _SELLING_POINTS[0]),
-        _sentence(1.5, 1.9, _SELLING_POINTS[1]),
-        _sentence(2.0, 2.4, _SELLING_POINTS[2]),
-        _sentence(5.0, 8.8, _SELLING_POINTS[0]),
-        _sentence(9.0, 12.8, _SELLING_POINTS[1]),
-        _sentence(13.0, 16.8, _SELLING_POINTS[2]),
-    ]
+    sentences: list[dict[str, object]] = []
+    for group in groups:
+        for index, (start, end) in enumerate(group.sentences):
+            sentences.append(_sentence(start, end, _SELLING_POINTS[index % len(_SELLING_POINTS)]))
     _write_json(
         fixture.segments_dir / "transcript.json",
         {
             "source": "smoke",
             "model_id": "smoke",
-            "audio_duration_s": 20.0,
+            "audio_duration_s": video_duration,
             "summary": {"sentence_count": len(sentences)},
             "text": "".join(str(s["text"]) for s in sentences),
             "text_corrected": "".join(str(s["text_corrected"]) for s in sentences),
@@ -537,23 +558,20 @@ def build_dense_fixture(
         },
     )
 
-    # ④ quality_checklist.json —— 两组（补齐 scoring 消费的字段）
+    # ④ quality_checklist.json —— 每组一条（补齐 scoring 消费的字段）
     checklist: list[dict[str, object]] = []
-    for group_id, (start, end) in (
-        (DENSE_GROUP_SHORT, DENSE_SHORT_RANGE),
-        (DENSE_GROUP_LONG, DENSE_LONG_RANGE),
-    ):
-        span = round(end - start, 2)
+    for group in groups:
+        span = round(group.span[1] - group.span[0], 2)
         checklist.append(
             {
-                "group": group_id,
-                "group_id": group_id,
+                "group": group.group_id,
+                "group_id": group.group_id,
                 "verdict": "✅ 自动放行",
                 "duration": span,
                 "final_duration": span,
                 "unit_count": 1,
                 "selling_points": list(_SELLING_POINTS),
-                "group_range": [start, end],
+                "group_range": [group.span[0], group.span[1]],
                 "input_duration": span,
                 "saved_seconds": 0.0,
             }
@@ -569,38 +587,34 @@ def build_dense_fixture(
             },
             "source": {"segments_dir": str(fixture.segments_dir)},
             "counts": {
-                "dense_units": 2,
-                "groups": 2,
-                "kept": 2,
+                "dense_units": len(groups),
+                "groups": len(groups),
+                "kept": len(groups),
                 "orphans": 0,
-                "candidates": 2,
-                "by_verdict": {"✅ 自动放行": 2},
+                "candidates": len(groups),
+                "by_verdict": {"✅ 自动放行": len(groups)},
             },
             "totals": {
-                "input_s": sum(end - start for start, end in (DENSE_SHORT_RANGE, DENSE_LONG_RANGE)),
-                "output_s": sum(
-                    end - start for start, end in (DENSE_SHORT_RANGE, DENSE_LONG_RANGE)
-                ),
+                "input_s": sum(end - start for start, end in (g.span for g in groups)),
+                "output_s": sum(end - start for start, end in (g.span for g in groups)),
             },
             "notes": [],
             "checklist": checklist,
         },
     )
 
-    # ⑤ copy.json —— 两组（标题源；package 解耦用例会在测试里删掉它）
+    # ⑤ copy.json —— 每组一条（标题源；package 解耦用例会在测试里删掉它）
     rows: list[dict[str, object]] = []
-    for group_id, (start, end) in (
-        (DENSE_GROUP_SHORT, DENSE_SHORT_RANGE),
-        (DENSE_GROUP_LONG, DENSE_LONG_RANGE),
-    ):
+    for group in groups:
+        start, end = group.span
         rows.append(
             {
-                "style_index": group_id,
+                "style_index": group.group_id,
                 "style_code": "",
                 "segment_id": 1,
                 "start": start,
                 "end": end,
-                "title": f"香云纱盘扣上衣{group_id}",
+                "title": f"香云纱盘扣上衣{group.group_id}",
                 "description": "真丝面料，宽松直筒版型。",
                 "hashtags": ["香云纱", "真丝", "盘扣"],
                 "specific_tag": "盘扣",
@@ -611,7 +625,7 @@ def build_dense_fixture(
         )
     _write_json(fixture.segments_dir / "copy.json", rows)
 
-    # ⑥ scoring/quality_score.json —— 两组（scoring 重跑前的占位；package 直接跑也要它）
+    # ⑥ scoring/quality_score.json —— 每组一行（scoring 重跑前的占位；package 直接跑也要它）
     _write_json(
         fixture.recut_dir / "scoring" / "quality_score.json",
         {
@@ -623,22 +637,19 @@ def build_dense_fixture(
             "ledger_note": "smoke",
             "scores": [
                 {
-                    "group_id": group_id,
-                    "group_range": [start, end],
+                    "group_id": group.group_id,
+                    "group_range": [group.span[0], group.span[1]],
                     "sku": "",
                     "verdict": "✅ 自动放行",
-                    "duration": round(end - start, 2),
+                    "duration": round(group.span[1] - group.span[0], 2),
                     "raw": {},
                 }
-                for group_id, (start, end) in (
-                    (DENSE_GROUP_SHORT, DENSE_SHORT_RANGE),
-                    (DENSE_GROUP_LONG, DENSE_LONG_RANGE),
-                )
+                for group in groups
             ],
         },
     )
 
-    # ⑦ match/match_result.json —— 两组都 confirmed（款号同图库款，便于 cover）
+    # ⑦ match/match_result.json —— kept 内的组 confirmed（款号同图库款，便于 cover）
     match_payload: dict[str, object] = {
         "generated_at": "2026-01-01T00:00:00+08:00",
         "session": SESSION,
@@ -673,11 +684,94 @@ def build_dense_fixture(
                     "total_tokens": 130,
                 },
             }
-            for group_id in (DENSE_GROUP_SHORT, DENSE_GROUP_LONG)
+            for group_id in kept_ids
         ],
-        "dedup": {"dropped": [], "kept": [DENSE_GROUP_SHORT, DENSE_GROUP_LONG]},
+        "dedup": {"dropped": [], "kept": list(kept_ids)},
         "usage_total": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 130},
     }
     _write_json(fixture.recut_dir / "match" / "match_result.json", match_payload)
 
     return fixture
+
+
+def build_dense_fixture(
+    root: Path,
+    config: Path,
+    ffmpeg_path: str,
+) -> SmokeFixture:
+    """构造 **dense 风格** e2e 夹具（复用 :func:`build_fixture` 的合成媒体）。
+
+    在标准 fixture 之上把上游产物改成「两组 dense」布局：
+
+    - 组 1（``DENSE_GROUP_SHORT``）：三句各 0.4s ⇒ 锚定总时长 1.2s
+      （< 默认 ``dense_min_out_seconds=10.0``）⇒ trim15 应跳过；
+    - 组 2（``DENSE_GROUP_LONG``）：三句各 3.8s ⇒ 锚定总时长 11.4s
+      （≥ 10.0）⇒ trim15 应产出精剪成片；
+    - 两区间相隔 2s，把 ``[steps.grouping].gap_seconds`` 调成 0.5 ⇒ 切成两组
+      （**不分段源视频**：仍复用 20s 合成视频）。
+
+    同时补齐 scoring dense 分支需要的 ``quality_checklist.json`` 字段
+    （``final_duration`` / ``selling_points`` / ``group_range`` 等）与
+    两组 ``copy.json`` / ``quality_score.json`` / ``match_result.json``。
+    """
+    return _build_dense_layout(
+        root,
+        config,
+        ffmpeg_path,
+        video_duration=20.0,
+        groups=(
+            _DenseGroupLayout(
+                DENSE_GROUP_SHORT,
+                DENSE_SHORT_RANGE,
+                _span_sentences(1.0, 0.4, 3, 0.1),
+            ),
+            _DenseGroupLayout(
+                DENSE_GROUP_LONG,
+                DENSE_LONG_RANGE,
+                _span_sentences(5.0, 3.8, 3, 0.2),
+            ),
+        ),
+        kept_ids=(DENSE_GROUP_SHORT, DENSE_GROUP_LONG),
+    )
+
+
+def build_dense_fixture_kept_subset(
+    root: Path,
+    config: Path,
+    ffmpeg_path: str,
+) -> SmokeFixture:
+    """构造 **T69 kept 对齐负路径**的 dense e2e 夹具（3 个 dense 区间 → 3 组）。
+
+    - 组 1（``DENSE_GROUP_SHORT``）：短组 1.2s（< 地板 10s），**kept 内** ⇒ 被地板跳过；
+    - 组 2（``DENSE_GROUP_LONG``）：长组 11.4s（≥ 地板），**kept 内** ⇒ 正常出片；
+    - 组 3（``DENSE_GROUP_OUT``）：长组 11.4s（≥ 地板），**kept 外** ⇒ 应被
+      kept 对齐剔除（旧口径只按 dropped 反向过滤 ⇒ 会出片，故具区分度）。
+
+    ``match_result.json`` 的 ``dedup.kept = [1, 2]``（组 3 不在其中、也不写进
+    match ``groups``）。组间用 ``gap_seconds=0.5`` + 1~2.4s 间隔切出 3 组；
+    源视频延长到 30s 以容纳两段 11.4s 长组。
+    """
+    return _build_dense_layout(
+        root,
+        config,
+        ffmpeg_path,
+        video_duration=DENSE_SUBSET_VIDEO_DURATION,
+        groups=(
+            _DenseGroupLayout(
+                DENSE_GROUP_SHORT,
+                DENSE_SHORT_RANGE,
+                _span_sentences(1.0, 0.4, 3, 0.1),
+            ),
+            _DenseGroupLayout(
+                DENSE_GROUP_LONG,
+                DENSE_SUBSET_LONG_RANGE,
+                _span_sentences(4.0, 3.8, 3, 0.1),
+            ),
+            _DenseGroupLayout(
+                DENSE_GROUP_OUT,
+                DENSE_SUBSET_OUT_RANGE,
+                _span_sentences(18.0, 3.8, 3, 0.1),
+            ),
+        ),
+        kept_ids=(DENSE_GROUP_SHORT, DENSE_GROUP_LONG),
+    )

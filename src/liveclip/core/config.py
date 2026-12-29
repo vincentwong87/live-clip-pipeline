@@ -1019,6 +1019,26 @@ class GateConfig:
     require_checklist: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class BenchmarkLlmEvalConfig:
+    """benchmark LLM 文案评分开关 + 预算上限（ADR-051 决策 6 / 2.3 benchmark）。
+
+    ⚠️ **默认关闭**（确定性指标优先；LLM 只补「无确定性判据」的文案层）。
+    预算上限建议值 = 单次评测 ``max_tokens_per_run=20000`` / ``max_calls=20``
+    —— **待 03 实测标定**（报 02 后按实测调整），不是拍板值。
+
+    :param enabled: 是否启用 LLM 文案评分（默认 false）
+    :param model: 评测模型（复用 config 已定档的 Flash）
+    :param max_tokens_per_run: 单次评测 token 预算上限
+    :param max_calls: 单次评测调用次数上限
+    """
+
+    enabled: bool = False
+    model: str = "MiniMax-M3.1-Flash"
+    max_tokens_per_run: int = 20000
+    max_calls: int = 20
+
+
 _T = TypeVar("_T")
 
 
@@ -1080,6 +1100,25 @@ def load_config(path: Path) -> dict[str, Any]:
         return tomllib.loads(path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"配置文件 TOML 语法错误 ({path}): {exc}") from exc
+
+
+def load_benchmark_llm_config(path: Path) -> BenchmarkLlmEvalConfig:
+    """读 ``config.toml`` 的 ``[benchmark.llm_eval]`` 段（缺段 ⇒ 全默认 = 关闭）。
+
+    :raises ConfigError: 段类型非法 / 含未知字段 / 值类型不符
+    """
+    payload = load_config(path)
+    raw_benchmark = payload.get("benchmark", {})
+    if not isinstance(raw_benchmark, dict):
+        raise ConfigError(
+            f"config.toml 的 [benchmark] 必须是表，实际是 {type(raw_benchmark).__name__}"
+        )
+    raw_llm = raw_benchmark.get("llm_eval", {})
+    if not isinstance(raw_llm, dict):
+        raise ConfigError(
+            f"config.toml 的 [benchmark.llm_eval] 必须是表，实际是 {type(raw_llm).__name__}"
+        )
+    return _build(BenchmarkLlmEvalConfig, raw_llm, "benchmark.llm_eval")
 
 
 def load_default_account(path: Path) -> str:

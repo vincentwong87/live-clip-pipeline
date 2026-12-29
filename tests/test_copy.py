@@ -18,11 +18,21 @@ from liveclip.copy import (
     MaterialSentence,
     StyleCopy,
     StyleMaterial,
+    TermFix,
+    apply_term_fixes,
     check_style_copy,
     fallback_copy_for_group,
     fallback_title_from_selling_points,
     load_trim_report_rows,
 )
+from liveclip.core.config import SubCopyConfig
+from liveclip.core.report import ReportWriter
+from liveclip.core.workspace import Workspace
+from liveclip.glossary import Glossary
+from liveclip.match import LLMUsage
+from liveclip.steps import subcopy
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # ── fallback_title_from_selling_points ───────────────────────────────────
 
@@ -200,3 +210,109 @@ def test_copy_check_style_copy_empty_sentences_falls_back_to_group_range() -> No
         False,
         "basis 时间 780-795s 不在组区间 790-868s 内",
     )
+
+
+# ── apply_term_fixes：词表层多字段纠错 + 留痕 ─────────────────────────────
+
+
+def test_apply_term_fixes_corrects_fields_and_records_traces() -> None:
+    glossary = Glossary(
+        terms={
+            "高支棉": ("高支棉", "高织棉"),
+            "四经绞罗": ("四经绞罗", "四经角罗"),
+        }
+    )
+    fields = {
+        "title": "高织棉上衣，高织棉面料",
+        "description": "四经角罗工艺",
+        "hashtag": "净色",
+    }
+    out, fixes = apply_term_fixes(fields, glossary)
+    assert out == {
+        "title": "高支棉上衣，高支棉面料",
+        "description": "四经绞罗工艺",
+        "hashtag": "净色",
+    }
+    assert fixes == (
+        TermFix(field="title", wrong="高织棉", right="高支棉", count=2),
+        TermFix(field="description", wrong="四经角罗", right="四经绞罗", count=1),
+    )
+    assert apply_term_fixes({}, glossary) == ({}, ())
+
+
+# ── subcopy 接线：basis[i].claim 的 ASR 错字被纠错并回写 ─────────────────
+
+
+def test_subcopy_corrects_asr_typo_in_basis_claim(tmp_path: Path) -> None:
+    ws = Workspace(root=tmp_path, session_id="s1")
+    ws.segments.mkdir(parents=True, exist_ok=True)
+    (ws.segments / "plan.json").write_text(
+        json.dumps({"ledger": {"segments": [{"start": 0.0, "end": 100.0}]}}),
+        encoding="utf-8",
+    )
+    (ws.segments / "analysis_llm.json").write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {
+                        "segment_id": 1,
+                        "dense_ranges": [
+                            {
+                                "start": 0.0,
+                                "end": 10.0,
+                                "selling_points": ["高支棉", "桑蚕丝", "亚麻"],
+                            }
+                        ],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (ws.segments / "transcript.json").write_text(
+        json.dumps(
+            {"sentences": [{"start": 0.0, "end": 10.0, "text": "这件衣服是高织棉做的"}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    raw = json.dumps(
+        [
+            {
+                "style_index": 0,
+                "title": "高织棉亚麻上衣",
+                "description": "香云纱质感",
+                "specific_tag": "",
+                "basis": [{"start": 0.0, "end": 10.0, "claim": "主播说这是高织棉面料"}],
+            }
+        ],
+        ensure_ascii=False,
+    )
+
+    def fake_client(_prompt: str) -> tuple[str, LLMUsage]:
+        return raw, LLMUsage(
+            input_tokens=10, output_tokens=5, total_tokens=15, finish_reason="stop"
+        )
+
+    cfg = SubCopyConfig(
+        glossary_path=str(REPO_ROOT / "docs" / "standards" / "005-fabric-glossary.md"),
+        max_retry=0,
+        resume=False,
+    )
+    outcome = subcopy.run(
+        ws,
+        cfg,
+        ReportWriter(run_id="t", stage="subcopy"),
+        client=fake_client,
+    )
+    assert outcome.exit_code == 0
+
+    rows = json.loads((ws.segments / "copy.json").read_text(encoding="utf-8"))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["basis"][0]["claim"] == "主播说这是高支棉面料"
+    assert row["title"] == "高支棉亚麻上衣"
+    fields = {(f["field"], f["wrong"], f["right"], f["count"]) for f in row["term_fixes"]}
+    assert ("basis[0].claim", "高织棉", "高支棉", 1) in fields
+    assert ("title", "高织棉", "高支棉", 1) in fields
