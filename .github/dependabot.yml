@@ -15,7 +15,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    # limit 从 5 调到 1（2026-12-29）：本仓库是单人开发，一次只处理一个依赖 PR，
+    # 避免多个 PR 长期占坑、且每个 PR 的 base 都是创建那天的旧 main（rebase 前）。
+    # ⚠️ 此项只管 version updates；security updates（CVE）走独立固定上限 10，不受影响。
+    # ⚠️ 设 0 可完全关闭 uv 的 version updates。
+    open-pull-requests-limit: 1
     labels:
       - dependencies
     commit-message:
