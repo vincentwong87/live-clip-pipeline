@@ -1,6 +1,6 @@
 # ADR-056 — benchmark 代码/数据分离（代码公开、gold 数据私有）
 
-**状态**：proposed
+**状态**：accepted
 **日期**：2026-12-28
 **关联**：[ADR-051](051-benchmark-evaluation-system.md)（benchmark 体系）｜ [ADR-055](055-benchmark-input-snapshot-self-contained.md)（快照自包含）｜ [STD-013](../standards/013-gold-labeling-sop.md)（标注手册）
 
@@ -30,7 +30,7 @@ gold 是「黄金标准」，需要 commit 可追溯、diff 门禁可比、误�
 
 ### 4. L4 成片 mp4 不进任何 git
 
-成片 mp4（真人肖像 + 大体积）留在本地，`*.mp4` 全局 ignore；丢失可由 `scripts/` 重新生成。快照 json 已足够支撑 L1/L2/L3 评测复现。
+成片 mp4（真人肖像 + 大体积）留在本地，`*.mp4` 全局 ignore；丢失可由 `scripts/` 重新生成。快照 json 足够支撑 L1/L2/L3 评测复现。**L4 的「看片判对错」复核依赖本地快照 mp4**（ADR-055 决策 4 默认快照到 `snapshot/<sid>/trimmed/`，被 `*.mp4` ignore 挡在 private 仓外），因此 **L4 复核只能在标注当刻的本地机完成，跨机/换人复核 L4 不可行**——这是「数据不公开」隐私决策的固有代价，不是待修缺陷。
 
 ## 备选与否决理由
 

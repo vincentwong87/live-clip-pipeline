@@ -145,6 +145,110 @@ def test_copy_metrics() -> None:
     assert copy_metrics([])["gold_usable_rate"] is None
 
 
+def test_copy_metrics_negative_examples_excluded_from_positive_stats() -> None:
+    """反例（group_id >= 1000）不进正常统计，单独统计 negative_*。"""
+    gold: list[dict[str, Any]] = [
+        {
+            "group_id": 1,
+            "title_usable": "可用",
+            "desc_usable": "可用",
+            "selling_usable": "可用",
+            "issues": ["错字：四经角踝", "夸大"],
+        },
+        {
+            "group_id": 1001,
+            "title_usable": "可用",
+            "desc_usable": "可用",
+            "selling_usable": "不可用",
+            "issues": ["卖点不成立", "夸大"],
+        },
+        {
+            "group_id": 1002,
+            "title_usable": "可用",
+            "desc_usable": "需改",
+            "selling_usable": "可用",
+            "issues": ["卖点不成立：编造工艺"],
+        },
+        {
+            "group_id": 1003,
+            "title_usable": "可用",
+            "desc_usable": "可用",
+            "selling_usable": "可用",
+            "issues": [],
+        },
+    ]
+    out = copy_metrics(gold)
+    # 反例不进 gold_l2_groups / items_* / issue_counts / typo / exaggeration
+    assert out["gold_l2_groups"] == 1
+    assert out["items_total"] == 3
+    assert out["items_usable"] == 3
+    assert out["items_needs_fix"] == 0
+    assert out["items_unusable"] == 0
+    assert out["gold_usable_rate"] == 1.0
+    assert out["typo_hits"] == 1
+    assert out["exaggeration_hits"] == 1
+    assert out["issue_counts"] == {"错字：四经角踝": 1, "夸大": 1}
+    # 反例单独统计：1001（不可用）/ 1002（卖点不成立）被识别，1003 漏检
+    assert out["negative_count"] == 3
+    assert out["negative_correct"] == 2
+    assert out["negative_correct_rate"] == round(2 / 3, 4)
+
+
+def test_copy_metrics_no_negative_rate_none_and_missing_group_id_is_positive() -> None:
+    no_neg = copy_metrics(
+        [
+            {
+                "group_id": 1,
+                "title_usable": "可用",
+                "desc_usable": "可用",
+                "selling_usable": "可用",
+                "issues": [],
+            }
+        ]
+    )
+    assert no_neg["negative_count"] == 0
+    assert no_neg["negative_correct"] == 0
+    assert no_neg["negative_correct_rate"] is None
+
+    # 缺 group_id 的旧 gold 行按正片统计（向后兼容）
+    legacy = copy_metrics(
+        [
+            {
+                "title_usable": "需改",
+                "desc_usable": "可用",
+                "selling_usable": "可用",
+                "issues": ["错字：甲"],
+            }
+        ]
+    )
+    assert legacy["gold_l2_groups"] == 1
+    assert legacy["items_total"] == 3
+    assert legacy["items_needs_fix"] == 1
+    assert legacy["items_usable"] == 2
+    assert legacy["issue_counts"] == {"错字：甲": 1}
+    assert legacy["negative_count"] == 0
+    assert legacy["negative_correct_rate"] is None
+
+    # 边界 1000 也算反例（>= 1000）；任一字段「不可用」即识别
+    edge = copy_metrics(
+        [
+            {
+                "group_id": 1000,
+                "title_usable": "不可用",
+                "desc_usable": "可用",
+                "selling_usable": "可用",
+                "issues": [],
+            }
+        ]
+    )
+    assert edge["gold_l2_groups"] == 0
+    assert edge["items_total"] == 0
+    assert edge["gold_usable_rate"] is None
+    assert edge["negative_count"] == 1
+    assert edge["negative_correct"] == 1
+    assert edge["negative_correct_rate"] == 1.0
+
+
 def test_shape_metrics() -> None:
     match = {"dedup": {"kept": [1, 2], "dropped": [{"group_id": 3}]}}
     trim = {

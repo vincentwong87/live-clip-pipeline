@@ -120,8 +120,10 @@ _SAMPLE_KEY = {
 _JUDGED_LAYERS: tuple[str, ...] = ("selection", "lexicon", "copy")
 _ALL_LAYERS: tuple[str, ...] = ("selection", "lexicon", "copy", "shape", "finishing")
 
-#: L4 反例 group_id 偏移（对齐 ``label.py`` 的 ``_NEGATIVE_GROUP_OFFSET``）：
-#: 反例 ``group_id = 1000 + 原组号`` ⇒ ``group_id >= 1000`` 即反例
+#: 反例 group_id 偏移（对齐 ``label.py`` 的 ``_NEGATIVE_GROUP_OFFSET``）：
+#: 反例 ``group_id = 1000 + 原组号`` ⇒ ``group_id >= 1000`` 即反例。
+#: L4（``finishing_metrics``）与 L2（``copy_metrics``）共用同一口径
+#: （``label.py`` 的 ``_NEGATIVE_GROUP_OFFSET = 1000`` 全局唯一）。
 _L4_NEGATIVE_OFFSET = 1000
 
 
@@ -429,14 +431,36 @@ def lexicon_metrics(
 
 
 def copy_metrics(gold_l2: list[dict[str, Any]]) -> dict[str, Any]:
-    """文案层指标：gold 可用率、需改/不可用项数、错字/夸大命中数。"""
+    """文案层指标：gold 可用率、需改/不可用项数、错字/夸大命中数。
+
+    反例 ``group_id >= _L4_NEGATIVE_OFFSET``（对齐 L4 ``finishing_metrics`` 与
+    ``label.py`` 的 ``_NEGATIVE_GROUP_OFFSET = 1000``，即 ``group_id = 1000 + 原组号``）
+    **不进入正常项统计**（不计入 ``gold_l2_groups`` / ``items_*`` / ``issue_counts``），
+    单独统计为 ``negative_count`` / ``negative_correct`` / ``negative_correct_rate``
+    （与 L4 反例口径同构：反例被识别 = 被判出问题）。
+    缺 ``group_id`` 的行按正片统计（向后兼容旧 gold）。
+    """
     usable = 0
     needs_fix = 0
     unusable = 0
     typo_hits = 0
     exaggeration_hits = 0
     issue_counts: dict[str, int] = {}
+    positive_groups = 0
+    negative_count = 0
+    negative_correct = 0
     for row in gold_l2:
+        gid = _as_int(row.get("group_id"))
+        issues = row.get("issues")
+        if gid is not None and gid >= _L4_NEGATIVE_OFFSET:
+            negative_count += 1
+            flagged = any(row.get(field) == L2_USABLE[2] for field in L2_FIELDS) or (
+                isinstance(issues, list) and any("卖点不成立" in str(x) for x in issues)
+            )
+            if flagged:
+                negative_correct += 1
+            continue
+        positive_groups += 1
         for field in L2_FIELDS:
             val = row.get(field)
             if val == L2_USABLE[0]:
@@ -445,7 +469,6 @@ def copy_metrics(gold_l2: list[dict[str, Any]]) -> dict[str, Any]:
                 needs_fix += 1
             elif val == L2_USABLE[2]:
                 unusable += 1
-        issues = row.get("issues")
         if isinstance(issues, list):
             for issue in issues:
                 text = str(issue).strip()
@@ -458,7 +481,7 @@ def copy_metrics(gold_l2: list[dict[str, Any]]) -> dict[str, Any]:
                     exaggeration_hits += 1
     total = usable + needs_fix + unusable
     return {
-        "gold_l2_groups": len(gold_l2),
+        "gold_l2_groups": positive_groups,
         "items_total": total,
         "items_usable": usable,
         "items_needs_fix": needs_fix,
@@ -467,6 +490,11 @@ def copy_metrics(gold_l2: list[dict[str, Any]]) -> dict[str, Any]:
         "typo_hits": typo_hits,
         "exaggeration_hits": exaggeration_hits,
         "issue_counts": issue_counts,
+        "negative_count": negative_count,
+        "negative_correct": negative_correct,
+        "negative_correct_rate": (
+            _round(negative_correct / negative_count) if negative_count else None
+        ),
     }
 
 

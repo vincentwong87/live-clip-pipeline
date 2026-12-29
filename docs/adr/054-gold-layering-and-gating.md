@@ -1,6 +1,6 @@
 # ADR-054 — gold 分层定稿 + 门禁 warning 形态（2.3 交付标准升级）
 
-**状态**：proposed
+**状态**：accepted
 **日期**：2026-12-27
 **关联**：spec [005 §4 / §6 S-2.3-1~10](../../specs/005-live-clip-pipeline-v23/spec.md) ｜ [ADR-051](051-benchmark-evaluation-system.md)（benchmark 体系，本 ADR 是对其决策 3/4/6 的修订与增补）｜ [ADR-036](036-scoring-ranking-instead-of-gate.md)（打分一致性债，仍延 3.1）
 

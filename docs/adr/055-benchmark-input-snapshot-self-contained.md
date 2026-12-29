@@ -1,6 +1,6 @@
 # ADR-055 — benchmark 输入快照自包含（gold 评测不依赖生产目录）
 
-**状态**：proposed
+**状态**：accepted
 **日期**：2026-12-28
 **关联**：[ADR-051](051-benchmark-evaluation-system.md)（benchmark 体系）｜ [ADR-054](054-gold-layering-and-gating.md)（gold 四层）｜ [STD-013](../standards/013-gold-labeling-sop.md)（标注手册）
 
