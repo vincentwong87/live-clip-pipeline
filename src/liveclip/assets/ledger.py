@@ -51,7 +51,8 @@ ASSET_TYPES: tuple[str, ...] = (
 ACTIONS: tuple[str, ...] = ("confirm", "reject", "edit", "revert")
 
 #: 视为「已处理」的动作（collector 指纹去重时跳过）。
-#: ``edit`` 也是「生效（经修改）」⇒ 同样算已处理；``revert`` 不算（回退后可再推荐）。
+#: ``edit`` 也是「生效（经修改）」⇒ 同样算已处理；``revert`` 不单独计入——
+#: 常规 revert 前必有 confirm/edit，历史 confirm/edit 仍使其判「已处理」、不重新推荐。
 PROCESSED_ACTIONS: tuple[str, ...] = ("confirm", "reject", "edit")
 
 #: 归一化时剥离的首尾标点/空白（词面指纹用）
@@ -227,6 +228,10 @@ def read_records(path: Path) -> list[LedgerRecord]:
 
 def is_processed(records: list[LedgerRecord], asset_type: str, fingerprint: str) -> bool:
     """指纹去重：该 ``(asset_type, 指纹)`` 是否已有 confirm / reject / edit 记录。
+
+    历史语义：遍历全部记录、命中任一 ``PROCESSED_ACTIONS`` 即判已处理。
+    ``revert`` 不单独计入——常规 revert 前必有 confirm/edit，回退后仍判「已处理」
+    （不让被否掉的候选反复重新推荐）。
 
     :param fingerprint: 内容指纹（8 位）或完整 ``<asset_type>:<指纹>`` 均可
     """
