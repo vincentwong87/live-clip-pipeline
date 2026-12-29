@@ -184,8 +184,9 @@
 | [specs/003-live-clip-pipeline-v21/plan.md](../specs/003-live-clip-pipeline-v21/plan.md) | 2.1 架构与实施（how）—— 收尾中：底座 / 包 A / 包 D / 包 E / B-1~B-5 已实现并验收；包 B/C 延 2.1.x |
 | [specs/005-live-clip-pipeline-v23/spec.md](../specs/005-live-clip-pipeline-v23/spec.md) | **2.3 需求草案 v0.5**（2026-12-27 晚，交付标准升级）—— 2.3 = benchmark 最小闭环 + **gold 四层真标**（选片 / 词库 / 表达 / **精剪对错**，按修改点分层）+ **门禁 warning 形态**（改参数必跑、留档、不阻断；阈值阻断延 3.1）+ T69 + 验收补齐（S-2·S-4·S-7）；**S-6 延 3.0**；**延 3.1**：打分一致性 / 包 B / 包 C / S-3 / 场次扩充；**3.0 = 快手回放 → 切片 → 多平台短视频带货（下载 / 剪辑 / 上传 + 商品搬家待评）** |
 | [specs/005-live-clip-pipeline-v23/plan.md](../specs/005-live-clip-pipeline-v23/plan.md) | 2.3 架构与实施（how）—— 收尾完成（2026-12-28）：benchmark 评测体系（ADR-051）+ 包 B/C（ADR-052/053）+ T69 口径对齐 + 验收补齐（真标 gold / 门禁化验收 / S-4 回退演练均已完成，见 RES-052 / RES-053） |
-| [specs/006-live-clip-pipeline-v24/spec.md](../specs/006-live-clip-pipeline-v24/spec.md) | **2.4 收尾完成 v0.3**（2026-12-29）—— 3.0 前插「用尺子修质量」：选片归因（归因 = cap 主因，零技术改动，Q-2.4-1/2 已拍）+ 词库补词清洗（术语 +29 / ASR 错词映射 +9，未命中 212→163）+ 文案可用率（人标 0.4091 未达 ≥0.80，如实延 3.1）+ 反例补齐（L4 混款·重叠 / L2 编造，gold 自洽）；**不动架构、不扩平台**；四包落地 + 04/05 验收通过，待 06 审查后合入 main |
-| [RELEASE_NOTES.md](../RELEASE_NOTES.md) | **版本级摘要** —— 1.0 / 2.0 / 2.1（收尾）各发布了什么、修了什么、已知问题（面向使用者） |
+| [specs/006-live-clip-pipeline-v24/spec.md](../specs/006-live-clip-pipeline-v24/spec.md) | **2.4 收尾完成 v0.3**（2026-12-29）—— 3.0 前插「用尺子修质量」：选片归因（归因 = cap 主因，零技术改动，Q-2.4-1/2 已拍）+ 词库补词清洗（术语 +29 / ASR 错词映射 +9，未命中 212→163）+ 文案可用率（人标 0.4091 未达 ≥0.80，如实延 3.1）+ 反例补齐（L4 混款·重叠 / L2 编造，gold 自洽）；**不动架构、不扩平台**；四包落地 + 04/05 验收通过 + 06 审查通过（RES-056）；已合入 main 发布（PR #16；tag `v2.4`，2026-12-29） |
+| [specs/006-live-clip-pipeline-v24/plan.md](../specs/006-live-clip-pipeline-v24/plan.md) | 2.4 架构与实施（how）—— 收尾完成（2026-12-29）：四包（A 选片归因 / B 词库 / C 文案 / D 反例）设计与实施 + 收口修复 + 词库补全；验收 RES-055 / 审查 RES-056 |
+| [RELEASE_NOTES.md](../RELEASE_NOTES.md) | **版本级摘要** —— 1.0 / 2.0 / 2.1 / 2.3 / 2.4 各发布了什么、修了什么、已知问题（面向使用者） |
 | [CHANGELOG.md](../CHANGELOG.md) | 改了什么（一行一条，按日） |
 
 ## 运行前置（跑流水线前，先手动启动 Chrome + 登录）
