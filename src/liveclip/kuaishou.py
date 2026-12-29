@@ -428,6 +428,7 @@ class IngestSummary:
     already_present: int
     failed: int
     capped: int
+    gate_reused: int = 0
 
 
 def _clean_item_id(value: Any) -> str:
@@ -607,7 +608,12 @@ def ingest_window(
     skipped_product = 0
     gate_errors = 0
     gate_passed = 0
+    gate_reused = 0
     seen_item_ids: set[str] = set()
+    # 本次运行内的**按 itemId 去重**：同 itemId 的多条回放只反查一次 ——
+    # 结果（含「频控/报错未判定」）在本次运行内复用，不再重复打接口
+    # （负缓存只记「确定查不到」，瞬时错误不进缓存 ⇒ 只在本次 memo）。
+    decision_memo: dict[str, GateDecision] = {}
     downloaded = 0
     already_present = 0
     failed = 0
@@ -639,7 +645,19 @@ def ingest_window(
             time.sleep(gate_interval_seconds)
         if probe_item:
             seen_item_ids.add(probe_item)
-        decision = gate_record(row, sources=sources, cache=cache)
+        reuse_key = f"{probe_item}|{row.get('quality')}"
+        if probe_item and row.get("quality") == INGEST_QUALITY_OK and reuse_key in decision_memo:
+            cached_decision = decision_memo[reuse_key]
+            decision = dataclasses.replace(
+                cached_decision,
+                video_id=video_id,
+                unit_id=make_unit_id("kuaishou", video_id, item_id=probe_item),
+            )
+            gate_reused += 1
+        else:
+            decision = gate_record(row, sources=sources, cache=cache)
+            if probe_item and row.get("quality") == INGEST_QUALITY_OK:
+                decision_memo[reuse_key] = decision
         if not decision.passed:
             if decision.transient_error:
                 # 反查被频控/报错卡住 ≠ 判「不适用」：单列，不下载、不计淘汰
@@ -739,6 +757,7 @@ def ingest_window(
         skipped_product=skipped_product,
         gate_errors=gate_errors,
         gate_passed=gate_passed,
+        gate_reused=gate_reused,
         downloaded=downloaded,
         already_present=already_present,
         failed=failed,
@@ -779,6 +798,14 @@ def ingest_window(
             "skipped_product": skipped_product,
             "gate_errors": gate_errors,
             "gate_passed": gate_passed,
+            "gate_reused": gate_reused,
+            "unique_item_ids": len(
+                {
+                    _clean_item_id(r.get("itemId"))
+                    for r in records
+                    if _clean_item_id(r.get("itemId"))
+                }
+            ),
             "downloaded": downloaded,
             "already_present": already_present,
             "failed": failed,
