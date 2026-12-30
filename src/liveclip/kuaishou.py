@@ -574,7 +574,8 @@ def ingest_window(
     """把一个时间窗的讲解回放抓下来入库（读列表 → gate 三条 → 下载 → meta → manifest）。
 
     :param root: 数据根（``data/``）
-    :param cookies: 快手域 cookie
+    :param cookies: 快手域 cookie（仅用于直播回放列表抓取；商品反查源各自
+        按账号段 ``cdp_port`` 独立取 cookie）
     :param time_start_ms / time_end_ms: **录制时间窗**（毫秒时间戳）
     :param max_downloads: 本次最多下载几条（开发期小批量上限；超出留痕不下载）
     :param download: ``False`` = 只抓列表 + gate + 写 manifest（dry-run，不下载）
@@ -597,7 +598,6 @@ def ingest_window(
     if sources is None:
         sources = load_kuaishou_sources(
             config_path if config_path is not None else Path("config.toml"),
-            cookies=cookies,
         )
     cache = load_resolve_cache(root)
 

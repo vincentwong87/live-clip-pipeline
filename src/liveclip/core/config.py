@@ -634,6 +634,8 @@ class AccountConfig:
     :param glossary: 词库**路径指针**（唯一真源，不复制内容；ADR-046/048）。
         经 ``load_step_config`` 注入声明了 ``glossary_path`` 的步骤
     :param language: 3.0 多语言预留，2.1 不启用（只建字段不接消费）
+    :param cdp_port: 该账号登录态所在 Chrome CDP 端口（默认 9222，仅快手商品
+        反查源消费；每个 ``platform == "kuaishou"`` 账号段各用一个实例）
     """
 
     platform: str = "tiktok"
@@ -644,6 +646,7 @@ class AccountConfig:
     max_per_day: int = 1
     glossary: str = "docs/standards/005-fabric-glossary.md"
     language: str = "zh"
+    cdp_port: int = 9222
 
 
 @dataclass(frozen=True, slots=True)

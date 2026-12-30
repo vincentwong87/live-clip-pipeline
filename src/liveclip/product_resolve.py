@@ -186,9 +186,11 @@ class KuaishouProductSource:
         name: str,
         *,
         cookies: Mapping[str, str] | None = None,
+        port: int = 9222,
         client: httpx.Client | None = None,
     ) -> None:
         self.name = name
+        self._port = port
         self._cookies = cookies
         self._client = client
 
@@ -196,7 +198,7 @@ class KuaishouProductSource:
         if self._cookies is None:
             from liveclip.kuaishou import load_browser_cookies
 
-            self._cookies = load_browser_cookies()
+            self._cookies = load_browser_cookies(port=self._port)
         cookie = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
         return {
             "Content-Type": "application/json",
@@ -386,7 +388,8 @@ def load_kuaishou_sources(
             continue
         if str(raw.get("platform", "")) != "kuaishou":
             continue
-        sources.append(KuaishouProductSource(name, cookies=cookies, client=client))
+        port = int(raw.get("cdp_port", 9222))
+        sources.append(KuaishouProductSource(name, cookies=cookies, port=port, client=client))
     return sources
 
 
