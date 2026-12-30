@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 
 from liveclip.kuaishou import (
+    DEFAULT_GATE_INTERVAL_SECONDS,
     DEFAULT_PAGE_INTERVAL_SECONDS,
     DEFAULT_PAGE_SIZE,
     KuaishouError,
@@ -57,6 +58,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_PAGE_INTERVAL_SECONDS,
         help="翻页间隔秒数（默认 0.5，防频控）",
+    )
+    parser.add_argument(
+        "--gate-interval",
+        type=float,
+        default=DEFAULT_GATE_INTERVAL_SECONDS,
+        help="逐条商品反查的间隔秒数（防频控 400002，默认 3.0）",
     )
     parser.add_argument(
         "--max-downloads",
@@ -111,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
             download=not args.dry_run,
             progress=_progress,
             config_path=args.config,
+            gate_interval_seconds=args.gate_interval,
         )
     except KuaishouError as exc:
         print(f"硬失败：{exc}", file=sys.stderr)

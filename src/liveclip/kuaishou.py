@@ -440,9 +440,9 @@ def _clean_item_id(value: Any) -> str:
 
 
 #: 反查瞬时错误（频控 400002 / 网络）时的重试退避（秒）
-GATE_RETRY_BACKOFF: tuple[float, ...] = (2.0, 4.0)
+GATE_RETRY_BACKOFF: tuple[float, ...] = (5.0, 10.0)
 #: 入口 gate 逐条反查的间隔（秒，防频控 400002）
-DEFAULT_GATE_INTERVAL_SECONDS = 0.5
+DEFAULT_GATE_INTERVAL_SECONDS = 3.0
 
 
 def _resolve_with_retry(
