@@ -59,6 +59,7 @@ from liveclip.dense_anchor import (
 )
 from liveclip.dense_merge import dense_source_path, subtract_intervals
 from liveclip.trim15 import (
+    merge_trim_ranges,
     plan_trim_windows,
     split_trim_ranges,
 )
@@ -106,6 +107,19 @@ def _load_segment_starts(plan: dict[str, Any]) -> dict[int, float]:
             continue
     if not out:
         raise CopyError("plan.json 的 ledger.segments 里没有可用的 start")
+    return out
+
+
+def _clamp_to_group(
+    parts: tuple[tuple[float, float], ...], group_start: float, group_end: float
+) -> list[tuple[float, float]]:
+    """把精剪片段 clamp 到组区间 [group_start, group_end]；<0.5s 的碎片丢弃。"""
+    out: list[tuple[float, float]] = []
+    for start, end in parts:
+        s = max(start, group_start)
+        e = min(end, group_end)
+        if e - s >= 0.5:
+            out.append((s, e))
     return out
 
 
@@ -379,6 +393,18 @@ def run(
                 plan_obj = dataclasses.replace(plan_obj, trims=tuple(adjusted))
 
             parts = split_trim_ranges(plan_obj.trims, sentence_tuples)
+            # ⚠️ **超长 ASR 句回落**（快手真跑 2026-12-30）：窗口起止都落在同一句内
+            # 或紧贴句边界时，``_snap_cut_point`` 会把起止点推到**下一句句首**
+            # ⇒ 去重后为空 / 整个落到组外被 clamp 掉（实测单句可达 130s+，
+            # 13 组被跳过）。回落用「已吸附并 clamp 到组区间」的窗口（仍来自
+            # plan 自身区间，不猜内容），重叠/相邻窗口用 merge_trim_ranges 合并去重。
+            fallback_parts = (
+                merge_trim_ranges(tuple(t for t in plan_obj.trims if t.end - t.start >= 0.5))
+                if not parts
+                else ()
+            )
+            if not parts:
+                parts = fallback_parts
             if not parts:
                 report.warning(
                     "trim15concat",
@@ -391,12 +417,13 @@ def run(
             # ⚠️ **clamp 到组区间** —— 吸附句首可能回溯到组外（实测：组1 起点
             # 374.5 被 `_snap_start` 吸到前一句句首 337.05，越出组区间 37s）
             # ⇒ 不 clamp 就会把**别的组的内容**剪进成片（张冠李戴）。
-            clamped: list[tuple[float, float]] = []
-            for start, end in parts:
-                s = max(start, group.start)
-                e = min(end, group.end)
-                if e - s >= 0.5:  # 太短（被 clamp 截没）就不要了
-                    clamped.append((s, e))
+            clamped = _clamp_to_group(parts, group.start, group.end)
+            if not clamped and plan_obj.trims:
+                # 落点越界被 clamp 光了 ⇒ 同样回落用 plan 自身窗口
+                fallback_parts = merge_trim_ranges(
+                    tuple(t for t in plan_obj.trims if t.end - t.start >= 0.5)
+                )
+                clamped = _clamp_to_group(fallback_parts, group.start, group.end)
             if not clamped:
                 report.warning(
                     "trim15concat",
