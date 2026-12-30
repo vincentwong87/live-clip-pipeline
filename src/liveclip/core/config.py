@@ -944,19 +944,20 @@ class UploadConfig:
     ``max_per_day``。
 
     :param cover_seconds: 封面卡时长（秒）。**替换**原片前 N 秒，
-        不是追加（ADR-014）
+        不是追加（ADR-014）。2026-12-30 起默认 1.0（原 0.5）
     :param cover_image_suffix: 封面图文件名后缀约定
     :param allow_reupload: **用户明确选择重发**的显式开关。
         默认 False —— 默认行为仍是不上传（spec §3.5）
     :param duration_tolerance: 时长校验容差（秒）。⚠️ 与 ``burn.burn_cover`` 默认
-        值 0.05 一致 —— 烧帧补 15 帧后成片可比原片多报 ~0.019s（30fps 一帧
-        33.3ms），0.01 比一帧还紧 ⇒ 真片必被拒（2026-12-21 g08 实测差 0.014s）
+        值 0.05 一致 —— 烧帧补封面帧后成片可比原片多报（30fps 一帧 33.3ms；
+        0.5s=15 帧时实测 ~0.019s），0.01 比一帧还紧 ⇒ 真片必被拒（2026-12-21 g08
+        实测差 0.014s）
     :param mode: **发布 mode**（ADR-042 决策 2）—— ``recheck``（默认，停点发布前）
         / ``auto``（AI 点发布，**必须人显式授权**）。⚠️ **auto 不是默认** ——
         批量自动发布只在人明确要时才开。⚠️ **运行模式，不是账号策略** ⇒ 留本处。
     """
 
-    cover_seconds: float = 0.5
+    cover_seconds: float = 1.0
     cover_image_suffix: str = ".cover.jpg"
     allow_reupload: bool = False
     duration_tolerance: float = 0.05

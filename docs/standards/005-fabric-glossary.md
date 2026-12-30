@@ -63,7 +63,7 @@
 | 正词 | 卖点分类 | 英文写法 | 常见 ASR 错词 | 备注 |
 |---|---|---|---|---|
 | **香云纱** | 强·材质 | `Xiangyunsha` / `Gambiered Silk`|`香云沙` `香芸纱` `湘云纱`|**工艺名不是纤维名**；成分栏须写规范纤维名|
-| **红云纱** | — | `Hongyunsha` / `red gambiered silk`|`红云沙` `红芸纱`|薯莨染、**不过河泥**；建议标题主动说明 red/plant-dyed|
+| **红云纱** | — | `Hongyunsha` / `red gambiered silk`|`红云沙` `红芸纱` `红玉纱`|薯莨染、**不过河泥**；建议标题主动说明 red/plant-dyed ⚠️ 2026-12-30 补 `红玉纱`（FunASR 实听错，玉/云音近）|
 | **油丝** | — | `Yousi` + `raised jacquard` / `sculpted jacquard` / `firm structured hand`|`油思` `油司`|**禁自造 `oil silk`**；浮雕纹理+更厚+有筋骨|
 | **薯莨** | 强·工艺 | `shuliang`（拼音）|`薯良` `署莨` `薯朗`|染整用植物根茎|
 | **龟纹 / 缎龟** | 强·花型纹样 | `tortoise finish` / `satin-tortoise finish`|`归纹` `龟文`|缎龟=更贵的高端香云纱|

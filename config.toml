@@ -793,7 +793,8 @@ dense_min_out_seconds = 10.0
 # 环节 5 上传准备（ADR-015）。**纯本地，零浏览器** —— 只放纯技术参数。
 # ⚠️ 账号级策略（目标账号 / 位置 / 错峰槽位 / 每天上限）已迁到 [accounts.<name>]（ADR-048）
 # 封面卡时长（秒）。**替换**原片前 N 秒，不是追加（ADR-014）
-cover_seconds = 0.5
+# 2026-12-30 质量修复：0.5 → 1.0（封面顶帧 1s）
+cover_seconds = 1.0
 # 封面图文件名约定：`_packaged/<key><suffix>`
 cover_image_suffix = ".cover.jpg"
 # **用户明确选择重发**的显式开关。默认关 = 默认行为仍是不上传（spec §3.5）

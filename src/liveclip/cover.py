@@ -410,16 +410,16 @@ COVER_FIDELITY_BLOCK = """【参考图 —— 唯一标准，逐项严格照它�
 """
 
 
-#: **通用视觉属性字段框架**（11 项，按「服装通用维度」设计，T47 定稿）。
+#: **通用视觉属性字段框架**（12 项，按「服装通用维度」设计，T47 定稿；2026-12-30 补 ``embroidery``）。
 #:
 #: ⚠️ **通用原则，不做 case 补丁** —— 任何款都这么切，跟款号无关。
 #:
-#: **三组**（通用 4 + 上身 4 + 下身 3）：
+#: **三组**（通用 4 + 上身 5 + 下身 3）：
 #:
 #: | 组 | 字段 |
 #: |---|---|
 #: | 通用（4） | ``color`` / ``silhouette`` / ``fabric_texture`` / ``hem`` |
-#: | 上身（4） | ``collar`` / ``placket`` / ``sleeve`` / ``fastening`` |
+#: | 上身（5） | ``collar`` / ``placket`` / ``sleeve`` / ``fastening`` / ``embroidery`` |
 #: | 下身（3） | ``length`` / ``waist`` / ``leg`` |
 #:
 #: **相对 9 字段版的两个语义修正**：
@@ -438,6 +438,7 @@ COVER_VISION_ATTRS: tuple[str, ...] = (
     "placket",
     "sleeve",
     "fastening",
+    "embroidery",
     # 下身
     "length",
     "waist",
@@ -447,7 +448,7 @@ COVER_VISION_ATTRS: tuple[str, ...] = (
 #: **字段分组**（通用 / 上身 / 下身）—— 品类分派的底座。
 COVER_VISION_FIELD_GROUPS: dict[str, tuple[str, ...]] = {
     "common": ("color", "silhouette", "fabric_texture", "hem"),
-    "upper": ("collar", "placket", "sleeve", "fastening"),
+    "upper": ("collar", "placket", "sleeve", "fastening", "embroidery"),
     "lower": ("length", "waist", "leg"),
 }
 
@@ -455,10 +456,10 @@ COVER_VISION_FIELD_GROUPS: dict[str, tuple[str, ...]] = {
 #:
 #: | category | 字段 | 数 |
 #: |---|---|---|
-#: | ``上装`` | 通用4 + 上身4 | 8 |
-#: | ``连体`` | 通用4 + 上身4 + ``length``/``waist`` | 10 |
+#: | ``上装`` | 通用4 + 上身5 | 9 |
+#: | ``连体`` | 通用4 + 上身5 + ``length``/``waist`` | 11 |
 #: | ``下装`` | 通用4 + ``length``/``waist``/``leg`` | 7 |
-#: | ``套装`` | 通用4 + 上身4 + 下身3（common+upper+lower） | 11 |
+#: | ``套装`` | 通用4 + 上身5 + 下身3（common+upper+lower） | 12 |
 #:   ⚠️ 「套装」= 上衣+下装两件套（2026-12-16 02 拍板，ADR-041 决策 2）。
 #:   字段组天然不重叠 ⇒ **不需新字段、只加组合**；外搭套装（旗袍+外套，两件都占
 #:   上身字段）**不判套装**，按主件（内搭连体）判（不做 pieces[]，留 3.0）。
@@ -508,6 +509,7 @@ COVER_VISION_FIELD_DESCRIPTIONS: dict[str, str] = {
         "闭合方式：盘扣（绳结扣，沿门襟排列）/ 纽扣 / 拉链 / 松紧带 / 系带 —— "
         "写实际看到的那一种及其排列位置"
     ),
+    "embroidery": "刺绣/绣花：位置 + 图案 + 颜色（如袖口刺绣、衣身绣花），如实提取，没有就写「无」",
     "length": "长度（裙长/裤长/衣长落在什么位置：膝下？脚踝？九分？）",
     "waist": "腰型/腰线（高腰？低腰？腰头有无？是否收腰）",
     "leg": "裤腿/裙摆廓形（A字？直筒？阔腿？微喇？）",
@@ -644,7 +646,7 @@ COVER_VISION_PROMPT_TEMPLATE = """这是同一件中式女装的两张图：
 第二步：按你判定的 category，只按该品类的适用字段清单提取视觉属性。
 
 **套装档字段归属**（仅判 category="套装" 时）：
-- 上身字段（collar/placket/sleeve/fastening）写**上衣**；
+- 上身字段（collar/placket/sleeve/fastening/embroidery）写**上衣**；
 - 下身字段（length/waist/leg）写**下装**；
 - color 写「上装主色 + 下装主色」（两件分开写）；
 - silhouette 写**整套整体廓形**（套装卖点就是一套的版型）。
@@ -663,7 +665,7 @@ COVER_VISION_PROMPT_TEMPLATE = """这是同一件中式女装的两张图：
 4. 拿不准写「看不清」；
 5. **先写 category，再只输出该品类适用字段** —— 不要输出其它品类的字段
    （如判下装时不写 collar/placket/sleeve/fastening；判上装时不写 length/waist/leg；
-   判套装时 11 个字段全输出：上身 4 字段写上衣、下身 3 字段写下装、color/hem 两件分开写）。
+   判套装时 12 个字段全输出：上身 5 字段写上衣、下身 3 字段写下装、color/hem 两件分开写）。
 
 只输出 JSON 对象，第一个键必须是 "category"（上装/连体/下装/套装 四选一），按所判品类只输出该档字段：
 {json_skel_block}
@@ -688,7 +690,7 @@ COVER_VISION_PROMPT_NON_TORSO_TEMPLATE = """这是同一件中式女装的两张
 第二步：按你判定的 category，只按该品类的适用字段清单提取视觉属性。
 
 **套装档字段归属**（仅判 category="套装" 时）：
-- 上身字段（collar/placket/sleeve/fastening）写**上衣**；
+- 上身字段（collar/placket/sleeve/fastening/embroidery）写**上衣**；
 - 下身字段（length/waist/leg）写**下装**；
 - color 写「上装主色 + 下装主色」（两件分开写）；
 - silhouette 写**整套整体廓形**（套装卖点就是一套的版型）。
@@ -708,7 +710,7 @@ COVER_VISION_PROMPT_NON_TORSO_TEMPLATE = """这是同一件中式女装的两张
 4. 拿不准写「看不清」；
 5. **先写 category，再只输出该品类适用字段** —— 不要输出其它品类的字段
    （如判下装时不写 collar/placket/sleeve/fastening；判上装时不写 length/waist/leg；
-   判套装时 11 个字段全输出：上身 4 字段写上衣、下身 3 字段写下装、color/hem 两件分开写）。
+   判套装时 12 个字段全输出：上身 5 字段写上衣、下身 3 字段写下装、color/hem 两件分开写）。
 
 只输出 JSON 对象，第一个键必须是 "category"（上装/连体/下装/套装 四选一），按所判品类只输出该档字段：
 {json_skel_block}
@@ -1041,6 +1043,7 @@ _FIDELITY_LINE_TEMPLATES: dict[str, str] = {
     "collar": "领型：{collar}，不得加立领、交领或任何参考图上没有的领子。",
     "placket": "门襟（本款核心设计点）：{placket}；必须严格按这条走势排列，不得画成其它形式。",
     "sleeve": "袖子：{sleeve}。",
+    "embroidery": "刺绣：{embroidery}，如实还原刺绣位置、图案与颜色，不得省略或简化。",
     "fastening": "闭合方式：{fastening}，数量与排列路线照参考图。",
     "length": "长度：{length}。",
     "waist": "腰型/腰线：{waist}。",
