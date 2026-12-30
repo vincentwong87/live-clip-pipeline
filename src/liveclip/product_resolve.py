@@ -200,10 +200,22 @@ class KuaishouProductSource:
 
             self._cookies = load_browser_cookies(port=self._port)
         cookie = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
+        csrf = self._cookies.get("KS-CSRF-Token", "")
+        # 照抄真实浏览器 headers（2026-12-30 CDP 抓包）。缺 KS-CSRF-Token /
+        # kpn / kpf / 完整 UA 指纹会被快手风控识别为脚本请求，返回 400002。
         return {
             "Content-Type": "application/json",
+            "Accept": "application/json",
             "Cookie": cookie,
             "Referer": "https://s.kwaixiaodian.com/zone/goods/v1/list",
+            "Origin": "https://s.kwaixiaodian.com",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+            "kpn": "KWAIXIAODIAN",
+            "kpf": "PC_WEB",
+            "KS-CSRF-Token": csrf,
+            "sec-ch-ua": '"Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"macOS"',
         }
 
     def _http(self) -> httpx.Client:
