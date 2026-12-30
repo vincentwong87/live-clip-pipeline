@@ -32,6 +32,8 @@ from typing import Any, Protocol
 
 import httpx
 
+from liveclip.core.config import SkuLayout
+
 __all__ = [
     "KuaishouProductSource",
     "ProductInfo",
@@ -71,21 +73,32 @@ class SkuParts:
     size: str
 
 
-def parse_sku_no(sku_no: str) -> SkuParts | None:
-    """``<款号>-<颜色>-<尺码>`` → :class:`SkuParts`（**从右切两段**）。
+def parse_sku_no(sku_no: str, layout: SkuLayout | None = None) -> SkuParts | None:
+    """``<款号>-<颜色>-<尺码>`` → :class:`SkuParts`（**从右切尾部段**，ADR-063）。
 
-    款号本身可含 ``-``（``708-X1580-1-黑色-L`` → 款号 ``708-X1580-1``）。
-    不足 3 段 / 款号为空 → ``None``（异常格式标「待映射」，不硬猜）。
+    ``layout`` 缺省（``None``）= 默认 :class:`SkuLayout`（``-`` 分隔，从右
+    依次 ``size`` / ``color``）—— 与历史行为完全等价。款号本身可含 ``-`` / ``/``
+    （``708-X1580-1-黑色-L`` → 款号 ``708-X1580-1``）。
+    段数不足 / 款号或尾部字段为空 → ``None``（异常格式不硬猜）。
     """
+    lay = layout if layout is not None else SkuLayout()
     raw = (sku_no or "").strip()
     if not raw:
         return None
-    parts = raw.split("-")
-    if len(parts) < 3:
+    parts = raw.split(lay.separator)
+    n_tail = len(lay.trailing)
+    if len(parts) < n_tail + 1:
         return None
-    size = parts[-1].strip()
-    color = parts[-2].strip()
-    style_code = "-".join(parts[:-2]).strip()
+    size = ""
+    color = ""
+    for i, field_name in enumerate(lay.trailing):
+        value = parts[-(i + 1)].strip()
+        if field_name == "size":
+            size = value
+        elif field_name == "color":
+            color = value
+    head = parts[:-n_tail] if n_tail else parts
+    style_code = lay.separator.join(head).strip()
     if not style_code or not color or not size:
         return None
     return SkuParts(sku_no=raw, style_code=style_code, color=color, size=size)
@@ -329,12 +342,13 @@ def build_product_info(
     sku_nos: Sequence[str],
     source: str,
     matched_by: str,
+    layout: SkuLayout | None = None,
 ) -> ProductInfo:
     """``skuNo`` 列表 → :class:`ProductInfo`（款号取众数/首个解析成功的；解析失败留痕）。"""
     parsed: list[SkuParts] = []
     unparsed: list[str] = []
     for sku_no in sku_nos:
-        parts = parse_sku_no(sku_no)
+        parts = parse_sku_no(sku_no, layout)
         if parts is None:
             unparsed.append(sku_no)
         else:
@@ -492,6 +506,7 @@ def resolve_product(
     *,
     sources: Sequence[ProductSource],
     cache: dict[str, Any] | None = None,
+    layout: SkuLayout | None = None,
 ) -> ProductInfo | Unknown:
     """多源轮询反查商品（先 product_id 精确 → 再 title 精确 → 否则 Unknown）。
 
@@ -563,6 +578,7 @@ def resolve_product(
                     sku_nos=hit.get("skus") or [],
                     source=source.name,
                     matched_by="product_id",
+                    layout=layout,
                 )
                 if entries is not None:
                     entries[key] = {
@@ -590,6 +606,7 @@ def resolve_product(
                     sku_nos=hit.get("skus") or [],
                     source=source.name,
                     matched_by="title",
+                    layout=layout,
                 )
                 if entries is not None:
                     entries[key] = {

@@ -43,6 +43,7 @@ from typing import Any
 
 import httpx
 
+from liveclip.core.config import SkuLayout, load_sku_layout
 from liveclip.core.meta import UnitMeta, read_unit_meta, write_unit_meta
 from liveclip.core.workspace import Workspace, make_unit_id
 from liveclip.download import DownloadError, fetch_replay
@@ -451,16 +452,19 @@ def _resolve_with_retry(
     *,
     sources: Sequence[ProductSource],
     cache: dict[str, Any] | None,
+    layout: SkuLayout | None = None,
 ) -> ProductInfo | Unknown:
     """``resolve_product`` + 瞬时错误退避重试（频控 400002 实测会偶发）。"""
-    result: ProductInfo | Unknown = resolve_product(item_id, title, sources=sources, cache=cache)
+    result: ProductInfo | Unknown = resolve_product(
+        item_id, title, sources=sources, cache=cache, layout=layout
+    )
     for backoff in GATE_RETRY_BACKOFF:
         if isinstance(result, ProductInfo) and result.style_code:
             return result
         if isinstance(result, Unknown) and not result.source_errors:
             return result  # 确定查不到（不是瞬时错误）
         time.sleep(backoff)
-        result = resolve_product(item_id, title, sources=sources, cache=cache)
+        result = resolve_product(item_id, title, sources=sources, cache=cache, layout=layout)
     return result
 
 
@@ -469,6 +473,7 @@ def gate_record(
     *,
     sources: Sequence[ProductSource],
     cache: dict[str, Any] | None = None,
+    layout: SkuLayout | None = None,
 ) -> GateDecision:
     """快手入口 gate：**三条任一不过 → 淘汰**（``passed=False`` + 理由）。
 
@@ -509,7 +514,7 @@ def gate_record(
     unit_id = make_unit_id("kuaishou", video_id, item_id=item_id)
     title = str(row.get("itemTitle", "") or "")
     result: ProductInfo | Unknown = _resolve_with_retry(
-        item_id, title, sources=sources, cache=cache
+        item_id, title, sources=sources, cache=cache, layout=layout
     )
     if isinstance(result, Unknown):
         if result.source_errors:
@@ -599,6 +604,8 @@ def ingest_window(
         sources = load_kuaishou_sources(
             config_path if config_path is not None else Path("config.toml"),
         )
+    layout_path = config_path if config_path is not None else Path("config.toml")
+    layout = load_sku_layout(layout_path) if layout_path.exists() else SkuLayout()
     cache = load_resolve_cache(root)
 
     entries: list[dict[str, Any]] = []
@@ -655,7 +662,7 @@ def ingest_window(
             )
             gate_reused += 1
         else:
-            decision = gate_record(row, sources=sources, cache=cache)
+            decision = gate_record(row, sources=sources, cache=cache, layout=layout)
             if probe_item and row.get("quality") == INGEST_QUALITY_OK:
                 decision_memo[reuse_key] = decision
         if not decision.passed:

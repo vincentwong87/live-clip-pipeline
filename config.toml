@@ -21,6 +21,15 @@
 #    glossary="docs/standards/005-fabric-glossary.md" · language="zh"（3.0 预留）
 default_account = "tiktok_xys"
 
+# ═══ 商品编码（SKU）分段规则（ADR-063）══════════════════════════════════
+[sku]
+# 商品编码（SKU）分段规则 —— 小卓丝绸店铺约定（聚水潭口径，ADR-063）
+# 完整 SKU = <款式编码>-<颜色/花型>-<尺码>；款式编码 = <供应商>-<供应商款号>
+# （供应商款号不定长、可含 "-" 与 "/"，均当款式编码字符，不拆、不识别）
+# trailing 从右向左：最右=size、次右=color，其余全部=款式编码
+separator = "-"
+trailing = ["size", "color"]
+
 [accounts.tiktok_xys]
 # 平台身份标识。2.1 只实现 tiktok，其他值加载即报「平台 <x> 未实现」
 platform = "tiktok"

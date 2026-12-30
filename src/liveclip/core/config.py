@@ -43,6 +43,7 @@ __all__ = [
     "PreselectConfig",
     "ScanConfig",
     "SegmentConfig",
+    "SkuLayout",
     "SubCopyConfig",
     "SubclipConfig",
     "TrimConfig",
@@ -50,6 +51,7 @@ __all__ = [
     "load_account_config",
     "load_config",
     "load_default_account",
+    "load_sku_layout",
     "load_step_config",
 ]
 
@@ -650,6 +652,24 @@ class AccountConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class SkuLayout:
+    """商品编码（SKU）分段规则（ADR-063）—— ``config.toml`` 顶层 ``[sku]`` 段。
+
+    聚水潭口径：完整 SKU = ``<款式编码>-<颜色/花型>-<尺码>``；款式编码 =
+    ``<供应商>-<供应商款号>``（供应商款号不定长、可含 ``-`` 与 ``/``，均当款式编码
+    字符，不拆不识别）。
+
+    :param separator: 分段分隔符（默认 ``"-"``）
+    :param trailing: **从右向左**的尾部段字段名：``trailing[i]`` = 从右边数
+        第 ``i+1`` 段。``("size", "color")`` ⇒ 最右 = ``size``、次右 = ``color``，
+        其余全部 = ``style_code``
+    """
+
+    separator: str = "-"
+    trailing: tuple[str, ...] = ("size", "color")
+
+
+@dataclass(frozen=True, slots=True)
 class CopyConfig:
     """环节 2.6：文案生成（ADR-016）。
 
@@ -1207,6 +1227,18 @@ def load_account_config(path: Path, name: str) -> AccountConfig:
     if cfg.platform not in _SUPPORTED_PLATFORMS:
         raise ConfigError(f"平台 {cfg.platform} 未实现（3.0 支持 tiktok / kuaishou）")
     return cfg
+
+
+def load_sku_layout(path: Path) -> SkuLayout:
+    """读 config.toml 顶层 ``[sku]`` 段 → :class:`SkuLayout`。
+
+    缺段 / 字段省略 ⇒ 用默认值（不报错）；段类型非法 / 含未知字段 ⇒ ``ConfigError``。
+    """
+    payload = load_config(path)
+    raw = payload.get("sku", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"config.toml 的 [sku] 必须是表，实际是 {type(raw).__name__}")
+    return _build(SkuLayout, raw, "sku")
 
 
 def load_step_config(

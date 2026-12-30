@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from liveclip.core.config import ProductResolveConfig
+from liveclip.core.config import ProductResolveConfig, load_sku_layout
 from liveclip.core.errors import HardFailure
 from liveclip.core.meta import read_unit_meta
 from liveclip.core.outcome import StepOutcome
@@ -65,9 +65,10 @@ def run(ws: Workspace, cfg: ProductResolveConfig, report: ReportWriter) -> StepO
         raise HardFailure(f"{ws.raw / 'meta.json'} 没有 item_id（快手入口才写这个字段）")
 
     sources = load_kuaishou_sources(Path(cfg.accounts_config))
+    layout = load_sku_layout(Path(cfg.accounts_config))
     cache = load_resolve_cache(ws.root)
     result: ProductInfo | Unknown = resolve_product(
-        item_id, item_title, sources=sources, cache=cache
+        item_id, item_title, sources=sources, cache=cache, layout=layout
     )
     save_resolve_cache(ws.root, cache)
 
