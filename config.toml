@@ -792,8 +792,10 @@ dense_min_out_seconds = 10.0
 [steps.upload]
 # 环节 5 上传准备（ADR-015）。**纯本地，零浏览器** —— 只放纯技术参数。
 # ⚠️ 账号级策略（目标账号 / 位置 / 错峰槽位 / 每天上限）已迁到 [accounts.<name>]（ADR-048）
-# 封面卡时长（秒）。**替换**原片前 N 秒，不是追加（ADR-014）
-# 2026-12-30 质量修复：0.5 → 1.0（封面顶帧 1s）
+# ⚠️ 2026-12-31 起：upload_prepare 的封面头改用 `liveclip.freeze.freeze_frame_head`
+# （定帧 1s 前置 + 3:4 封面模糊延展 9:16，见 src/liveclip/freeze.py 的 FREEZE_SECONDS /
+# FREEZE_FIT / FREEZE_AUDIO 常量）。**本项不再被读取**，保留仅为兼容旧配置/测试。
+# 旧语义（ADR-014）：封面卡时长（秒），**替换**原片前 N 秒；2026-12-30 曾 0.5 → 1.0
 cover_seconds = 1.0
 # 封面图文件名约定：`_packaged/<key><suffix>`
 cover_image_suffix = ".cover.jpg"

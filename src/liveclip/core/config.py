@@ -944,7 +944,9 @@ class UploadConfig:
     ``max_per_day``。
 
     :param cover_seconds: 封面卡时长（秒）。**替换**原片前 N 秒，
-        不是追加（ADR-014）。2026-12-30 起默认 1.0（原 0.5）
+        不是追加（ADR-014）。2026-12-30 起默认 1.0（原 0.5）。
+        ⚠️ 2026-12-31 起 upload_prepare 的封面头改用 ``liveclip.freeze.freeze_frame_head``
+        （定帧秒数见 ``freeze.FREEZE_SECONDS``）⇒ 本项**不再被读取**，保留仅兼容旧配置
     :param cover_image_suffix: 封面图文件名后缀约定
     :param allow_reupload: **用户明确选择重发**的显式开关。
         默认 False —— 默认行为仍是不上传（spec §3.5）

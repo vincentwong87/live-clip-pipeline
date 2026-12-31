@@ -36,7 +36,6 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from liveclip.burn import BurnError, burn_cover
 from liveclip.core.config import (
     AccountConfig,
     ConfigError,
@@ -50,6 +49,7 @@ from liveclip.core.errors import EXIT_FAILED, EXIT_OK, EXIT_USAGE
 from liveclip.core.hashing import file_sha256
 from liveclip.core.meta import MediaMeta, read_media_meta
 from liveclip.core.workspace import Workspace, resolve_unit_id
+from liveclip.freeze import FreezeError, freeze_frame_head
 from liveclip.ledger import read_jsonl
 from liveclip.upload import UploadLedger, assign_schedule_slots, plan_upload_batch
 
@@ -247,7 +247,11 @@ def main(argv: list[str] | None = None) -> int:
     blocked_keys = {r.source_sha256 for r in plan.blocked}
     uploadable_keys = {digest for _, digest in plan.uploadable}
 
-    # ── 步骤 3：烧封面帧 ───────────────────────────────────────────────
+    # ── 步骤 3：封面定帧 1s（封面卡前置到成片开头，见 liveclip.freeze）──
+    # ⚠️ 2026-12-31 换实现：原 `burn_cover`（ADR-014，替换前 1s）→ `freeze_frame_head`
+    # （前置 1s 封面卡 + 原片整体后移，3:4 封面上下模糊延展 9:16）。
+    # 风格参数（秒数 / blur_pad|pad / 定帧段音频）全在 `liveclip/freeze.py` 顶部常量，
+    # 要改风格改那里；`FREEZE_SECONDS = 0` 即关闭（原片直出）。
     for item in items:
         if item.stop_reason:
             continue
@@ -274,15 +278,9 @@ def main(argv: list[str] | None = None) -> int:
             item.published_path = str(out)
             continue
         try:
-            burn_cover(
-                raw,
-                cover,
-                out,
-                seconds=cfg.cover_seconds,
-                tolerance=cfg.duration_tolerance,
-            )
-        except BurnError as exc:
-            item.stop_reason = f"封面烧帧失败：{exc}"
+            freeze_frame_head(raw, cover, out)
+        except FreezeError as exc:
+            item.stop_reason = f"封面定帧失败：{exc}"
             continue
         item.published_path = str(out)
         item.published_sha256 = file_sha256(out)
