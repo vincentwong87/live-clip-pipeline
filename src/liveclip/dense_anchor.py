@@ -13,7 +13,11 @@ plan §6.6「A 落正式改造」）—— 目的：**裁剪（trim15concat）�
    （无字级时间戳时退化为**整句**子句）；
 4. 多卖点落同一子句 → 按时间区间并集合并（不重复剪）；
 5. **组区间吸附**：子句与组区间交集占子句时长 ≥50% ⇒ 保留，否则丢弃；
-6. 保留子句按时间升序 → ``parts``（**容器轴绝对秒**，与 scoring 的 ``duration`` 同轴）。
+6. **互动 / 催单话术过滤**（2027-01-01 065 包 E 后续）：对选中子句再按标点切最小片段，
+   命中 :data:`DENSE_INTERACTION_PHRASES`（开价 / 憋单 / 引导互动话术）的片段剔除；
+   含卖点核心的片段**永不剔除**；全部被剔 ⇒ 回退原样子句（不产空段）。被剔片段落
+   ``DensePick.filtered``（可解释性留痕）。
+7. 保留子句按时间升序 → ``parts``（**容器轴绝对秒**，与 scoring 的 ``duration`` 同轴）。
 
 ⚠️ **时间轴**（B-3 / ADR-050 决策 3）：transcript.json 的字级时间戳在**解码音频轴
 毫秒**域；子句边界先在毫秒整数域算（停顿阈值 >300ms 不换算，避免 1.005 因子把恰好
@@ -35,10 +39,12 @@ from typing import Any
 from liveclip.copy import CopyError
 
 __all__ = [
+    "DENSE_INTERACTION_PHRASES",
     "DENSE_PAUSE_MS",
     "GROUP_OVERLAP_KEEP_RATIO",
     "DensePick",
     "DenseSentence",
+    "FilteredFragment",
     "TimedChar",
     "anchor_dense_subclauses",
     "dense_estimated_seconds",
@@ -58,6 +64,60 @@ GROUP_OVERLAP_KEEP_RATIO = 0.5
 DENSE_PAUSE_MS = 300
 #: 句末标点（子句边界之一，与 asr._SENTENCE_END 同口径）
 SENTENCE_END_CHARS = "。！？!?；;…～~"
+#: dense 互动 / 催单 / 开价话术词表（**唯一集中常量，改这里即可，勿散落**）。
+#: 在 dense 选中子句内按标点切最小片段后，命中即剔除（降噪 / 删营销互动话术）。
+#: 来源：prompt-03-01-01-e-followups 任务 3 起步词表 + 快手语料（69 场 transcript）实测高频词。
+DENSE_INTERACTION_PHRASES: tuple[str, ...] = (
+    # 引导互动（扣数字 / 公屏 / 评论 / 关注 / 点赞）
+    "扣个",
+    "扣小",
+    "扣一",
+    "扣1",
+    "扣 1",
+    "扣6",
+    "扣 6",
+    "扣字",
+    "公屏",
+    "评论区",
+    "弹幕",
+    "点关注",
+    "关注",
+    "点赞",
+    "点一点",
+    "红心",
+    # 导购成交（小黄车 / 链接 / 拍下 / 下单 / 上车 / 手速）
+    "小黄车",
+    "一号链接",
+    "链接",
+    "拍下",
+    "下单",
+    "上车",
+    "拍小码",
+    "拍大码",
+    "去拍",
+    "赶紧拍",
+    "拍吧",
+    "手慢无",
+    "拼手速",
+    # 开价 / 催单 / 福利
+    "开价",
+    "憋单",
+    "改价",
+    "倒计时",
+    "三二一",
+    "321",
+    "秒杀",
+    "福利",
+    "等一等",
+    "等一下",
+    "稍等",
+    "别着急",
+    "库存",
+    "优惠券",
+    "领券",
+)
+#: 互动话术过滤的最小片段切分标点（子句内再切）
+_INTERACTION_SPLIT_CHARS = "，,。.！!？?；;：:、…～~"
 #: 宽松匹配：助词/虚词切分（卖点词是转述不是摘抄，需切分后逐段匹配）
 _FUNC_WORDS = ("就是", "其实", "比较", "或者", "一个")
 _FUNC_CHARS = "的地得了是和很"
@@ -87,15 +147,35 @@ _NEAR_HOMOPHONES: dict[str, str] = {
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class FilteredFragment:
+    """被互动 / 催单话术过滤掉的最小子句片段（留痕，供日志 / 报告可查）。"""
+
+    text: str
+    phrase: str
+    start: float
+    end: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "text": self.text,
+            "phrase": self.phrase,
+            "start": round(self.start, 3),
+            "end": round(self.end, 3),
+        }
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class DensePick:
     """dense 挑句（卖点锚定子句精剪）结果。
 
     :param parts: 选中子句的切段区间（容器轴绝对秒，时间升序；已合并重叠子句）
     :param selling_points_hit: 实际保留子句锚到的卖点词（组内卖点全集子集，保序）
+    :param filtered: 被互动 / 催单话术过滤剔除的片段（留痕；默认空）
     """
 
     parts: tuple[tuple[float, float], ...]
     selling_points_hit: tuple[str, ...]
+    filtered: tuple[FilteredFragment, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -258,6 +338,85 @@ def load_dense_sentences(
     return tuple(out)
 
 
+def _find_interaction_phrase(text: str) -> str | None:
+    """片段文本命中的首个互动 / 催单话术词；未命中 ``None``。"""
+    for phrase in DENSE_INTERACTION_PHRASES:
+        if phrase and phrase in text:
+            return phrase
+    return None
+
+
+def _filter_subclause_interaction(
+    chars: tuple[TimedChar, ...],
+    lo: int,
+    hi: int,
+    core: tuple[int, int],
+    timeline: Any,
+) -> tuple[list[tuple[int, int]], list[FilteredFragment]]:
+    """子句 ``[lo, hi)`` 按标点切最小片段 → 剔除命中互动话术的片段。
+
+    - 含卖点核心 ``core=[c0, c1)`` 的片段**永不剔除**（不能误删卖点）；
+    - 返回 ``(保留片段 index 区间, 被剔留痕)``；相邻保留片段（中间只隔标点）并回一段；
+    - 全部被剔 / 无片段 ⇒ 回退原样 ``[(lo, hi)]``（不产空段）。
+    """
+    c0, c1 = core
+    frags: list[tuple[int, int]] = []
+    i = lo
+    while i < hi:
+        if chars[i].char in _INTERACTION_SPLIT_CHARS:
+            i += 1
+            continue
+        j = i
+        while j < hi and chars[j].char not in _INTERACTION_SPLIT_CHARS:
+            j += 1
+        frags.append((i, j))
+        i = j
+    if not frags:
+        return [(lo, hi)], []
+
+    def _close(end: int) -> int:
+        """保留段收尾：把紧随其后的标点并入（保持子句原跨度口径）。"""
+        while end < hi and chars[end].char in _INTERACTION_SPLIT_CHARS:
+            end += 1
+        return end
+
+    kept_runs: list[tuple[int, int]] = []
+    dropped: list[FilteredFragment] = []
+    cur: tuple[int, int] | None = None
+    for a, b in frags:
+        text = "".join(chars[k].char for k in range(a, b))
+        hits_core = a < c1 and b > c0
+        phrase = None if hits_core else _find_interaction_phrase(text)
+        if phrase is None:
+            cur = (cur[0], b) if cur is not None else (a, b)
+        else:
+            if cur is not None:
+                kept_runs.append((cur[0], _close(cur[1])))
+                cur = None
+            dropped.append(
+                FilteredFragment(
+                    text=text,
+                    phrase=phrase,
+                    start=to_container_seconds(timeline, chars[a].start_ms / 1000.0),
+                    end=to_container_seconds(timeline, chars[b - 1].end_ms / 1000.0),
+                )
+            )
+    if cur is not None:
+        kept_runs.append((cur[0], _close(cur[1])))
+    if not kept_runs:
+        return [(lo, hi)], []
+    return kept_runs, dropped
+
+
+def _fragment_covered(frag: FilteredFragment, parts: tuple[tuple[float, float], ...]) -> bool:
+    """被剔片段是否仍被最终 ``parts`` 覆盖 ≥50%（覆盖 ⇒ 未真正剔除）。"""
+    dur = frag.end - frag.start
+    if dur <= 0:
+        return False
+    overlap = sum(max(0.0, min(frag.end, e) - max(frag.start, s)) for s, e in parts)
+    return overlap >= 0.5 * dur
+
+
 def anchor_dense_subclauses(
     *,
     group: Any,
@@ -283,6 +442,7 @@ def anchor_dense_subclauses(
 
     # (start, end, matched_word) 的原始子句区间
     raw: list[tuple[float, float, str]] = []
+    filtered_seen: dict[tuple[str, str, float], FilteredFragment] = {}
     for word in words:
         for sentence in relevant:
             found = match_word(word, sentence.text)
@@ -292,19 +452,29 @@ def anchor_dense_subclauses(
             chars = sentence.chars
             if chars is not None and len(chars) == len(sentence.text):
                 lo, hi = extend_subclause(chars, c0, c1)
-                # 子句边界在解码音频轴（毫秒整数）算完后换算到容器轴（B-3）
-                sub_start = to_container_seconds(timeline, chars[lo].start_ms / 1000.0)
-                sub_end = to_container_seconds(timeline, chars[hi - 1].end_ms / 1000.0)
+                # 互动 / 催单话术过滤：子句按标点切最小片段，剔除命中片段
+                runs, dropped = _filter_subclause_interaction(chars, lo, hi, (c0, c1), timeline)
+                for a, b in runs:
+                    # 子句边界在解码音频轴（毫秒整数）算完后换算到容器轴（B-3）
+                    sub_start = to_container_seconds(timeline, chars[a].start_ms / 1000.0)
+                    sub_end = to_container_seconds(timeline, chars[b - 1].end_ms / 1000.0)
+                    if sub_end > sub_start:
+                        raw.append((sub_start, sub_end, word))
+                for frag in dropped:
+                    filtered_seen.setdefault((frag.text, frag.phrase, round(frag.start, 3)), frag)
             else:
-                # 无字级时间戳 ⇒ 退化为句级锚定（整句）
+                # 无字级时间戳 ⇒ 退化为句级锚定（整句），无法按标点细切 ⇒ 不过滤
                 sub_start = sentence.start
                 sub_end = sentence.end
-            if sub_end > sub_start:
-                raw.append((sub_start, sub_end, word))
+                if sub_end > sub_start:
+                    raw.append((sub_start, sub_end, word))
             break  # 同一卖点词只取首个命中（时间序）
 
     if not raw:
-        return DensePick(parts=(), selling_points_hit=())
+        dropped_only = tuple(
+            sorted(filtered_seen.values(), key=lambda f: (f.start, f.end, f.phrase))
+        )
+        return DensePick(parts=(), selling_points_hit=(), filtered=dropped_only)
 
     # 合并重叠子句（多个卖点落同一子句 → 并集，不重复剪）
     raw.sort(key=lambda item: (item[0], item[1]))
@@ -326,16 +496,20 @@ def anchor_dense_subclauses(
             continue
         if overlap / (end - start) >= GROUP_OVERLAP_KEEP_RATIO:
             kept.append(item)
+    all_dropped = sorted(filtered_seen.values(), key=lambda f: (f.start, f.end, f.phrase))
     if not kept:
-        return DensePick(parts=(), selling_points_hit=())
+        return DensePick(parts=(), selling_points_hit=(), filtered=tuple(all_dropped))
 
     parts = tuple((float(item["start"]), float(item["end"])) for item in kept)
+    # 留痕只记「最终成片里确实不包含」的片段：同一句多卖点锚定时，被 A 锚点过滤掉的
+    # 片段可能正落在 B 锚点保留的范围内（并集仍在成片里）⇒ 不算剔除，不列。
+    filtered = tuple(f for f in all_dropped if not _fragment_covered(f, parts))
     kept_words = {w for item in kept for w in item["words"]}
     hit_words: list[str] = []
     for word in words:
         if word in kept_words and word not in hit_words:
             hit_words.append(word)
-    return DensePick(parts=parts, selling_points_hit=tuple(hit_words))
+    return DensePick(parts=parts, selling_points_hit=tuple(hit_words), filtered=filtered)
 
 
 def dense_pick_sentences(

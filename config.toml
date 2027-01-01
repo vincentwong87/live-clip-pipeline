@@ -563,8 +563,9 @@ weight_repeat = 0.3
 #   original = 时长适配看「组时长」（现状分段 30–60s 满分，不改）；
 #   dense    = 时长适配看「dense 精剪预估时长」（= 卖点锚定子句总时长，与 trim15concat 共用
 #              liveclip.dense_anchor 同一套锚定规则）；其余 7 维仍用组时长。
-# 与 [steps.trim15concat].style 同构：CLI --style > 这里 > 默认(original)。
-style = "original"
+# 与 [steps.trim15concat].style 同构：CLI --style > 这里 > 默认(dense)。
+# ⚠️ 默认风格 = dense（2027-01-01 用户裁决，065 包 E 后续）。
+style = "dense"
 #
 # ── 八维权重（校准后：节奏 50% > 内容 40% > 时长 10%）────────────────
 weight_duration_fit = 0.10
@@ -761,7 +762,8 @@ rate_limit_backoff_seconds = 60.0
 # 阶段 2 · 形态侧：**组内 Top3 卖点 × 15s 精剪 + concat**（ADR-028 转正 / ADR-044）
 #
 # 剪辑风格（ADR-048 / plan §6.6 2026-12-19 修订）：original=Top3×15s 滑窗；dense=卖点锚定子句精剪+硬切快接
-style = "original"
+# ⚠️ 默认风格 = dense（2027-01-01 用户裁决，065 包 E 后续；改回 original 把这里与 [steps.scoring].style 同改）
+style = "dense"
 #
 # ⚠️ **切组参数（gap / max_group_duration / min_selling_points）统一在
 # [steps.grouping]** —— 本段不再重复写（任务五收敛；注入由 load_step_config 完成）。

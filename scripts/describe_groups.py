@@ -25,15 +25,16 @@ from typing import Any
 
 from liveclip.core.ffmpeg import run_ffmpeg
 from liveclip.core.probe import probe
-from liveclip.match import call_llm_with_usage
+from liveclip.core.workspace import Workspace, iter_work_units, resolve_unit_id
+from liveclip.match import MatchError, call_llm_with_usage
 
 ROOT = Path(__file__).resolve().parent.parent
-WORK = ROOT / "data" / "work"
+DATA = ROOT / "data"
 
 MODEL = "MiniMax-M4"
 FRAMES = 6
 MAX_SIDE = 1024  # 缩图最长边，省 token
-MAX_TOKENS = 1500
+MAX_TOKENS = 8000  # ADR-007：M4 带推理，上限撞线会 finish_reason=length 空返回
 REASONING_EFFORT = "low"
 
 PROMPT = (
@@ -94,17 +95,21 @@ def _describe(mp4: Path) -> tuple[str, dict[str, Any]]:
     return content.strip(), asdict(usage)
 
 
-def _all_groups(sid: str) -> list[int]:
-    q = _read_json(WORK / sid / "recut" / "scoring" / "quality_score.json")
+def _ws(sid: str) -> Workspace:
+    return Workspace(root=DATA, session_id=sid)
+
+
+def _all_groups(ws: Workspace) -> list[int]:
+    q = _read_json(ws.recut / "scoring" / "quality_score.json")
     if not isinstance(q, dict):
         return []
     out = [g["group_id"] for g in (q.get("scores") or []) if isinstance(g.get("group_id"), int)]
     return sorted(out)
 
 
-def _existing(sid: str) -> dict[str, dict[str, Any]]:
+def _existing(ws: Workspace) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    m = _read_json(WORK / sid / "recut" / "match" / "match_result.json")
+    m = _read_json(ws.recut / "match" / "match_result.json")
     if isinstance(m, dict):
         for g in m.get("groups") or []:
             if (
@@ -116,7 +121,7 @@ def _existing(sid: str) -> dict[str, dict[str, Any]]:
                     "video_description": g["video_description"],
                     "source": "match",
                 }
-    gd = _read_json(WORK / sid / "recut" / "scoring" / "group_descriptions.json")
+    gd = _read_json(ws.recut / "scoring" / "group_descriptions.json")
     if isinstance(gd, dict):
         for k, v in (gd.get("groups") or {}).items():
             if isinstance(v, dict) and v.get("source") == "describe" and v.get("video_description"):
@@ -124,8 +129,8 @@ def _existing(sid: str) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _write(sid: str, groups: dict[str, dict[str, Any]]) -> None:
-    out_path = WORK / sid / "recut" / "scoring" / "group_descriptions.json"
+def _write(ws: Workspace, groups: dict[str, dict[str, Any]]) -> None:
+    out_path = ws.recut / "scoring" / "group_descriptions.json"
     payload = {
         "generated_at": datetime.now(UTC).isoformat(),
         "model": MODEL,
@@ -145,15 +150,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="只列缺描述组，不调 LLM")
     args = ap.parse_args(argv)
 
-    from liveclip.core.workspace import resolve_unit_id
-
     sids = [resolve_unit_id(x) for x in args.session]
     if args.all:
         sids = [
-            p.name
-            for p in sorted(WORK.iterdir())
-            if p.is_dir() and not p.name.startswith("_")
-            if (p / "recut" / "scoring" / "quality_score.json").is_file()
+            u
+            for u in iter_work_units(DATA)
+            if (_ws(u).recut / "scoring" / "quality_score.json").is_file()
         ]
     if not sids:
         print("未指定场次，用 --session 或 --all")
@@ -161,19 +163,24 @@ def main(argv: list[str] | None = None) -> int:
 
     total_in = total_out = 0
     for sid in sids:
-        groups = _all_groups(sid)
-        existing = _existing(sid)
+        ws = _ws(sid)
+        groups = _all_groups(ws)
+        existing = _existing(ws)
         missing = [g for g in groups if str(g) not in existing]
         print(f"[{sid}] 共 {len(groups)} 组，已有描述 {len(existing)}，待补 {len(missing)}")
         if args.dry_run:
             print("  待补:", missing)
             continue
         for gid in missing:
-            mp4 = WORK / sid / "recut" / f"group{gid:02d}_素材.mp4"
+            mp4 = ws.recut / f"group{gid:02d}_素材.mp4"
             if not mp4.is_file():
                 print(f"  [skip] group{gid} 缺素材 mp4")
                 continue
-            text, usage = _describe(mp4)
+            try:
+                text, usage = _describe(mp4)
+            except MatchError as exc:
+                print(f"  [fail] group{gid}: {exc}")
+                continue
             if not text:
                 print(f"  [fail] group{gid}: {usage.get('error')}")
                 continue
@@ -183,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
             total_in += i
             total_out += o
             print(f"  group{gid:>2}: in={i} out={o} | {text[:36]}")
-        _write(sid, existing)
+        _write(ws, existing)
     print(f"合计 input={total_in} output={total_out}")
     return 0
 

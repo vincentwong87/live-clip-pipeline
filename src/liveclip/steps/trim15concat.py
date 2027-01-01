@@ -340,6 +340,14 @@ def run(
                 )
                 skipped += 1
                 continue
+            if dense_pick.filtered:
+                report.warning(
+                    "trim15concat",
+                    f"group{style_index:02d}",
+                    "dense 互动 / 催单话术过滤：剔除 "
+                    + "；".join(f"「{f.text}」（命中 {f.phrase}）" for f in dense_pick.filtered),
+                    filtered_interaction=[f.to_dict() for f in dense_pick.filtered],
+                )
             parts = dense_pick.parts
         else:
             # ── original 风格：组内 Top3 卖点 × 15s 滑窗（回归基线，勿动）──
@@ -467,6 +475,8 @@ def run(
             row["style"] = "dense"
             row["picked_sentences"] = len(dense_pick.parts)
             row["selling_points_hit"] = list(dense_pick.selling_points_hit)
+            if dense_pick.filtered:
+                row["filtered_interaction"] = [f.to_dict() for f in dense_pick.filtered]
             picked_seconds = round(sum(e - s for s, e in dense_pick.parts), 3)
             row["picked_seconds"] = picked_seconds
             # 缩水余量目标 ≥20s；不足时**标注**并仍产出

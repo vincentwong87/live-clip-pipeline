@@ -43,6 +43,7 @@ __all__ = [
     "UNIT_PLATFORMS",
     "UnitKey",
     "Workspace",
+    "iter_work_units",
     "make_unit_id",
     "parse_unit_id",
     "parse_unit_key",
@@ -140,6 +141,38 @@ def unit_dir_relpath(unit_id: str) -> Path:
         code = UNIT_PLATFORMS["kuaishou"]
         return Path(f"{code}_{key.item_id}") / key.source_id
     return Path(unit_id)
+
+
+def _has_unit_artifacts(work_dir: Path) -> bool:
+    """目录里已有 unit 产物（``segments/`` 或 ``recut/``）⇒ 是 Work flow 落盘单位。"""
+    return (work_dir / "segments").is_dir() or (work_dir / "recut").is_dir()
+
+
+def iter_work_units(root: Path) -> list[str]:
+    """列出 ``<root>/work`` 下已有产物的 ``unit_id``（升序）—— :func:`unit_dir_relpath` 的逆。
+
+    兼容两种布局（ADR-058 / ADR-060）：
+
+    - 单层 ``work/<unit_id>/``（TikTok / 无前缀 id / 迁移前旧布局）→ ``unit_id``；
+    - 快手两层 ``work/ks_<itemId>/<videoId>/`` → ``ks_<itemId>_<videoId>``。
+
+    ``_`` / ``.`` 开头目录跳过；以「存在 ``segments/`` 或 ``recut/`` 子目录」判有产物。
+    只读，不建目录。
+    """
+    work = Path(root) / "work"
+    if not work.is_dir():
+        return []
+    out: list[str] = []
+    for child in sorted(work.iterdir()):
+        if not child.is_dir() or child.name.startswith(("_", ".")):
+            continue
+        if _has_unit_artifacts(child):
+            out.append(child.name)
+            continue
+        for sub in sorted(child.iterdir()):
+            if sub.is_dir() and not sub.name.startswith(("_", ".")) and _has_unit_artifacts(sub):
+                out.append(f"{child.name}_{sub.name}")
+    return out
 
 
 def resolve_unit_id(

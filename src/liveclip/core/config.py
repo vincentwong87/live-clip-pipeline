@@ -516,7 +516,8 @@ class ScoreConfig:
     :param style: **打分风格**（plan §6.6 A 方案，2026-12-19 定案）——
         ``original`` = 时长适配看「组时长」（现状，分段不改）；
         ``dense`` = 时长适配看「dense 精剪预估时长」（卖点锚定子句总时长，
-        见 :func:`liveclip.dense_anchor.dense_estimated_seconds`）。
+        见 :func:`liveclip.dense_anchor.dense_estimated_seconds`）；**默认 ``dense``**
+        （2027-01-01 用户裁决，065 包 E 后续；此前默认 ``original``）。
         与 ``[steps.trim15concat].style`` 同构（CLI ``--style`` > 这里 > 默认）
     :param dense_duration_floor: dense 时长适配地板（秒）—— 精剪预估低于它记 under_floor_score
       （默认 15s = 挑句层地板 ``_DENSE_MIN_OUT_SECONDS`` / 成片下限 B-2）
@@ -567,7 +568,8 @@ class ScoreConfig:
     duration_overlong_score: float = 2.0
 
     # ── dense 风格（plan §6.6 A 方案）：时长适配看「dense 精剪预估时长」──
-    style: str = "original"
+    # 默认风格 = dense（2027-01-01 用户裁决，065 包 E 后续）
+    style: str = "dense"
     dense_duration_floor: float = 15.0
     dense_duration_under_floor_score: float = 0.0
     dense_duration_short_score: float = 4.0
@@ -910,8 +912,9 @@ class Trim15ConcatConfig:
     :param preset: ffmpeg 编码预设
     :param crf: ffmpeg 质量参数
     :param reencode: True = 重编码（GOP 对齐可靠，RES-023 §2.3 实测必须）
-    :param style: **剪辑风格**（ADR-048 修订 2026-12-18）—— ``original`` =
-        Top3×15s 滑窗（默认）；``dense`` = 卖点锚定子句精剪 + 硬切快接。⚠️ 属**本次需求级**
+    :param style: **剪辑风格**（ADR-048 修订 2026-12-18）—— ``dense`` =
+        卖点锚定子句精剪 + 硬切快接（**默认**，2027-01-01 用户裁决）；``original`` =
+        Top3×15s 滑窗。⚠️ 属**本次需求级**
         （和 ``mode`` 同构），不是账号策略 ⇒ 放步骤配置不放 ``[accounts.*]``。
         只支持这两档，非法值在消费处硬报错。
     :param dense_min_out_seconds: **dense 精剪最终成片下限**（秒，默认 10.0）——
@@ -930,7 +933,8 @@ class Trim15ConcatConfig:
     preset: str = "veryfast"
     crf: int = 20
     reencode: bool = True
-    style: str = "original"
+    # 默认风格 = dense（2027-01-01 用户裁决，065 包 E 后续）
+    style: str = "dense"
     dense_min_out_seconds: float = 10.0
 
 

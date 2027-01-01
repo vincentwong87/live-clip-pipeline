@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from liveclip.core.workspace import Workspace, iter_work_units, resolve_unit_id
+
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 
@@ -31,14 +33,14 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def _group_transcripts(unit: str) -> dict[str, dict[str, Any]] | None:
-    t = _read_json(DATA / "work" / unit / "segments" / "transcript.json")
+def _group_transcripts(ws: Workspace) -> dict[str, dict[str, Any]] | None:
+    t = _read_json(ws.segments / "transcript.json")
     if not isinstance(t, dict):
         return None
     sentences = t.get("sentences")
     if not isinstance(sentences, list):
         return None
-    q = _read_json(DATA / "work" / unit / "recut" / "scoring" / "quality_score.json")
+    q = _read_json(ws.recut / "scoring" / "quality_score.json")
     if not isinstance(q, dict):
         return None
 
@@ -73,27 +75,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--all", action="store_true", help="处理 data/work 下全部场次")
     args = ap.parse_args(argv)
 
-    from liveclip.core.workspace import resolve_unit_id
-
     units = [resolve_unit_id(x) for x in args.session]
     if args.all:
-        work = DATA / "work"
-        units = [
-            p.name for p in sorted(work.iterdir()) if p.is_dir() and not p.name.startswith("_")
-        ]
+        units = iter_work_units(DATA)
     if not units:
         print("未指定场次，用 --session 或 --all")
         return 1
 
     for sid in units:
-        groups = _group_transcripts(sid)
+        ws = Workspace(root=DATA, session_id=sid)
+        groups = _group_transcripts(ws)
         if groups is None:
             print(f"[{sid}] 无 transcript.json（源转写缺失），跳过")
             continue
-        out_path = DATA / "work" / sid / "recut" / "scoring" / "group_transcripts.json"
+        out_path = ws.recut / "scoring" / "group_transcripts.json"
         payload = {
             "generated_at": datetime.now(UTC).isoformat(),
-            "source": f"data/work/{sid}/segments/transcript.json",
+            "source": str((ws.segments / "transcript.json").relative_to(ROOT)),
             "groups": groups,
         }
         out_path.parent.mkdir(parents=True, exist_ok=True)
